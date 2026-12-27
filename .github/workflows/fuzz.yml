@@ -1,0 +1,194 @@
+name: Fuzz
+
+# The CI fuzz smoke (ci.yml, 30 s per target) starts every run from an empty
+# corpus. This workflow is the depth half: long daily runs whose corpus lives
+# on the orphan branch `fuzz-corpus` (one directory per target, Go's
+# fuzz-cache format), so each run resumes from everything earlier runs found.
+#
+# A crasher fails the job, is uploaded as an artifact and is reported as an
+# issue. Commit the crashing input under testdata/fuzz/<target>/: that file is
+# the regression test.
+on:
+  schedule:
+    - cron: "17 18 * * *" # daily, 03:17 JST
+  workflow_dispatch:
+    inputs:
+      fuzztime:
+        description: "Fuzz duration per target (Go duration)"
+        required: false
+        default: "10m"
+
+permissions:
+  contents: read
+
+# Runs write the corpus branch and must not race.
+concurrency:
+  group: fuzz-corpus
+  cancel-in-progress: false
+
+env:
+  CORPUS_BRANCH: fuzz-corpus
+
+jobs:
+  fuzz:
+    name: ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      issues: write # to report fuzz failures
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [FuzzDecoder, FuzzRoundTrip]
+    env:
+      TARGET: ${{ matrix.target }}
+      FUZZTIME: ${{ inputs.fuzztime || '10m' }}
+      # An explicit cache dir (not $GOCACHE/fuzz) so exactly the corpus is
+      # persisted. Not a dot-directory: upload-artifact skips hidden files.
+      CORPUS_DIR: ${{ github.workspace }}/fuzz-corpus-work
+      # Only runs on the default branch persist the corpus and open issues.
+      PERSIST: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+      # -test.fuzzcachedir=DIR keeps a target's corpus in DIR/<target>/, the
+      # same layout as the branch. Absent branch or directory (first run, new
+      # target) means a cold start.
+      - name: Restore the corpus
+        run: |
+          mkdir -p "$CORPUS_DIR"
+          if git fetch --depth=1 origin "$CORPUS_BRANCH" && git cat-file -e "FETCH_HEAD:$TARGET" 2>/dev/null; then
+            git archive FETCH_HEAD "$TARGET" | tar -x -C "$CORPUS_DIR"
+          fi
+          echo "corpus before: $(find "$CORPUS_DIR" -type f | wc -l)"
+
+      # The log is kept for the failure report below.
+      - name: Fuzz
+        id: fuzz
+        run: |
+          set -o pipefail
+          go test -run '^$' -fuzz="^$TARGET\$" -fuzztime="$FUZZTIME" \
+            -test.fuzzcachedir="$CORPUS_DIR" . 2>&1 | tee "$RUNNER_TEMP/fuzz.log"
+
+      - name: Corpus size after
+        if: always()
+        run: |
+          echo "corpus after: $(find "$CORPUS_DIR" -type f | wc -l)"
+
+      # Uploaded even when fuzzing failed: the corpus that reached a crasher
+      # is the most valuable one to keep.
+      - name: Upload the corpus
+        if: ${{ !cancelled() && env.PERSIST == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-corpus-${{ matrix.target }}
+          path: ${{ env.CORPUS_DIR }}/
+          retention-days: 3
+          if-no-files-found: ignore
+
+      - name: Upload crashing inputs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-crashers-${{ matrix.target }}
+          path: testdata/fuzz/${{ matrix.target }}/
+          if-no-files-found: ignore
+
+      # Report only failures of the fuzzer itself (not of setup or uploads),
+      # and only from runs on the default branch. An open issue for the same
+      # target gets a comment instead of a duplicate, so a crash left unfixed
+      # does not open one issue per day.
+      - name: Report the failure as an issue
+        if: ${{ failure() && steps.fuzz.outcome == 'failure' && env.PERSIST == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LABEL: fuzz-failure
+          TITLE: "Fuzz failure: ${{ matrix.target }}"
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          {
+            echo "Run: $RUN_URL"
+            echo "Artifact: \`fuzz-crashers-$TARGET\`"
+            echo
+            echo "Failing inputs (commit them under \`testdata/fuzz/$TARGET/\` to pin the regression):"
+            git ls-files --others --exclude-standard "testdata/fuzz/$TARGET" | while read -r f; do
+              echo
+              echo "\`$f\`"
+              echo '```'
+              head -c 4000 "$f"
+              echo
+              echo '```'
+            done
+            echo
+            echo "Log tail:"
+            echo '```'
+            tail -n 60 "$RUNNER_TEMP/fuzz.log"
+            echo '```'
+          } > "$RUNNER_TEMP/issue-body.md"
+          gh label create "$LABEL" --color B60205 \
+            --description "Found by the scheduled fuzz workflow" 2>/dev/null || true
+          existing=$(gh issue list --label "$LABEL" --state open \
+            --search "\"$TITLE\" in:title" --json number,title \
+            --jq "map(select(.title == \"$TITLE\")) | .[0].number // empty")
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --body-file "$RUNNER_TEMP/issue-body.md"
+          else
+            gh issue create --title "$TITLE" --label "$LABEL" \
+              --body-file "$RUNNER_TEMP/issue-body.md"
+          fi
+
+  # Commits every target's corpus to the corpus branch in one push. Runs are
+  # serialized by the concurrency group, so this push does not race.
+  commit-corpus:
+    name: commit corpus
+    needs: fuzz
+    # Also when a target found a crasher; never for runs of other branches.
+    if: ${{ !cancelled() && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # to push the grown corpus to the fuzz-corpus branch
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Download corpora
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: fuzz-corpus-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/corpus
+      # Corpus files are content-addressed, so the union of the branch and
+      # every job's directory is the new corpus; nothing is deleted.
+      - name: Commit the union to the corpus branch
+        env:
+          NEW: ${{ runner.temp }}/corpus
+        run: |
+          if [ ! -d "$NEW" ] || [ -z "$(ls -A "$NEW")" ]; then
+            echo "no corpus uploaded; nothing to commit"
+            exit 0
+          fi
+          if git fetch --depth=1 origin "$CORPUS_BRANCH"; then
+            git checkout -q -B "$CORPUS_BRANCH" FETCH_HEAD
+          else
+            git checkout -q --orphan "$CORPUS_BRANCH"
+            git rm -rqf .
+            {
+              echo "# fuzz-corpus"
+              echo
+              echo "Written by .github/workflows/fuzz.yml. Do not edit by hand."
+              echo "One directory per fuzz target, in Go's fuzz-cache format."
+            } > README.md
+          fi
+          cp -R "$NEW"/. .
+          git add -A
+          if git diff --cached --quiet; then
+            echo "corpus unchanged"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -q -m "fuzz corpus: run ${{ github.run_id }}" \
+            -m "$(for d in */; do echo "${d%/}: $(find "$d" -type f | wc -l)"; done)"
+          git push origin "$CORPUS_BRANCH"

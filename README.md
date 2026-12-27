@@ -222,6 +222,10 @@ npx @informalsystems/quint run spec/seal.qnt --main=sealMVP --invariant=safety
 mise exec -- npx @informalsystems/quint verify spec/seal.qnt --main=sealMVP --invariant=safety --max-steps=20
 ```
 
+CI fuzzes both targets for 30 seconds per run. `.github/workflows/fuzz.yml`
+fuzzes them daily for 10 minutes each, keeps the corpus on the `fuzz-corpus`
+branch, and opens an issue labelled `fuzz-failure` when a target fails.
+
 `quint verify` runs the Apalache model checker and needs Java; `mise.toml`
 pins Java and Node for it. The module `sealWithoutRecheck` omits the deadline
 check after `Consume` and is expected to produce a counterexample.

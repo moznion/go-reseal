@@ -34,7 +34,7 @@ type Operations interface {
 }
 ```
 
-NewStatic は §4 の台帳・鍵解決・使用許可を検証し `(*Engine, error)` を返す。Engine.For(scope) は不正な ID や未知の鍵集合を拒否し、`(*Cipher, error)` を返す。束縛済み Cipher には同じ 4 操作を Scope 引数なしで提供する。鍵が一時的に使えなければ対応する操作を失敗させる。
+NewStatic は §4 の台帳、鍵の供給元の有無、使用許可を検証し `(*Engine, error)` を返す。鍵素材は取得せず、鍵解決は操作ごとに行う。Engine.For(scope) は不正な ID や未知の鍵集合を拒否し、`(*Cipher, error)` を返す。束縛済み Cipher には同じ 4 操作を Scope 引数なしで提供する。鍵が一時的に使えなければ対応する操作を失敗させる。
 
 ```go
 // e は初期化済みの *reseal.Engine。保存先に依存しない例。
