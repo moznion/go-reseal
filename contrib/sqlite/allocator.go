@@ -1,7 +1,6 @@
-// Package sqlite provides a SQLite-backed usage allocator for reseal's
-// managed package. It is a separate module so that the reseal core stays
-// free of database dependencies; it uses database/sql only and works with
-// any SQLite driver.
+// Package sqlite provides SQLite-backed pieces for reseal's managed package.
+// It is a separate module so that the reseal core stays free of database
+// dependencies; it uses database/sql only and works with any SQLite driver.
 //
 // # Usage allocator
 //
@@ -17,7 +16,8 @@
 //
 // # A file of its own
 //
-// The usage record lives in a file that holds nothing else. The application
+// The usage record lives in a file that holds nothing of the application:
+// only the tables of this package. The application
 // must be able to keep its own database locked for writing while a refill
 // commits, and a roll-back of the application's transaction must not take
 // allocations with it. The Allocator therefore refuses
@@ -52,6 +52,32 @@
 // commit whose outcome is unknown are reported as errors; managed.UsageBudget
 // asks again with a new request after its back-off.
 //
+// # Key set store
+//
+// [KeyStore] implements managed.KeyMetadataStore on the tables defined by
+// [KeySetSchema]: the key administrator records there which generations a
+// key set has, which one is the current one and what each may be used for,
+// and a managed.Engine reads it at start and with every refresh. Keep the
+// tables in the usage file or in another file of their own, not in a
+// database of the application.
+//
+// The KeyStore only reads, each time with a new statement that it ends
+// before it returns. Give it a pool that is used for nothing else, so that
+// no read runs inside a transaction somebody left open.
+//
+// Like the usage record, the tables serve the processes of one host. When
+// instances with files of their own use the same real key, keep the key
+// sets and the usage record in a shared database instead.
+//
+// The triggers of [KeySetSchema] increase a key set's revision with every
+// change and refuse to change the real key of a generation, to delete a
+// generation or a key set, and to lower a revision, whatever the settings
+// of the administrator's connection. A restore of the file to an older
+// state lowers revisions all the same; after one, give every key set a
+// revision above the highest one the writers have seen before they refresh
+// again, and if the usage record was set back too, switch to new real keys
+// as described above.
+//
 // # Trust boundary
 //
 // Every process that can write the file can change the record. Give write
@@ -62,8 +88,9 @@
 //
 // Errors other than the classes below wrap the driver's error, which can
 // contain file paths or SQL details. They are meant for the operator's logs
-// of the trusted component. managed.UsageBudget does not pass them on; a
-// caller that uses the Allocator directly must treat them as sensitive.
+// of the trusted component. managed.UsageBudget and managed.Engine do not
+// pass them on; a caller that uses the Allocator or the KeyStore directly
+// must treat them as sensitive.
 package sqlite
 
 import (
