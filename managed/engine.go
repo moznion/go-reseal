@@ -95,7 +95,9 @@ type Engine struct {
 	now  func() time.Time
 	sets map[string]*keySet
 
-	refreshing sync.Mutex // one Load at a time
+	// refreshing holds one token: the Refresh that has it runs, the others
+	// wait and can give up when their context ends.
+	refreshing chan struct{}
 }
 
 // keySet is the local state of one key set.
@@ -108,8 +110,14 @@ type keySet struct {
 	mu         sync.RWMutex
 	state      *setState // nil only before the first Load
 	leaseUntil time.Time
-	// conflict is set when the store returned the applied Revision with
-	// other content. Writing stops until a higher Revision arrives.
+	// highest is the highest Revision the store ever returned for the key
+	// set in a valid state, applied or refused. Nothing below it is
+	// accepted.
+	highest uint64
+	// conflict is set when the store returned a state that contradicts the
+	// applied one: the same Revision with other content, or a higher
+	// Revision that maps a known generation to another real key. Writing
+	// stops until a Revision above highest arrives without a contradiction.
 	conflict bool
 }
 
@@ -145,7 +153,7 @@ func newEngine(ctx context.Context, cfg EngineConfig, now func() time.Time) (*En
 	case cfg.LoadTimeout <= 0 || cfg.LoadTimeout >= cfg.LeaseDuration:
 		return nil, fmt.Errorf("%w: load timeout must be positive and shorter than the lease duration", ErrInvalidConfig)
 	}
-	e := &Engine{cfg: cfg, now: now, sets: make(map[string]*keySet, len(cfg.KeyNames))}
+	e := &Engine{cfg: cfg, now: now, sets: make(map[string]*keySet, len(cfg.KeyNames)), refreshing: make(chan struct{}, 1)}
 	e.cfg.KeyNames = append([]string(nil), cfg.KeyNames...)
 	for i, name := range e.cfg.KeyNames {
 		if !sealed.ValidName(name) {
@@ -168,18 +176,32 @@ func newEngine(ctx context.Context, cfg EngineConfig, now func() time.Time) (*En
 //   - a state with a higher Revision replaces the local one, and its lease
 //     starts;
 //   - the same Revision with the same content extends the lease;
-//   - a lower Revision, an invalid state and a missing key set change
-//     nothing and extend nothing;
-//   - the same Revision with other content stops encryption for the key set
-//     until a higher Revision arrives.
+//   - a Revision below the highest one seen, an invalid state and a missing
+//     key set change nothing and extend nothing;
+//   - a state that contradicts the applied one — the same Revision with
+//     other content, or a higher Revision in which a generation the Engine
+//     knows names another real key — is not applied and stops encryption
+//     for the key set until a still higher Revision arrives without a
+//     contradiction. The mapping from a generation to its real key never
+//     changes; a store that changes it would make old values unreadable.
 //
 // A lease runs from the moment Refresh started the Load, so a slow answer
-// does not lengthen it. Refresh returns nil when every key set was confirmed,
-// ErrStoreUnavailable otherwise, and the context's error when ctx ended; key
-// sets that were confirmed are updated in every case. Calls are serialized.
+// does not lengthen it. A state whose lease has already run out when the
+// answer is applied still replaces an older one, but does not count as
+// confirmed.
+//
+// Refresh returns nil when every key set was confirmed, ErrStoreUnavailable
+// otherwise, and the context's error when ctx ended. Each key set is handled
+// on its own: those that were confirmed are updated and extended also when
+// Refresh returns an error for another. Calls are serialized; a call that
+// waits for another one returns when its ctx ends.
 func (e *Engine) Refresh(ctx context.Context) error {
-	e.refreshing.Lock()
-	defer e.refreshing.Unlock()
+	select {
+	case e.refreshing <- struct{}{}:
+	case <-ctx.Done():
+		return contextError(ctx)
+	}
+	defer func() { <-e.refreshing }()
 	if err := contextError(ctx); err != nil {
 		return err
 	}
@@ -203,7 +225,7 @@ func (e *Engine) Refresh(ctx context.Context) error {
 		if set == nil || seen[states[i].KeyName] != 1 {
 			continue
 		}
-		if set.apply(&states[i], start, e.cfg.LeaseDuration) {
+		if set.apply(&states[i], start, e.now(), e.cfg.LeaseDuration) {
 			confirmed++
 		}
 	}
@@ -230,9 +252,9 @@ func (e *Engine) load(ctx context.Context) (states []KeySetState, ok bool) {
 	return states, true
 }
 
-// apply handles one state read by a Load that started at start. It reports
-// whether the state confirmed the key set.
-func (s *keySet) apply(in *KeySetState, start time.Time, leaseDuration time.Duration) bool {
+// apply handles one state read by a Load that started at start and is
+// applied at now. It reports whether the state confirmed the key set.
+func (s *keySet) apply(in *KeySetState, start, now time.Time, leaseDuration time.Duration) bool {
 	next, ok := validate(in)
 	if !ok {
 		return false
@@ -244,19 +266,41 @@ func (s *keySet) apply(in *KeySetState, start time.Time, leaseDuration time.Dura
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	switch {
-	case s.state == nil || next.revision > s.state.revision:
+	case next.revision < s.highest:
+		// Also the applied Revision, once a higher one was refused: an
+		// older answer must not clear that conflict.
+		return false
+	case next.revision > s.highest:
+		s.highest = next.revision
+		if s.state != nil && next.remaps(s.state) {
+			s.conflict = true
+			return false
+		}
 		// From here on nothing is sealed under the previous state: seals
 		// hold the read side of mu from their last check on.
 		s.state = next
 		s.conflict = false
-	case next.revision < s.state.revision:
-		return false
 	case s.conflict || !next.equal(s.state):
+		// The highest Revision again, with other content than the applied
+		// state or after it was refused.
 		s.conflict = true
 		return false
 	}
 	s.leaseUntil = start.Add(lease)
-	return true
+	// A slow Load can use up the whole lease. The state is in place, but
+	// the key set is not confirmed.
+	return s.fresh(now)
+}
+
+// remaps reports whether a generation that prev knows names another real
+// key in st.
+func (st *setState) remaps(prev *setState) bool {
+	for version, meta := range st.versions {
+		if old, ok := prev.versions[version]; ok && old.KeyID != meta.KeyID {
+			return true
+		}
+	}
+	return false
 }
 
 // validate checks a state under the rules of reseal.NewStatic for one key
@@ -327,7 +371,7 @@ func (s *keySet) writable(now time.Time, want *setState) (*setState, reseal.KeyM
 	case !s.fresh(now):
 		return nil, reseal.KeyMetadata{}, fmt.Errorf("%w: key set state not confirmed in time", ErrLeaseExpired)
 	case s.conflict:
-		return nil, reseal.KeyMetadata{}, fmt.Errorf("%w: the store returned conflicting states for one revision", reseal.ErrKeyUnavailable)
+		return nil, reseal.KeyMetadata{}, fmt.Errorf("%w: the store returned a state that contradicts the applied one", reseal.ErrKeyUnavailable)
 	case s.state.current == 0:
 		return nil, reseal.KeyMetadata{}, fmt.Errorf("%w: key set has no encryption key", reseal.ErrKeyUnavailable)
 	}
@@ -364,8 +408,8 @@ type KeySetStatus struct {
 	// LeaseUntil is when the lease of the applied state ends unless a
 	// Refresh extends it.
 	LeaseUntil time.Time
-	// Conflict reports that the store returned the applied Revision with
-	// other content, and that encryption is stopped.
+	// Conflict reports that the store returned a state that contradicts
+	// the applied one, and that encryption is stopped.
 	Conflict bool
 }
 
@@ -400,7 +444,8 @@ func (e *Engine) For(scope reseal.Scope) (*Cipher, error) {
 // before sealing.
 //
 // When a Refresh replaces the state while Encrypt waits for the key or for a
-// slot, Encrypt starts over with the new state; a slot already taken for the
+// slot, Encrypt starts over with the new state, also when the previous key
+// could not be resolved or had no slot left; a slot already taken for the
 // previous key stays spent.
 //
 // Errors: those of reseal.Engine.Encrypt, and ErrLeaseExpired.
@@ -543,6 +588,11 @@ func (e *Engine) sealOnce(ctx context.Context, scope reseal.Scope, set *keySet, 
 	}
 	aead, err := e.aead(ctx, meta.KeyID)
 	if err != nil {
+		// A failure of a key that was replaced meanwhile says nothing about
+		// the new one: start over.
+		if contextError(ctx) == nil && e.replaced(set, state) {
+			return nil, errStateChanged
+		}
 		return nil, err
 	}
 	// Resolve may have waited: check again before spending a slot.
@@ -552,6 +602,10 @@ func (e *Engine) sealOnce(ctx context.Context, scope reseal.Scope, set *keySet, 
 	if err := e.cfg.Consume(ctx, reseal.UsageRequest{KeyID: meta.KeyID, MaxEncryptions: meta.MaxEncryptions}); err != nil {
 		if cerr := contextError(ctx); cerr != nil {
 			return nil, cerr
+		}
+		// Likewise for a slot of a key that was replaced meanwhile.
+		if e.replaced(set, state) {
+			return nil, errStateChanged
 		}
 		return nil, fmt.Errorf("%w: generation %d", reseal.ErrUsageDenied, meta.Version)
 	}
@@ -567,6 +621,13 @@ func (e *Engine) sealOnce(ctx context.Context, scope reseal.Scope, set *keySet, 
 		return nil, err
 	}
 	return sealed.Seal(aead, scope.ID, scope.KeyName, meta.Version, plaintext), nil
+}
+
+// replaced reports whether state is no longer the state of set.
+func (e *Engine) replaced(set *keySet, state *setState) bool {
+	set.mu.RLock()
+	defer set.mu.RUnlock()
+	return set.state != state
 }
 
 func (e *Engine) open(ctx context.Context, scope reseal.Scope, set *keySet, ciphertext []byte) ([]byte, error) {
