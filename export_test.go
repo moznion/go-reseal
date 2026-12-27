@@ -1,6 +1,10 @@
 package reseal
 
-import "time"
+import (
+	"time"
+
+	"github.com/moznion/go-reseal/internal/sealed"
+)
 
 // Test-only access to unexported pieces. Not part of the public API.
 
@@ -19,10 +23,12 @@ func StoredExpiresAt(e *Engine, keyName string, version uint32) time.Time {
 	return e.sets[keyName].versions[version].ExpiresAt
 }
 
-func BuildAAD(scope Scope, header []byte) []byte { return buildAAD(scope, header) }
+func BuildAAD(scope Scope, header []byte) []byte {
+	return sealed.BuildAAD(scope.ID, scope.KeyName, header)
+}
 
 func EncodeHeader(generation uint32) []byte {
-	h := encodeHeader(generation)
+	h := sealed.EncodeHeader(generation)
 	return h[:]
 }
 
