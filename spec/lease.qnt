@@ -15,7 +15,7 @@
 // still allows encryption and still has a lease.
 //
 // A Revision of the store can contradict the earlier ones, as a state that
-// maps a known generation to another real key does. The Engine does not
+// drops a known generation or maps it to another real key does. The Engine does not
 // apply it, stops encryption, and remembers the highest Revision it has
 // seen: only a Revision above that one, without a contradiction, resumes.
 //
