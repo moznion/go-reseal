@@ -659,6 +659,32 @@ func TestClose(t *testing.T) {
 	}
 }
 
+// After Close every request reports ErrClosed, also one that declares
+// another limit than the key was bound to, and none reaches the allocator.
+func TestClosedTakesPrecedenceOverLimitMismatch(t *testing.T) {
+	a := newAllocator(map[string]uint64{"k": 100})
+	b, _ := newBudget(t, a, 10, 0)
+	consume(t, b, a, 1)
+	wrong := reseal.UsageRequest{KeyID: "k", MaxEncryptions: 4}
+	// Before shutdown the mismatch is a refusal that spends nothing.
+	err := b.Consume(context.Background(), wrong)
+	if !errors.Is(err, managed.ErrUsageUnavailable) || errors.Is(err, managed.ErrClosed) || b.Remaining("k") != 9 {
+		t.Fatalf("before Close: %v, remaining %d", err, b.Remaining("k"))
+	}
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, req := range []reseal.UsageRequest{a.Req("k"), wrong, {KeyID: "new", MaxEncryptions: 4}} {
+		err := b.Consume(context.Background(), req)
+		if !errors.Is(err, managed.ErrClosed) || errors.Is(err, managed.ErrUsageUnavailable) {
+			t.Fatalf("after Close, limit %d: %v", req.MaxEncryptions, err)
+		}
+	}
+	if a.Calls() != 1 {
+		t.Fatalf("calls %d, want 1", a.Calls())
+	}
+}
+
 // Every Close waits for the same shutdown: none returns while the allocator
 // is still at work, so the caller can release what the allocator uses.
 func TestConcurrentCloseWaitsForAllocator(t *testing.T) {

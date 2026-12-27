@@ -156,7 +156,7 @@ func (u *UsageBudget) Consume(ctx context.Context, req reseal.UsageRequest) erro
 				return nil
 			}
 		case bound != 0:
-			return errLimitMismatch
+			return u.mismatch()
 		}
 		inflight, err := b.refill(size, limit, false)
 		if err != nil {
@@ -179,6 +179,17 @@ func (u *UsageBudget) Consume(ctx context.Context, req reseal.UsageRequest) erro
 }
 
 var errLimitMismatch = fmt.Errorf("%w: the declared limit differs from the limit the key is bound to", ErrUsageUnavailable)
+
+// mismatch is the error for a request that declares another limit than the
+// key is bound to. A closed budget reports ErrClosed for every request.
+func (u *UsageBudget) mismatch() error {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.closed {
+		return ErrClosed
+	}
+	return errLimitMismatch
+}
 
 // Retire stops the use of the real key keyID in this process for good. Slots
 // in memory are dropped, callers waiting for a block return at once, and a
@@ -331,7 +342,7 @@ func (b *keyBudget) refill(size, limit uint64, background bool) (<-chan struct{}
 		return nil, b.unavailable()
 	}
 	if bound := b.limit.Load(); bound != 0 && bound != limit {
-		return nil, errLimitMismatch
+		return nil, b.owner.mismatch()
 	}
 	if b.inflight != nil {
 		// Also when that request declares another limit: the caller
