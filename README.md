@@ -311,6 +311,43 @@ defer engine.Close()
 The package ships no store. `Load` must return a current, consistent read of
 the place where the state is maintained, not a cache or a lagging replica.
 
+## Rotation policy
+
+`managed.RotationPolicy` tells the key administrator's job when the current
+real key of a key set needs a successor. It only judges: the job creates
+the key, distributes it and publishes the new generation through the store.
+
+```go
+policy := managed.RotationPolicy{
+	MaxAge:            90 * 24 * time.Hour,
+	MaxEncryptions:    1_000_000_000,
+	PrepareWithin:     7 * 24 * time.Hour, // what the switch takes
+	TargetGenerations: 3,
+}
+decision, err := policy.Evaluate(managed.RotationState{
+	ActivatedAt: activatedAt, // first enabled for writing; never moves
+	Allocated:   allocated,   // slots handed out by the allocator
+	PeakRate:    1000,        // slots per second, at peak
+	Generations: 4,
+	Now:         time.Now(),
+})
+```
+
+- `RotationStop`: the deadline has come or every slot was handed out. The
+  Engines refuse on their own; switch at once.
+- `RotationPrepare`: the deadline, or the exhaustion of the slots at
+  `PeakRate`, is within `PrepareWithin`. At 1000 per second a key of 10^9
+  lasts about 11.6 days, far less than 90 days.
+- `MigrationDue` reports more generations than the target. It asks for
+  re-encryption of old values and never holds back a new generation.
+- Use the allocator's record and its rate, not the number of encryptions:
+  slots lost at restarts are gone too.
+- `policy.Generation` returns the ledger row of a new generation with the
+  policy's deadline and limit.
+- A state that cannot be true, such as more slots handed out than the
+  policy allows, is an error: treat the key as not usable until the records
+  and the policy agree.
+
 ## Stored format v1
 
 | Bytes | Content |
