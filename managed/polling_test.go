@@ -660,6 +660,36 @@ func TestCallerRefreshReschedulesThePoller(t *testing.T) {
 			t.Fatalf("%d store calls", f.store.Calls())
 		}
 	})
+	t.Run("a refresh the store fails", func(t *testing.T) {
+		// No lease changed: the pending poll stays where it was, and it
+		// reaches the store once that has recovered. An answer that
+		// confirms no key set counts the same.
+		for name, breakStore := range map[string]func(s *fakeStore){
+			"error":          func(s *fakeStore) { s.fail = errors.New("down") },
+			"nothing in it":  func(s *fakeStore) { s.omit = map[string]bool{"pii": true} },
+			"invalid answer": func(s *fakeStore) { st := s.states["pii"]; st.Revision = 0; s.states["pii"] = st },
+		} {
+			f, timer := newPollingEngine(t, newStore(piiV2(5)))
+			timer.next(t)
+			good := piiV2(5)
+			f.store.set(breakStore)
+			wantIs(t, f.e.Refresh(ctx), managed.ErrStoreUnavailable)
+			f.store.set(func(s *fakeStore) { s.fail, s.omit = nil, nil })
+			f.store.put(good)
+			select {
+			case d := <-timer.asked:
+				t.Fatalf("%s: the poller planned a new wait of %v", name, d)
+			case <-time.After(20 * time.Millisecond):
+			}
+			calls := f.store.Calls()
+			if d := timer.tick(t); !inRange(d, poll) {
+				t.Fatalf("%s: wait of %v after the poll", name, d)
+			}
+			if f.store.Calls() != calls+1 {
+				t.Fatalf("%s: the original poll did not reach the store", name)
+			}
+		}
+	})
 	t.Run("many refreshes", func(t *testing.T) {
 		// Each one makes the poller plan again; none makes it load.
 		f, timer := newPollingEngine(t, newStore(piiV1()))

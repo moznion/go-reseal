@@ -208,7 +208,7 @@ func newEngine(ctx context.Context, cfg EngineConfig, now func() time.Time, wait
 		}
 		e.sets[name] = &keySet{name: name}
 	}
-	if err := e.refresh(ctx); err != nil {
+	if _, err := e.refresh(ctx); err != nil {
 		return nil, err
 	}
 	// The background work runs on a context of its own: it must outlive
@@ -244,7 +244,7 @@ func (e *Engine) poll() {
 			// A Refresh of a caller changed the leases: plan again.
 			continue
 		}
-		if e.refresh(e.ctx) != nil {
+		if _, err := e.refresh(e.ctx); err != nil {
 			failures++
 		} else {
 			failures = 0
@@ -367,11 +367,12 @@ func (e *Engine) Close() error {
 // background polling; a call that waits for another one returns when its
 // ctx ends.
 func (e *Engine) Refresh(ctx context.Context) error {
-	err := e.refresh(ctx)
-	// The leases may have changed, also when only some key sets were
-	// confirmed: a poller plans its wait again. A call that did not get to
-	// apply an answer leaves the poller's plan alone.
-	if err == nil || errors.Is(err, ErrStoreUnavailable) {
+	renewed, err := e.refresh(ctx)
+	// A lease changed, maybe of only some key sets: a poller plans its wait
+	// again. A call that renewed no lease — the store failed, or the call
+	// ended first — leaves the poller's plan alone, so that it cannot put
+	// off the next poll.
+	if renewed {
 		select {
 		case e.wake <- struct{}{}:
 		default:
@@ -380,29 +381,31 @@ func (e *Engine) Refresh(ctx context.Context) error {
 	return err
 }
 
-func (e *Engine) refresh(ctx context.Context) error {
+// refresh is Refresh; it also reports whether it renewed the lease of at
+// least one key set.
+func (e *Engine) refresh(ctx context.Context) (renewed bool, err error) {
 	select {
 	case e.refreshing <- struct{}{}:
 	case <-ctx.Done():
-		return contextError(ctx)
+		return false, contextError(ctx)
 	}
 	defer func() { <-e.refreshing }()
 	if e.closed.Load() {
-		return ErrClosed
+		return false, ErrClosed
 	}
 	if err := contextError(ctx); err != nil {
-		return err
+		return false, err
 	}
 	start := e.now()
 	states, ok := e.load(ctx)
 	if err := contextError(ctx); err != nil {
-		return err
+		return false, err
 	}
 	if e.closed.Load() {
-		return ErrClosed
+		return false, ErrClosed
 	}
 	if !ok {
-		return fmt.Errorf("%w: load failed", ErrStoreUnavailable)
+		return false, fmt.Errorf("%w: load failed", ErrStoreUnavailable)
 	}
 	// A key set that appears twice is not confirmed: which one is right is
 	// unknown.
@@ -421,9 +424,9 @@ func (e *Engine) refresh(ctx context.Context) error {
 		}
 	}
 	if confirmed != len(e.sets) {
-		return fmt.Errorf("%w: %d of %d key sets confirmed", ErrStoreUnavailable, confirmed, len(e.sets))
+		return confirmed > 0, fmt.Errorf("%w: %d of %d key sets confirmed", ErrStoreUnavailable, confirmed, len(e.sets))
 	}
-	return nil
+	return true, nil
 }
 
 // load calls the store once. It reports false when the store failed,
