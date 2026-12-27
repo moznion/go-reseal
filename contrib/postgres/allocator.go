@@ -52,7 +52,10 @@
 // generation or a key set, and to lower a revision. A restore of the
 // database to an older state lowers revisions all the same; after one, give
 // every key set a revision above the highest one the writers have seen
-// before they refresh again.
+// before they refresh again. If the restore also set back the usage record,
+// raising revisions does not recover the slots already handed out: as
+// described for the Allocator, stop encrypting with the affected real keys
+// and switch to new ones before writing resumes.
 //
 // # Errors
 //

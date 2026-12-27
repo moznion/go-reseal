@@ -248,6 +248,8 @@ commit succeeded.
   settings so that it also holds after a reconnect.
 - Its errors can contain connection details. `managed.UsageBudget` does not
   pass them on; log them where the allocator runs.
+- After a fail-over or a restore that may have lost committed allocations,
+  stop encrypting with the affected real keys and switch to new ones.
 
 ## Key sets from a metadata store
 
@@ -326,7 +328,11 @@ one statement per `Load`.
 - Give the store's role `SELECT` on the two tables and nothing else, and
   write access to the administrator's role only.
 - After a restore of the database to an older state, give every key set a
-  revision above the highest one the writers have seen.
+  revision above the highest one the writers have seen. If the restore also
+  set back `encryption_key_usage`, slots that were already handed out are
+  no longer recorded, and no revision brings them back: stop encrypting with
+  the affected real keys and switch to new ones before writing resumes, as
+  after any loss of committed allocations.
 
 ## Stored format v1
 

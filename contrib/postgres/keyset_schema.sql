@@ -38,8 +38,9 @@ CREATE TABLE encryption_key_versions (
     key_id text NOT NULL CHECK (key_id <> ''),
     can_encrypt boolean NOT NULL DEFAULT false,
     can_decrypt boolean NOT NULL DEFAULT true,
-    -- From this instant on the generation is not used for encryption.
-    expires_at timestamptz,
+    -- From this instant on the generation is not used for encryption. Not
+    -- infinity: a deadline is an instant.
+    expires_at timestamptz CHECK (isfinite(expires_at)),
     -- The limit of the real key, equal to max_encryptions of its row in
     -- encryption_key_usage.
     max_encryptions bigint CHECK (max_encryptions BETWEEN 1 AND 4294967296),
