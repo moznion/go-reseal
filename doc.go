@@ -32,6 +32,9 @@
 // 6-byte header. A ciphertext therefore authenticates only under the Scope and
 // generation it was written with. The real key ID is not part of the AAD.
 //
+// FORMAT.md in the repository is the reference for the format and lists the
+// fixed test vectors.
+//
 // A plaintext is at most 1 MiB; a v1 ciphertext is at most 1 MiB + 34 bytes.
 // Empty plaintexts are valid and decrypt to an empty, non-nil slice.
 //
@@ -43,7 +46,8 @@
 // KeyMetadata.MaxEncryptions, and NewStatic rejects a declaration above 2^32.
 //
 // The Engine does not count. It calls StaticConfig.Consume once, immediately
-// before every seal, with the real key ID. Whoever supplies Consume
+// before every seal, with the real key ID and its declared limit
+// ([UsageRequest]). Whoever supplies Consume
 // guarantees that the total number of granted slots stays within the declared
 // limit, including across restarts and replicas. The package ships no
 // implementation of Consume.

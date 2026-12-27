@@ -5,6 +5,7 @@ import (
 	"unicode/utf8"
 )
 
+// The stored format is specified in FORMAT.md. Keep both in step.
 const (
 	formatV1        byte = 0x01
 	schemeAES256GCM byte = 0x01

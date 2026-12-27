@@ -114,10 +114,14 @@ func budgetOf(m map[string]int) *testBudget {
 	return b
 }
 
-func (b *testBudget) Consume(ctx context.Context, keyID string) error {
+func (b *testBudget) Consume(ctx context.Context, req reseal.UsageRequest) error {
+	keyID := req.KeyID
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.calls++
+	if req.MaxEncryptions == 0 {
+		return errors.New("test: request without a declared limit")
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}

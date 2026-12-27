@@ -15,7 +15,7 @@ go get github.com/moznion/go-reseal
 | `Scope` | What a value is for (`ID`) and which key set protects it (`KeyName`). Both are authenticated. |
 | `KeyMetadata` | One ledger row: generation `Version` of key set `KeyName` is the real key `KeyID`. |
 | `KeyProvider` | Returns the 32-byte key for a `KeyID`. |
-| `StaticConfig.Consume` | Grants one usage slot of a real key before each encryption. |
+| `StaticConfig.Consume` | Grants one usage slot of a real key before each encryption. It receives a `UsageRequest` with the key ID and its declared limit. |
 | `Engine` | Built by `NewStatic` from the above. Never changes afterwards. |
 | `Cipher` | An `Engine` bound to one `Scope` by `Engine.For`. |
 
@@ -54,7 +54,13 @@ if err != nil {
 	return err
 }
 ciphertext, err := email.Encrypt(ctx, []byte("alice@example.com"))
+if err != nil {
+	return err // nothing was sealed; ciphertext is nil
+}
 plaintext, err := email.Decrypt(ctx, ciphertext)
+if err != nil {
+	return err // plaintext is nil
+}
 ```
 
 Register each `Scope` in trusted application code and never take it from input
@@ -88,10 +94,21 @@ need, err := c.NeedsRotation(ctx, stored)
 if err != nil {
 	return err
 }
-if need {
-	stored, err = c.Reencrypt(ctx, stored)
+if !need {
+	return nil
 }
+candidate, err := c.Reencrypt(ctx, stored)
+if err != nil {
+	return err // candidate is nil; keep the stored value and do not write
+}
+// Write candidate only if the record still holds stored (compare-and-swap).
+return store.Replace(ctx, id, stored, candidate)
 ```
+
+Receive the result in a separate variable. On any error — a refused usage
+slot, a failed authentication, a reached deadline, a cancelled context — the
+result is nil, and assigning it to the variable that holds the stored value
+would lose that value. The input slice itself is never modified.
 
 `NeedsRotation` only reads the unauthenticated header; `false` does not prove
 that a value is genuine. `Reencrypt` always authenticates.
@@ -121,6 +138,16 @@ Destroying key material is a separate, irreversible decision.
 working while `CanDecrypt` is set, also in a process started after the
 deadline.
 
+The deadline is an absolute wall-clock instant. A monotonic clock reading in
+`ExpiresAt`, as `time.Now().Add` produces, is dropped, so such a value behaves
+like one loaded from configuration. A wall clock that is set back is not
+detected.
+
+The deadline is checked before the key is resolved, before `Consume` and once
+more immediately before sealing. The guarantee is that the deadline had not
+been reached at that last check. The seal itself, returning the value and your
+write to the store happen after it and are not bounded by the deadline.
+
 ## Usage limit
 
 The standard scheme is AES-256-GCM with random nonces. One real key must not
@@ -129,12 +156,14 @@ restart and migration batch that uses it.
 
 Declare the limit of each encryption key in `KeyMetadata.MaxEncryptions`
 (1 to 2^32). `NewStatic` rejects a missing value, a value above 2^32, and
-different values for the same `KeyID`. The declaration is validated only: the
-`Engine` does not count, and the number of slots that `Consume` grants for the
-key over its whole life must stay within it.
+different values for the same `KeyID`. The `Engine` does not count: the
+number of slots that `Consume` grants for the key over its whole life must
+stay within the declared limit.
 
-The `Engine` calls `Consume(ctx, keyID)` exactly once immediately before each
-seal. If it returns an error, nothing is sealed (`ErrUsageDenied`). A granted
+The `Engine` calls `Consume(ctx, UsageRequest{KeyID, MaxEncryptions})`
+exactly once immediately before each seal. `MaxEncryptions` is the declared
+limit of the key, so your implementation can compare it with the limit in its
+own durable ledger and refuse the slot when they disagree. If it returns an error, nothing is sealed (`ErrUsageDenied`). A granted
 slot is never given back — not when the deadline or the context ends while
 `Consume` waits, and not when your SQL statement fails afterwards.
 
@@ -162,14 +191,11 @@ tests and examples exist for tests only. In production you guarantee:
 
 A ciphertext is 34 bytes longer than its plaintext. Bytes `[2:6]` stay in
 place across schemes, so maintenance jobs may select rotation candidates by
-generation. Generation and scheme are visible to anyone who can read the
-store.
+generation. `Scope.ID`, `Scope.KeyName` and the header are authenticated
+as additional data.
 
-The additional authenticated data is the ASCII string `reseal/v1`, the byte
-length of `Scope.ID` (uint16 big endian), `Scope.ID`, the byte length of
-`Scope.KeyName` (uint16 big endian), `Scope.KeyName`, and the 6-byte header.
-`reseal/v1` is a fixed protocol constant. The real key ID is not part of
-the AAD.
+[FORMAT.md](FORMAT.md) is the reference for the format: the exact byte rules,
+the additional authenticated data and the fixed test vectors.
 
 ## Errors
 
@@ -228,7 +254,8 @@ branch, and opens an issue labelled `fuzz-failure` when a target fails.
 
 `quint verify` runs the Apalache model checker and needs Java; `mise.toml`
 pins Java and Node for it. The module `sealWithoutRecheck` omits the deadline
-check after `Consume` and is expected to produce a counterexample.
+check after `Consume`. `spec/expect-violation.sh` checks that it violates
+`noLateSeal` and fails when the checker stops for any other reason.
 
 `spec/seal.qnt` is a [Quint](https://quint-lang.org) model of the steps
 between the deadline checks, `Consume` and the seal, with several writers

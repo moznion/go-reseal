@@ -96,9 +96,11 @@ jobs:
       # preinstalled on the runner.
       - name: Verify
         run: $QUINT verify spec/seal.qnt --main=sealMVP --invariant=safety --max-steps=20
-      - name: The model without the re-check must fail
+      # The deliberately broken model must violate noLateSeal, and only that:
+      # its budget invariant still holds. The script fails when the checker
+      # finds no violation and when it stops for any other reason.
+      - name: The model without the re-check keeps the budget invariant
+        run: $QUINT run spec/seal.qnt --main=sealWithoutRecheck --invariant=budgetHolds --max-steps=40 --max-samples=20000
+      - name: The model without the re-check seals after the deadline
         run: |
-          if $QUINT verify spec/seal.qnt --main=sealWithoutRecheck --invariant=safety --max-steps=20; then
-            echo "expected a counterexample" >&2
-            exit 1
-          fi
+          spec/expect-violation.sh sealWithoutRecheck noLateSeal 'lateSeals: [1-9]'

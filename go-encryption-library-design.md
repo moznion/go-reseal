@@ -66,6 +66,8 @@ Core は ID の業務上の正しさを判断できない。信頼するアプ�
 
 ## 3. 保存形式 v1
 
+実装が従うバイト単位の規則と固定テストベクターは、リポジトリの FORMAT.md にまとめる。この章は決定の理由を含めて同じ内容を説明する。
+
 **決定**　標準形式は先頭 6 バイトを固定する。利用側が参照する鍵世代の位置と長さを、方式やペイロードの変更後も維持する。この位置情報は保守用の候補抽出に限って公開する。
 
 | Go のバイト範囲 | 内容 | 規約 |
@@ -139,11 +141,16 @@ type KeyProvider interface {
 type StaticConfig struct {
     Metadata []KeyMetadata
     Keys KeyProvider
-    Consume func(ctx context.Context, keyID string) error
+    Consume func(ctx context.Context, req UsageRequest) error
+}
+
+type UsageRequest struct {
+    KeyID string
+    MaxEncryptions uint64 // 台帳が KeyID に宣言した上限
 }
 ```
 
-NewStatic(cfg StaticConfig) は台帳をコピーし、集合名と世代の組で索引を作る。空の台帳、不正な名前、空の KeyID、世代 0、重複、同一集合の複数の書き込み先、Keys の欠落を拒否する。同じ鍵集合で同じ KeyID を複数の世代に割り当てた台帳も拒否する。別の鍵集合が同じ KeyID を参照する台帳は許可し、使用枠を合算する。書き込み先には CanDecrypt、ExpiresAt の設定、1 以上の MaxEncryptions、Consume を必須とする。MaxEncryptions は実鍵の全期間・全プロセス・全別名を合算した暗号化回数の上限で、2^32 を超える値は書き込み先以外の行でも拒否する。同じ KeyID の行は同じ値を宣言するか 0 のままにし、異なる値は拒否する。NewStatic は宣言を検証するだけで、Engine は回数を数えない。Consume の供給元が、その実鍵に付与する枠の累計を MaxEncryptions 以下に保つ。ExpiresAt が過去でも初期化は成功する。現在時刻が ExpiresAt 以降の間は Encrypt と Reencrypt を ErrEncryptionExpired で拒否し、CanDecrypt が真なら Decrypt は成功する。期限後に再起動したプロセスも復号を続けられる。読み取り専用の集合は現行なしで許可し、Encrypt と Reencrypt は失敗させる。全体が読み取り専用なら Consume は不要。For は鍵素材の取得や枠の消費を行わない。世代の再利用や鍵素材の差し替えなど、過去の配備との矛盾は運用側が履歴と照合する。
+NewStatic(cfg StaticConfig) は台帳をコピーし、集合名と世代の組で索引を作る。空の台帳、不正な名前、空の KeyID、世代 0、重複、同一集合の複数の書き込み先、Keys の欠落を拒否する。同じ鍵集合で同じ KeyID を複数の世代に割り当てた台帳も拒否する。別の鍵集合が同じ KeyID を参照する台帳は許可し、使用枠を合算する。書き込み先には CanDecrypt、ExpiresAt の設定、1 以上の MaxEncryptions、Consume を必須とする。MaxEncryptions は実鍵の全期間・全プロセス・全別名を合算した暗号化回数の上限で、2^32 を超える値は書き込み先以外の行でも拒否する。同じ KeyID の行は同じ値を宣言するか 0 のままにし、異なる値は拒否する。NewStatic は宣言を検証し、Engine は Seal のたびに実鍵 ID と宣言値を UsageRequest として Consume に渡す。Engine は回数を数えない。Consume の供給元は、宣言値を自分の永続台帳の上限と照合し、その実鍵に付与する枠の累計を MaxEncryptions 以下に保つ。ExpiresAt が過去でも初期化は成功する。現在時刻が ExpiresAt 以降の間は Encrypt と Reencrypt を ErrEncryptionExpired で拒否し、CanDecrypt が真なら Decrypt は成功する。期限後に再起動したプロセスも復号を続けられる。ExpiresAt は壁時計の絶対時刻として扱い、NewStatic は単調時計の読みを取り除く。期限は鍵解決の前、Consume の前、Seal の直前に確認する。保証するのは最後の確認の時点で期限に達していないことであり、Seal の完了と呼び出し元による保存はその後に起こる。壁時計の巻き戻しは検出しない。読み取り専用の集合は現行なしで許可し、Encrypt と Reencrypt は失敗させる。全体が読み取り専用なら Consume は不要。For は鍵素材の取得や枠の消費を行わない。世代の再利用や鍵素材の差し替えなど、過去の配備との矛盾は運用側が履歴と照合する。
 
 静的な台帳と鍵を起動時に注入する。鍵素材は秘密管理基盤から供給し、管理 DB・Polling・Lease は不要。台帳は再起動時に再構築できる版管理済みの設定とし、旧世代は復号専用で残せる。新鍵をまず全リーダーへ配布し、旧プロセスを停止・排出してから書き込み世代を変更する。緊急時は外部で旧プロセスの使用を遮断する。
 

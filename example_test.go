@@ -28,15 +28,16 @@ func (k exampleKeys) Resolve(_ context.Context, keyID string) ([32]byte, error) 
 // operator records a finite, non-reusable allotment per real key in a durable
 // ledger before start-up and hands it to exactly one process, once. A counter
 // that comes back after a restart breaks the 2^32 limit.
-func exampleBudget(n int64, keyIDs ...string) func(context.Context, string) error {
+func exampleBudget(n int64, keyIDs ...string) func(context.Context, reseal.UsageRequest) error {
 	remaining := map[string]*atomic.Int64{}
 	for _, id := range keyIDs {
 		remaining[id] = new(atomic.Int64)
 		remaining[id].Store(n)
 	}
-	return func(_ context.Context, keyID string) error {
-		r, ok := remaining[keyID]
-		if !ok || r.Add(-1) < 0 {
+	return func(_ context.Context, req reseal.UsageRequest) error {
+		r, ok := remaining[req.KeyID]
+		// The allotment must fit the limit the ledger declares for the key.
+		if !ok || uint64(n) > req.MaxEncryptions || r.Add(-1) < 0 {
 			return errors.New("no usage slot left")
 		}
 		return nil
@@ -103,7 +104,10 @@ func Example_rotation() {
 	before := build(
 		reseal.KeyMetadata{KeyName: "pii", KeyID: "pii-key-001", Version: 1, CanEncrypt: true, CanDecrypt: true, ExpiresAt: deadline, MaxEncryptions: 1_000_000_000},
 	)
-	stored, _ := before.Encrypt(ctx, scope, []byte("alice@example.com"))
+	stored, err := before.Encrypt(ctx, scope, []byte("alice@example.com"))
+	if err != nil {
+		panic(err)
+	}
 	fmt.Println("written with generation", generation(stored))
 
 	// 2. Deploy generation 2 as decrypt-only to every reader first. Then stop
@@ -115,9 +119,18 @@ func Example_rotation() {
 	)
 
 	// 3. Migrate: the application scans its store, and for each candidate
-	//    re-encrypts and writes the result back with its own conflict check.
-	if need, _ := after.NeedsRotation(ctx, scope, stored); need {
-		stored, _ = after.Reencrypt(ctx, scope, stored)
+	//    re-encrypts into a separate variable. Only on success does it write
+	//    the result back, with its own conflict check.
+	need, err := after.NeedsRotation(ctx, scope, stored)
+	if err != nil {
+		panic(err)
+	}
+	if need {
+		candidate, err := after.Reencrypt(ctx, scope, stored)
+		if err != nil {
+			panic(err) // stored is still intact
+		}
+		stored = candidate // stands for a compare-and-swap in the store
 	}
 	fmt.Println("migrated to generation", generation(stored))
 
@@ -126,10 +139,75 @@ func Example_rotation() {
 	final := build(
 		reseal.KeyMetadata{KeyName: "pii", KeyID: "pii-key-002", Version: 2, CanEncrypt: true, CanDecrypt: true, ExpiresAt: deadline, MaxEncryptions: 1_000_000_000},
 	)
-	plaintext, _ := final.Decrypt(ctx, scope, stored)
+	plaintext, err := final.Decrypt(ctx, scope, stored)
+	if err != nil {
+		panic(err)
+	}
 	fmt.Printf("%s\n", plaintext)
 	// Output:
 	// written with generation 1
 	// migrated to generation 2
 	// alice@example.com
+}
+
+// A failed re-encryption returns nil. Keep the result in its own variable so
+// that the stored value survives, and do not write anything back.
+func Example_migrationFailure() {
+	ctx := context.Background()
+	scope := reseal.Scope{ID: "account.email.v1", KeyName: "pii"}
+	keys := exampleKeys{"pii-key-001": {1}, "pii-key-002": {2}} // test-only keys
+	deadline := time.Now().Add(90 * 24 * time.Hour)
+	old := reseal.KeyMetadata{KeyName: "pii", KeyID: "pii-key-001", Version: 1, CanEncrypt: true, CanDecrypt: true, ExpiresAt: deadline, MaxEncryptions: 1}
+	writer, err := reseal.NewStatic(reseal.StaticConfig{
+		Metadata: []reseal.KeyMetadata{old}, Keys: keys, Consume: exampleBudget(1, "pii-key-001"),
+	})
+	if err != nil {
+		panic(err)
+	}
+	stored, err := writer.Encrypt(ctx, scope, []byte("alice@example.com"))
+	if err != nil {
+		panic(err)
+	}
+
+	// The new key has no usage slot left (test-only budget of 0).
+	old.CanEncrypt = false
+	migrator, err := reseal.NewStatic(reseal.StaticConfig{
+		Metadata: []reseal.KeyMetadata{
+			old,
+			{KeyName: "pii", KeyID: "pii-key-002", Version: 2, CanEncrypt: true, CanDecrypt: true, ExpiresAt: deadline, MaxEncryptions: 1},
+		},
+		Keys: keys, Consume: exampleBudget(0, "pii-key-002"),
+	})
+	if err != nil {
+		panic(err)
+	}
+
+	writes := 0
+	migrate := func(stored []byte) error {
+		candidate, err := migrator.Reencrypt(ctx, scope, stored)
+		if err != nil {
+			return err // candidate is nil: nothing to write
+		}
+		_ = candidate
+		writes++ // stands for a compare-and-swap in the store
+		return nil
+	}
+
+	err = migrate(stored)
+	fmt.Println("usage denied:", errors.Is(err, reseal.ErrUsageDenied))
+
+	damaged := append([]byte(nil), stored...)
+	damaged[len(damaged)-1] ^= 1
+	err = migrate(damaged)
+	fmt.Println("authentication failed:", errors.Is(err, reseal.ErrAuthenticationFailed))
+
+	plaintext, err := migrator.Decrypt(ctx, scope, stored)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Printf("writes: %d, stored value still reads: %s\n", writes, plaintext)
+	// Output:
+	// usage denied: true
+	// authentication failed: true
+	// writes: 0, stored value still reads: alice@example.com
 }

@@ -1,8 +1,10 @@
 package reseal_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -55,19 +57,22 @@ func TestBudgetBoundary(t *testing.T) {
 	}
 }
 
-// Consume is called exactly once per seal, with the real key ID.
+// Consume is called exactly once per seal, with the real key ID and the limit
+// the ledger declares for it.
 func TestConsumeOncePerSeal(t *testing.T) {
 	ctx := context.Background()
 	var mu sync.Mutex
 	var got []string
-	consume := func(_ context.Context, keyID string) error {
+	consume := func(_ context.Context, req reseal.UsageRequest) error {
 		mu.Lock()
 		defer mu.Unlock()
-		got = append(got, keyID)
+		got = append(got, fmt.Sprintf("%s/%d", req.KeyID, req.MaxEncryptions))
 		return nil
 	}
+	current := rw("pii", "real-key-2", 2)
+	current.MaxEncryptions = 12345
 	e, err := reseal.NewStaticWithClock(reseal.StaticConfig{
-		Metadata: []reseal.KeyMetadata{ro("pii", "k1", 1), rw("pii", "real-key-2", 2)},
+		Metadata: []reseal.KeyMetadata{ro("pii", "k1", 1), current},
 		Keys:     keysOf(map[string]byte{"k1": 1, "real-key-2": 2}),
 		Consume:  consume,
 	}, newClock().Now)
@@ -78,7 +83,7 @@ func TestConsumeOncePerSeal(t *testing.T) {
 	noErr(t, err)
 	_, err = e.Decrypt(ctx, emailScope, ct)
 	noErr(t, err)
-	if strings.Join(got, ",") != "real-key-2,real-key-2" {
+	if strings.Join(got, ",") != "real-key-2/12345,real-key-2/12345" {
 		t.Fatalf("Consume calls %v", got)
 	}
 }
@@ -89,7 +94,7 @@ func TestProviderErrorsAreNotExposed(t *testing.T) {
 	secret := errors.New("TOP-SECRET-KEY-MATERIAL")
 	keys := keysOf(map[string]byte{"k1": 1})
 	budget := budgetOf(map[string]int{"k1": 10})
-	failing := func(context.Context, string) error { return secret }
+	failing := func(context.Context, reseal.UsageRequest) error { return secret }
 	e, err := reseal.NewStaticWithClock(reseal.StaticConfig{
 		Metadata: []reseal.KeyMetadata{rw("pii", "k1", 1)}, Keys: keys, Consume: failing,
 	}, newClock().Now)
@@ -209,6 +214,124 @@ func TestEncryptionDeadline(t *testing.T) {
 	}
 	_, err = past.Encrypt(ctx, emailScope, nil)
 	wantErr(t, err, reseal.ErrEncryptionExpired)
+}
+
+// A deadline built with time.Now().Add carries a monotonic clock reading. The
+// Engine keeps the wall-clock instant only, like a deadline read from
+// configuration, and leaves the caller's value alone.
+func TestDeadlineIsWallClock(t *testing.T) {
+	withMonotonic := time.Now().Add(time.Hour)
+	// Time.String prints " m=" only for a value with a monotonic reading.
+	monotonic := func(v time.Time) bool { return strings.Contains(v.String(), " m=") }
+	if !monotonic(withMonotonic) {
+		t.Skip("the clock of this platform has no monotonic reading")
+	}
+	row := rw("pii", "k1", 1)
+	row.ExpiresAt = withMonotonic
+	rows := []reseal.KeyMetadata{row}
+	e, err := reseal.NewStatic(reseal.StaticConfig{
+		Metadata: rows, Keys: keysOf(map[string]byte{"k1": 1}), Consume: budgetOf(map[string]int{"k1": 1}).Consume,
+	})
+	noErr(t, err)
+	stored := reseal.StoredExpiresAt(e, "pii", 1)
+	if monotonic(stored) || !stored.Equal(withMonotonic) {
+		t.Fatalf("stored deadline %v, want the wall-clock instant of %v", stored, withMonotonic)
+	}
+	if !monotonic(rows[0].ExpiresAt) {
+		t.Fatal("NewStatic changed the caller's ledger")
+	}
+	// The same instant read from configuration gives the same stored value.
+	fromConfig, err := time.Parse(time.RFC3339Nano, withMonotonic.Format(time.RFC3339Nano))
+	noErr(t, err)
+	row.ExpiresAt = fromConfig
+	e2, err := reseal.NewStatic(reseal.StaticConfig{
+		Metadata: []reseal.KeyMetadata{row}, Keys: keysOf(map[string]byte{"k1": 1}), Consume: budgetOf(nil).Consume,
+	})
+	noErr(t, err)
+	if !reseal.StoredExpiresAt(e2, "pii", 1).Equal(stored) {
+		t.Fatal("deadlines of the same instant differ")
+	}
+	_, err = e.Encrypt(context.Background(), emailScope, nil)
+	noErr(t, err)
+}
+
+// A migration loop that receives the result in its own variable keeps the
+// stored value and writes nothing when Reencrypt fails for any reason.
+func TestMigrationKeepsSourceOnFailure(t *testing.T) {
+	bg := context.Background()
+	clock := newClock()
+	keys := keysOf(map[string]byte{"k1": 1, "k2": 2})
+	budget := budgetOf(map[string]int{"k1": 1, "k2": 1})
+	source, err := mustEngine(t, clock, keys, budget, rw("pii", "k1", 1)).Encrypt(bg, emailScope, []byte("alice"))
+	noErr(t, err)
+	e := mustEngine(t, clock, keys, budget, ro("pii", "k1", 1), rw("pii", "k2", 2))
+
+	store := map[string][]byte{"row": bytes.Clone(source)}
+	writes := 0
+	migrate := func(ctx context.Context) error {
+		stored := store["row"]
+		need, err := e.NeedsRotation(ctx, emailScope, stored)
+		if err != nil || !need {
+			return err
+		}
+		candidate, err := e.Reencrypt(ctx, emailScope, stored)
+		if err != nil {
+			if candidate != nil {
+				t.Fatal("partial result")
+			}
+			return err
+		}
+		store["row"] = candidate
+		writes++
+		return nil
+	}
+	intact := func() {
+		t.Helper()
+		if writes != 0 || !bytes.Equal(store["row"], source) {
+			t.Fatal("a failed migration changed the store")
+		}
+		pt, err := e.Decrypt(bg, emailScope, store["row"])
+		noErr(t, err)
+		if string(pt) != "alice" {
+			t.Fatalf("got %q", pt)
+		}
+	}
+
+	// Usage refused: the only slot of the new key is spent elsewhere.
+	_, err = e.Encrypt(bg, emailScope, nil)
+	noErr(t, err)
+	wantErr(t, migrate(bg), reseal.ErrUsageDenied)
+	intact()
+
+	// Context ended.
+	canceled, cancel := context.WithCancel(bg)
+	cancel()
+	wantErr(t, migrate(canceled), context.Canceled)
+	intact()
+
+	// Deadline reached.
+	clock.Set(expiry)
+	wantErr(t, migrate(bg), reseal.ErrEncryptionExpired)
+	intact()
+	clock.Set(t0)
+
+	// Authentication failed: the damaged record is kept for inspection.
+	store["row"][len(store["row"])-1] ^= 1
+	damaged := bytes.Clone(store["row"])
+	wantErr(t, migrate(bg), reseal.ErrAuthenticationFailed)
+	if writes != 0 || !bytes.Equal(store["row"], damaged) {
+		t.Fatal("a failed migration changed the store")
+	}
+	store["row"] = bytes.Clone(source)
+
+	// With a slot available the same loop migrates and writes once.
+	budget.mu.Lock()
+	budget.remaining["k2"] = 1
+	budget.mu.Unlock()
+	noErr(t, migrate(bg))
+	if writes != 1 || generationOf(store["row"]) != 2 {
+		t.Fatalf("writes %d, generation %d", writes, generationOf(store["row"]))
+	}
 }
 
 // The deadline passes while Consume or Resolve waits. After Consume the slot
@@ -347,7 +470,7 @@ func TestContext(t *testing.T) {
 	ctx := &flipCtx{Context: context.Background()}
 	refusing, err := reseal.NewStaticWithClock(reseal.StaticConfig{
 		Metadata: []reseal.KeyMetadata{rw("pii", "k1", 1)}, Keys: keys,
-		Consume: func(context.Context, string) error {
+		Consume: func(context.Context, reseal.UsageRequest) error {
 			ctx.set(context.Canceled)
 			return errors.New("interrupted: SECRET")
 		},

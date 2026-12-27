@@ -185,7 +185,7 @@ func (e *Engine) seal(ctx context.Context, scope Scope, set *keySet, plaintext [
 	if err := e.writeAllowed(ctx, meta); err != nil {
 		return nil, err
 	}
-	if err := e.consume(ctx, meta.KeyID); err != nil {
+	if err := e.consume(ctx, UsageRequest{KeyID: meta.KeyID, MaxEncryptions: meta.MaxEncryptions}); err != nil {
 		if cerr := contextError(ctx); cerr != nil {
 			return nil, cerr
 		}

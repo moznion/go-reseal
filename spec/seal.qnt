@@ -8,9 +8,15 @@
 //
 // The module checks that the number of seals never exceeds the slots granted,
 // that granted slots never exceed the allotment and never come back, and that
-// no value is sealed at or after the deadline. With RECHECK = false the check
-// after Consume is skipped and the last property is violated, which shows
-// that the check is necessary.
+// no value passes the last deadline check at or after the deadline. With
+// RECHECK = false the check after Consume is skipped and the last property is
+// violated, which shows that the check is necessary.
+//
+// The action finish treats the last deadline check and the seal as one atomic
+// step. In the Go code the process can be paused between them, so the
+// guarantee is the one the model states: the deadline had not been reached at
+// the last check. Neither the model nor the code bounds the time at which the
+// seal completes or the value is stored.
 module seal {
   const WRITERS: Set[str]
   const ALLOTMENT: int

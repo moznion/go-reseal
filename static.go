@@ -45,6 +45,13 @@ type KeyMetadata struct {
 	// ExpiresAt is the encryption deadline. It is required when CanEncrypt
 	// is set. From this instant on, Encrypt and Reencrypt fail with
 	// ErrEncryptionExpired; decryption is not affected.
+	//
+	// The deadline is an absolute wall-clock instant. NewStatic drops a
+	// monotonic clock reading, so a value from time.Now().Add behaves like
+	// one loaded from configuration. The deadline is checked for the last
+	// time immediately before sealing: it had not been reached at that
+	// check, while the seal itself and the caller's write come after it. A
+	// wall clock that is set back is not detected.
 	ExpiresAt time.Time
 	// MaxEncryptions declares the total number of encryptions allowed for
 	// the real key KeyID over its whole life, summed over every process,
@@ -52,9 +59,10 @@ type KeyMetadata struct {
 	// 1 to 2^32, the limit of AES-GCM with random nonces. Rows that share a
 	// KeyID must declare the same value or leave it 0.
 	//
-	// NewStatic validates the declaration only. The Engine does not count:
-	// the supplier of StaticConfig.Consume keeps the slots it grants for the
-	// key within this number.
+	// NewStatic validates the declaration and the Engine passes it to
+	// StaticConfig.Consume in every UsageRequest. The Engine does not count:
+	// the supplier of Consume keeps the slots it grants for the key within
+	// this number.
 	MaxEncryptions uint64
 }
 
@@ -74,21 +82,31 @@ type StaticConfig struct {
 	Metadata []KeyMetadata
 	// Keys resolves the key material of every KeyID in Metadata.
 	Keys KeyProvider
-	// Consume commits one usage slot of the real key keyID and returns nil,
-	// or returns an error without granting a slot. It is required when any
-	// row sets CanEncrypt and must be safe for concurrent use.
+	// Consume commits one usage slot of the real key req.KeyID and returns
+	// nil, or returns an error without granting a slot. It is required when
+	// any row sets CanEncrypt and must be safe for concurrent use.
 	//
 	// The Engine calls it exactly once immediately before each seal and never
 	// gives a slot back, even when the operation fails afterwards. The
 	// supplier guarantees that the slots granted for one real key, summed
-	// over all processes, aliases and restarts, never exceed the
-	// MaxEncryptions declared for it.
-	Consume func(ctx context.Context, keyID string) error
+	// over all processes, aliases and restarts, never exceed
+	// req.MaxEncryptions.
+	Consume func(ctx context.Context, req UsageRequest) error
+}
+
+// UsageRequest asks for one usage slot of a real key.
+type UsageRequest struct {
+	// KeyID is the real key that is about to seal one value.
+	KeyID string
+	// MaxEncryptions is the limit the ledger declares for KeyID. The
+	// supplier of Consume compares it with the limit of its own durable
+	// ledger and refuses the slot when they disagree or when granting it
+	// would exceed the limit. The Engine does not count.
+	MaxEncryptions uint64
 }
 
 type keySet struct {
 	versions map[uint32]KeyMetadata
-	keyIDs   map[string]struct{}
 	current  uint32 // 0 when the set is read-only
 }
 
@@ -117,7 +135,7 @@ func (s *keySet) writable() (KeyMetadata, error) {
 type Engine struct {
 	sets    map[string]*keySet
 	keys    KeyProvider
-	consume func(ctx context.Context, keyID string) error
+	consume func(ctx context.Context, req UsageRequest) error
 	now     func() time.Time
 }
 
@@ -151,6 +169,8 @@ func newStatic(cfg StaticConfig, now func() time.Time) (*Engine, error) {
 	}
 	sets := make(map[string]*keySet)
 	declared := make(map[string]uint64) // KeyID to its non-zero MaxEncryptions
+	type setKey struct{ keyName, keyID string }
+	usedKeyIDs := make(map[setKey]struct{}) // key IDs already used in a key set
 	for i, meta := range cfg.Metadata {
 		if !validName(meta.KeyName) {
 			return nil, errorf(ErrInvalidConfig, "metadata[%d]: key name must be 1 to %d bytes of valid UTF-8", i, maxNameSize)
@@ -163,13 +183,13 @@ func newStatic(cfg StaticConfig, now func() time.Time) (*Engine, error) {
 		}
 		set := sets[meta.KeyName]
 		if set == nil {
-			set = &keySet{versions: make(map[uint32]KeyMetadata), keyIDs: make(map[string]struct{})}
+			set = &keySet{versions: make(map[uint32]KeyMetadata)}
 			sets[meta.KeyName] = set
 		}
 		if _, dup := set.versions[meta.Version]; dup {
 			return nil, errorf(ErrInvalidConfig, "metadata[%d]: duplicate version %d in its key set", i, meta.Version)
 		}
-		if _, dup := set.keyIDs[meta.KeyID]; dup {
+		if _, dup := usedKeyIDs[setKey{meta.KeyName, meta.KeyID}]; dup {
 			return nil, errorf(ErrInvalidConfig, "metadata[%d]: key ID is already used by another version of its key set", i)
 		}
 		if meta.MaxEncryptions > maxEncryptionsPerKey {
@@ -196,8 +216,11 @@ func newStatic(cfg StaticConfig, now func() time.Time) (*Engine, error) {
 			}
 			set.current = meta.Version
 		}
+		// Round(0) drops the monotonic clock reading: the deadline is a
+		// wall-clock instant however the caller built it.
+		meta.ExpiresAt = meta.ExpiresAt.Round(0)
 		set.versions[meta.Version] = meta
-		set.keyIDs[meta.KeyID] = struct{}{}
+		usedKeyIDs[setKey{meta.KeyName, meta.KeyID}] = struct{}{}
 	}
 	return &Engine{sets: sets, keys: cfg.Keys, consume: cfg.Consume, now: now}, nil
 }

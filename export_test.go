@@ -14,6 +14,11 @@ func NewStaticWithClock(cfg StaticConfig, now func() time.Time) (*Engine, error)
 	return newStatic(cfg, now)
 }
 
+// StoredExpiresAt returns the deadline the Engine keeps for a ledger row.
+func StoredExpiresAt(e *Engine, keyName string, version uint32) time.Time {
+	return e.sets[keyName].versions[version].ExpiresAt
+}
+
 func BuildAAD(scope Scope, header []byte) []byte { return buildAAD(scope, header) }
 
 func EncodeHeader(generation uint32) []byte {
