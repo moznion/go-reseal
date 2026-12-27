@@ -1,4 +1,4 @@
-package colseal_test
+package reseal_test
 
 import (
 	"bytes"
@@ -6,10 +6,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/moznion/go-colseal"
+	"github.com/moznion/go-reseal"
 )
 
-func v1Engine(t testing.TB) (*colseal.Engine, *testKeys, *testBudget) {
+func v1Engine(t testing.TB) (*reseal.Engine, *testKeys, *testBudget) {
 	keys := keysOf(map[string]byte{"k1": 1, "k2": 2})
 	budget := budgetOf(map[string]int{"k1": 1000, "k2": 1000})
 	return mustEngine(t, newClock(), keys, budget, rw("pii", "k1", 1)), keys, budget
@@ -22,7 +22,7 @@ func TestRoundTrip(t *testing.T) {
 	for i := range binary {
 		binary[i] = byte(i)
 	}
-	largest := bytes.Repeat([]byte{0xA5}, colseal.MaxPlaintextSize)
+	largest := bytes.Repeat([]byte{0xA5}, reseal.MaxPlaintextSize)
 	for name, pt := range map[string][]byte{"nil": nil, "empty": {}, "binary": binary, "limit": largest} {
 		t.Run(name, func(t *testing.T) {
 			in := bytes.Clone(pt)
@@ -31,8 +31,8 @@ func TestRoundTrip(t *testing.T) {
 			if !bytes.Equal(in, pt) {
 				t.Fatal("Encrypt modified its input")
 			}
-			if len(ct) != len(pt)+colseal.MinCiphertextSize {
-				t.Fatalf("ciphertext length %d, want %d", len(ct), len(pt)+colseal.MinCiphertextSize)
+			if len(ct) != len(pt)+reseal.MinCiphertextSize {
+				t.Fatalf("ciphertext length %d, want %d", len(ct), len(pt)+reseal.MinCiphertextSize)
 			}
 			saved := bytes.Clone(ct)
 			got, err := e.Decrypt(ctx, emailScope, ct)
@@ -75,8 +75,8 @@ func TestLengthLimits(t *testing.T) {
 	ctx := context.Background()
 	e, keys, budget := v1Engine(t)
 
-	out, err := e.Encrypt(ctx, emailScope, make([]byte, colseal.MaxPlaintextSize+1))
-	wantErr(t, err, colseal.ErrInvalidLength)
+	out, err := e.Encrypt(ctx, emailScope, make([]byte, reseal.MaxPlaintextSize+1))
+	wantErr(t, err, reseal.ErrInvalidLength)
 	if out != nil {
 		t.Fatal("partial result on failure")
 	}
@@ -84,12 +84,12 @@ func TestLengthLimits(t *testing.T) {
 		t.Fatal("oversized plaintext reached the key provider or the budget")
 	}
 
-	ct, err := e.Encrypt(ctx, emailScope, make([]byte, colseal.MaxPlaintextSize))
+	ct, err := e.Encrypt(ctx, emailScope, make([]byte, reseal.MaxPlaintextSize))
 	noErr(t, err)
 	tooLong := append(bytes.Clone(ct), 0)
 	for _, op := range decryptOps(e) {
 		out, err := op.run(ctx, tooLong)
-		wantErr(t, err, colseal.ErrInvalidLength)
+		wantErr(t, err, reseal.ErrInvalidLength)
 		if out != nil {
 			t.Fatalf("%s: partial result on failure", op.name)
 		}
@@ -103,7 +103,7 @@ type ctOp struct {
 
 // decryptOps returns the operations that take a ciphertext, through both the
 // direct and the bound API.
-func decryptOps(e *colseal.Engine) []ctOp {
+func decryptOps(e *reseal.Engine) []ctOp {
 	c, err := e.For(emailScope)
 	if err != nil {
 		panic(err)
@@ -137,12 +137,12 @@ func TestTruncation(t *testing.T) {
 				t.Fatalf("%s: partial result for %d bytes", op.name, n)
 			}
 			switch {
-			case n < colseal.MinCiphertextSize:
-				wantErr(t, err, colseal.ErrInvalidLength)
+			case n < reseal.MinCiphertextSize:
+				wantErr(t, err, reseal.ErrInvalidLength)
 			case strings.HasSuffix(op.name, "NeedsRotation"):
 				noErr(t, err) // structure and generation are still valid
 			default:
-				wantErr(t, err, colseal.ErrAuthenticationFailed)
+				wantErr(t, err, reseal.ErrAuthenticationFailed)
 			}
 		}
 	}
@@ -167,16 +167,16 @@ func TestMalformedHeader(t *testing.T) {
 		in   []byte
 		want error
 	}{
-		{"nil", nil, colseal.ErrInvalidLength},
-		{"empty", []byte{}, colseal.ErrInvalidLength},
-		{"format 0", set(0, 0), colseal.ErrInvalidFormat},
-		{"format 2", set(0, 2), colseal.ErrInvalidFormat},
-		{"scheme 0", set(1, 0), colseal.ErrInvalidFormat},
-		{"scheme 2", set(1, 2), colseal.ErrInvalidFormat},
-		{"generation 0", set(5, 0), colseal.ErrInvalidFormat},
-		{"unknown generation", set(5, 9), colseal.ErrKeyUnavailable},
-		{"plaintext passed as ciphertext", []byte("this is not a ciphertext but it is long enough"), colseal.ErrInvalidFormat},
-		{"short with bad format", []byte{9, 9, 9}, colseal.ErrInvalidLength},
+		{"nil", nil, reseal.ErrInvalidLength},
+		{"empty", []byte{}, reseal.ErrInvalidLength},
+		{"format 0", set(0, 0), reseal.ErrInvalidFormat},
+		{"format 2", set(0, 2), reseal.ErrInvalidFormat},
+		{"scheme 0", set(1, 0), reseal.ErrInvalidFormat},
+		{"scheme 2", set(1, 2), reseal.ErrInvalidFormat},
+		{"generation 0", set(5, 0), reseal.ErrInvalidFormat},
+		{"unknown generation", set(5, 9), reseal.ErrKeyUnavailable},
+		{"plaintext passed as ciphertext", []byte("this is not a ciphertext but it is long enough"), reseal.ErrInvalidFormat},
+		{"short with bad format", []byte{9, 9, 9}, reseal.ErrInvalidLength},
 	}
 	for _, c := range cases {
 		for _, op := range decryptOps(e) {
@@ -215,10 +215,10 @@ func TestTamperDetection(t *testing.T) {
 			class := classOf(t, err)
 			switch {
 			case i >= 6:
-				if class != colseal.ErrAuthenticationFailed {
+				if class != reseal.ErrAuthenticationFailed {
 					t.Fatalf("byte %d bit %d: %v", i, bit, err)
 				}
-			case class != colseal.ErrInvalidFormat && class != colseal.ErrKeyUnavailable && class != colseal.ErrAuthenticationFailed:
+			case class != reseal.ErrInvalidFormat && class != reseal.ErrKeyUnavailable && class != reseal.ErrAuthenticationFailed:
 				t.Fatalf("byte %d bit %d: %v", i, bit, err)
 			}
 			out, err := e.Reencrypt(ctx, emailScope, mod)
@@ -232,7 +232,7 @@ func TestTamperDetection(t *testing.T) {
 		mod := bytes.Clone(ct)
 		mod[5] = g
 		_, err := e.Decrypt(ctx, emailScope, mod)
-		wantErr(t, err, colseal.ErrAuthenticationFailed)
+		wantErr(t, err, reseal.ErrAuthenticationFailed)
 	}
 	if budget.Calls() != before {
 		t.Fatal("authentication failures consumed budget")
@@ -249,19 +249,19 @@ func TestScopeSeparation(t *testing.T) {
 		rw("pii", "k1", 1), rw("pii2", "k1", 1), rw("other", "k1-other-id", 1))
 	ct, err := e.Encrypt(ctx, emailScope, []byte("alice"))
 	noErr(t, err)
-	for _, s := range []colseal.Scope{
+	for _, s := range []reseal.Scope{
 		{ID: "account.email.v2", KeyName: "pii"},
 		{ID: "account.email.v1", KeyName: "pii2"},
 		{ID: "account.email.v1", KeyName: "other"},
 		{ID: "account.email.v1\x00", KeyName: "pii"},
 	} {
 		pt, err := e.Decrypt(ctx, s, ct)
-		wantErr(t, err, colseal.ErrAuthenticationFailed)
+		wantErr(t, err, reseal.ErrAuthenticationFailed)
 		if pt != nil {
 			t.Fatal("partial result")
 		}
 		out, err := e.Reencrypt(ctx, s, ct)
-		wantErr(t, err, colseal.ErrAuthenticationFailed)
+		wantErr(t, err, reseal.ErrAuthenticationFailed)
 		if out != nil {
 			t.Fatal("partial result")
 		}
@@ -282,7 +282,7 @@ func TestScopeValidation(t *testing.T) {
 	budget := budgetOf(map[string]int{"k1": 100})
 	e := mustEngine(t, newClock(), keys, budget, rw("pii", "k1", 1), rw(long, "k1", 1))
 
-	valid := []colseal.Scope{
+	valid := []reseal.Scope{
 		{ID: long, KeyName: "pii"},
 		{ID: "x", KeyName: long},
 		{ID: "顧客.住所.v1", KeyName: "pii"},
@@ -303,7 +303,7 @@ func TestScopeValidation(t *testing.T) {
 	ct, err := e.Encrypt(ctx, emailScope, []byte("v"))
 	noErr(t, err)
 	callsBefore, keyCallsBefore := budget.Calls(), keys.TotalCalls()
-	invalid := []colseal.Scope{
+	invalid := []reseal.Scope{
 		{},
 		{ID: "", KeyName: "pii"},
 		{ID: "x", KeyName: ""},
@@ -316,27 +316,27 @@ func TestScopeValidation(t *testing.T) {
 	}
 	for _, s := range invalid {
 		c, err := e.For(s)
-		wantErr(t, err, colseal.ErrInvalidScope)
+		wantErr(t, err, reseal.ErrInvalidScope)
 		if c != nil {
 			t.Fatal("For returned a Cipher with an error")
 		}
 		out, err := e.Encrypt(ctx, s, []byte("v"))
-		wantErr(t, err, colseal.ErrInvalidScope)
+		wantErr(t, err, reseal.ErrInvalidScope)
 		if out != nil {
 			t.Fatal("partial result")
 		}
 		out, err = e.Decrypt(ctx, s, ct)
-		wantErr(t, err, colseal.ErrInvalidScope)
+		wantErr(t, err, reseal.ErrInvalidScope)
 		if out != nil {
 			t.Fatal("partial result")
 		}
 		out, err = e.Reencrypt(ctx, s, ct)
-		wantErr(t, err, colseal.ErrInvalidScope)
+		wantErr(t, err, reseal.ErrInvalidScope)
 		if out != nil {
 			t.Fatal("partial result")
 		}
 		_, err = e.NeedsRotation(ctx, s, ct)
-		wantErr(t, err, colseal.ErrInvalidScope)
+		wantErr(t, err, reseal.ErrInvalidScope)
 	}
 	if budget.Calls() != callsBefore || keys.TotalCalls() != keyCallsBefore {
 		t.Fatal("invalid scopes reached the key provider or the budget")

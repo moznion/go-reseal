@@ -1,10 +1,10 @@
-# go-colseal 設計書 — カラム暗号化と鍵ローテーション
+# go-reseal 設計書 — 用途別の値の暗号化と鍵ローテーション
 
-2026-12-27 ｜ `moznion/go-colseal` の実装仕様案。Go モジュールは `github.com/moznion/go-colseal`、パッケージ名は `colseal`。
+2026-12-27 ｜ `moznion/go-reseal` の実装仕様案。Go モジュールは `github.com/moznion/go-reseal`、パッケージ名は `reseal`。
 
 ## 1. 目的と実装順
 
-DB のカラム暗号化を主な用途とし、バイト列を用途別に暗号化し、鍵を更新しても過去の値を読み出せるようにする。呼び出し元は SQL、キャッシュ、キュー、ファイルのいずれでもよい。ライブラリは保存先の走査や更新を実行しない。
+バイト列を用途別に暗号化し、鍵を更新しても過去の値を読み出せるようにする。保存先には依存せず、呼び出し元は SQL、キャッシュ、キュー、ファイルのいずれでもよい。DB のカラムは代表的な用途の一つである。ライブラリは保存先の走査や更新を実行しない。
 
 | 実装単位 | 担当 | 提供時期 |
 |---|---|---|
@@ -37,9 +37,9 @@ type Operations interface {
 NewStatic は §4 の台帳・鍵解決・使用許可を検証し `(*Engine, error)` を返す。Engine.For(scope) は不正な ID や未知の鍵集合を拒否し、`(*Cipher, error)` を返す。束縛済み Cipher には同じ 4 操作を Scope 引数なしで提供する。鍵が一時的に使えなければ対応する操作を失敗させる。
 
 ```go
-// e は初期化済みの *colseal.Engine。保存先に依存しない例。
-func protect(ctx context.Context, e *colseal.Engine, data []byte) ([]byte, error) {
-    c, err := e.For(colseal.Scope{ID: "account.email.v1", KeyName: "pii"})
+// e は初期化済みの *reseal.Engine。保存先に依存しない例。
+func protect(ctx context.Context, e *reseal.Engine, data []byte) ([]byte, error) {
+    c, err := e.For(reseal.Scope{ID: "account.email.v1", KeyName: "pii"})
     if err != nil { return nil, err }
     return c.Encrypt(ctx, data)
 }
@@ -81,28 +81,28 @@ Core は ID の業務上の正しさを判断できない。信頼するアプ�
 
 Core は Go 1.24 以上を対象とし、方式 0x01 の生成と復号を一元管理する。32 バイトの鍵で aes.NewCipher を呼び、cipher.NewGCMWithRandomNonce に渡す。Seal/Open の nonce 引数は空。Seal が返す nonce 付き出力をそのままヘッダーに続ける。未知の形式・方式・世代 0・長さ不正は拒否する。
 
-AAD は次の順に連結する。固定の ASCII 文字列 sqletch/v1、Scope.ID の UTF-8 バイト長（uint16 BE）、Scope.ID、鍵集合名の同形式の長さ、鍵集合名、格納する 6 バイトのヘッダー。ID と名前は各 1〜65535 バイト、UTF-8 の完全一致、終端 NUL なし、暗黙の正規化なし。不正な UTF-8 を含む ID と名前は拒否する。実鍵 ID は AAD に含めない。ヘッダー以外は信頼済み設定から組み立てる。保存先の名前だけの変更は同じ ID を保てるが、ID・鍵集合名の変更は旧設定で読み新設定で再暗号化する。
+AAD は次の順に連結する。固定の ASCII 文字列 reseal/v1、Scope.ID の UTF-8 バイト長（uint16 BE）、Scope.ID、鍵集合名の同形式の長さ、鍵集合名、格納する 6 バイトのヘッダー。ID と名前は各 1〜65535 バイト、UTF-8 の完全一致、終端 NUL なし、暗黙の正規化なし。不正な UTF-8 を含む ID と名前は拒否する。実鍵 ID は AAD に含めない。ヘッダー以外は信頼済み設定から組み立てる。保存先の名前だけの変更は同じ ID を保てるが、ID・鍵集合名の変更は旧設定で読み新設定で再暗号化する。
 
 §2 の account.email.v1、世代 1 の期待 AAD（hex）
 
 ```text
-73716c657463682f763100106163636f756e742e656d61696c2e76310003706969010100000001
+72657365616c2f763100106163636f756e742e656d61696c2e76310003706969010100000001
 ```
 
 同じ Scope の世代 256、0x01020304、0xFFFFFFFF の期待 AAD（hex）。ヘッダーは末尾の 6 バイト。
 
 ```text
-73716c657463682f763100106163636f756e742e656d61696c2e76310003706969010100000100
-73716c657463682f763100106163636f756e742e656d61696c2e76310003706969010101020304
-73716c657463682f763100106163636f756e742e656d61696c2e763100037069690101ffffffff
+72657365616c2f763100106163636f756e742e656d61696c2e76310003706969010100000100
+72657365616c2f763100106163636f756e742e656d61696c2e76310003706969010101020304
+72657365616c2f763100106163636f756e742e656d61696c2e763100037069690101ffffffff
 ```
 
-仕様の所有者は本モジュール。固定の ASCII プレフィックス sqletch/v1 は既存設計の互換性のため残すプロトコル定数であり、Go の依存は生じない。アプリ別に勝手に変更しない。破壊的変更には新しい形式番号と旧デコーダの保持期間、移行手順を要求する。Scope の定義と暗号化したデータの形式バージョンを混同しない。
+仕様の所有者は本モジュール。固定の ASCII プレフィックス reseal/v1 は形式 v1 のプロトコル定数であり、アプリ別に変更しない。破壊的変更には新しい形式番号と旧デコーダの保持期間、移行手順を要求する。Scope の定義と暗号化したデータの形式バージョンを混同しない。
 
 **復号互換試験**　上記 AAD、テスト専用の全バイトゼロの 32 バイト鍵、平文 hex `616c696365` に対する暗号文の一例を示す。新規暗号化では毎回ランダムな nonce を使い、この値との一致は要求しない。世代 256、0x01020304、0xFFFFFFFF とマルチバイトの Scope を含む固定暗号文は、Ruby の OpenSSL で本実装と独立に生成し、testdata/v1_vectors.json に置く。
 
 ```text
-0101000000019fbb3eed73e04857a4bb2e547d0918217abd40ff4b9400b8c865e3ab0ba63bbb5d
+010100000001d3c31af365ab8c1f8ce3cd946f6b70685b0690f887c2a9fccc8312d33f92d47c72
 ```
 
 ## 4. 鍵台帳と静的構成
@@ -163,7 +163,7 @@ Consume は成功時に指定された実鍵の 1 枠を確定消費する。呼
 
 ## 5. 外部アプリとの相互運用
 
-以下は利用側の定義を使った接続例。go-colseal に生成コード専用の型や依存は追加しない。§2〜4 と §8 の Core 試験だけで単独リリースできる。
+以下は利用側の定義を使った接続例。go-reseal に生成コード専用の型や依存は追加しない。§2〜4 と §8 の Core 試験だけで単独リリースできる。
 
 ### 接続契約 v1
 
@@ -178,14 +178,14 @@ type Cipher interface {
 type BindCipher func(id, keyName string) (Cipher, error)
 ```
 
-生成コードは宣言した ID と鍵集合名を組にして初期化時に BindCipher を呼ぶ。例えば email には account.email.v1 と pii を渡す。アプリ側の次の関数では、gen は生成パッケージ、`colseal` は `moznion/go-colseal` のパッケージ名。アプリ側で `import "github.com/moznion/go-colseal"` を使用する。関数の戻り値を gen.Cipher と明記して Go の型を合わせる。
+生成コードは宣言した ID と鍵集合名を組にして初期化時に BindCipher を呼ぶ。例えば email には account.email.v1 と pii を渡す。アプリ側の次の関数では、gen は生成パッケージ、`reseal` は `moznion/go-reseal` のパッケージ名。アプリ側で `import "github.com/moznion/go-reseal"` を使用する。関数の戻り値を gen.Cipher と明記して Go の型を合わせる。
 
 ```go
 // e は配備時に許可した組だけを受け取る。
-func bind(e *colseal.Engine) gen.BindCipher {
+func bind(e *reseal.Engine) gen.BindCipher {
     if e == nil { return nil }
     return func(id, keyName string) (gen.Cipher, error) {
-        c, err := e.For(colseal.Scope{ID: id, KeyName: keyName})
+        c, err := e.For(reseal.Scope{ID: id, KeyName: keyName})
         if err != nil { return nil, err }
         return c, nil
     }

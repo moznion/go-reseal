@@ -1,12 +1,11 @@
-# go-colseal
+# go-reseal
 
-`colseal` encrypts byte strings per purpose — typically database columns — and
-keeps old values readable across key rotations. It converts one value at a
-time and is independent of where the value is stored: SQL, caches, queues or
-files. The core depends only on the Go standard library (Go 1.24 or later).
+`reseal` encrypts byte strings per purpose and keeps old values readable
+across key rotations. It converts one value at a time and is independent of
+where the value is stored: database columns, caches, queues or files. The core depends only on the Go standard library (Go 1.24 or later).
 
 ```sh
-go get github.com/moznion/go-colseal
+go get github.com/moznion/go-reseal
 ```
 
 ## Overview
@@ -36,8 +35,8 @@ or retain their inputs, and return no partial result on failure.
 ## Minimal configuration
 
 ```go
-engine, err := colseal.NewStatic(colseal.StaticConfig{
-	Metadata: []colseal.KeyMetadata{{
+engine, err := reseal.NewStatic(reseal.StaticConfig{
+	Metadata: []reseal.KeyMetadata{{
 		KeyName: "pii", KeyID: "pii-key-001", Version: 1,
 		CanEncrypt: true, CanDecrypt: true,
 		ExpiresAt: encryptionDeadline, // required for an encryption key
@@ -49,7 +48,7 @@ if err != nil {
 	return err
 }
 
-email, err := engine.For(colseal.Scope{ID: "account.email.v1", KeyName: "pii"})
+email, err := engine.For(reseal.Scope{ID: "account.email.v1", KeyName: "pii"})
 if err != nil {
 	return err
 }
@@ -159,10 +158,10 @@ place across schemes, so maintenance jobs may select rotation candidates by
 generation. Generation and scheme are visible to anyone who can read the
 store.
 
-The additional authenticated data is the ASCII string `sqletch/v1`, the byte
+The additional authenticated data is the ASCII string `reseal/v1`, the byte
 length of `Scope.ID` (uint16 big endian), `Scope.ID`, the byte length of
 `Scope.KeyName` (uint16 big endian), `Scope.KeyName`, and the 6-byte header.
-`sqletch/v1` is a fixed protocol constant. The real key ID is not part of
+`reseal/v1` is a fixed protocol constant. The real key ID is not part of
 the AAD.
 
 ## Errors

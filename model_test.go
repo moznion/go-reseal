@@ -1,4 +1,4 @@
-package colseal_test
+package reseal_test
 
 import (
 	"bytes"
@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/moznion/go-colseal"
+	"github.com/moznion/go-reseal"
 )
 
 // rowState enumerates every shape one ledger row can take.
@@ -23,8 +23,8 @@ const (
 	rowStates
 )
 
-func (s rowState) row(keyID string, version uint32) (colseal.KeyMetadata, bool) {
-	m := colseal.KeyMetadata{KeyName: "pii", KeyID: keyID, Version: version}
+func (s rowState) row(keyID string, version uint32) (reseal.KeyMetadata, bool) {
+	m := reseal.KeyMetadata{KeyName: "pii", KeyID: keyID, Version: version}
 	switch s {
 	case absent:
 		return m, false
@@ -71,7 +71,7 @@ func TestAgainstReferenceModel(t *testing.T) {
 			for _, withConsume := range []bool{false, true} {
 				name := fmt.Sprintf("v1=%d v2=%d consume=%v", s1, s2, withConsume)
 				states := map[uint32]rowState{1: s1, 2: s2, 3: absent}
-				var rows []colseal.KeyMetadata
+				var rows []reseal.KeyMetadata
 				if m, ok := s1.row("k1", 1); ok {
 					rows = append(rows, m)
 				}
@@ -79,11 +79,11 @@ func TestAgainstReferenceModel(t *testing.T) {
 					rows = append(rows, m)
 				}
 				budget := budgetOf(map[string]int{"k1": 100, "k2": 100})
-				cfg := colseal.StaticConfig{Metadata: rows, Keys: keys}
+				cfg := reseal.StaticConfig{Metadata: rows, Keys: keys}
 				if withConsume {
 					cfg.Consume = budget.Consume
 				}
-				e, err := colseal.NewStaticWithClock(cfg, clock.Now)
+				e, err := reseal.NewStaticWithClock(cfg, clock.Now)
 
 				writers := 0
 				for _, s := range []rowState{s1, s2} {
@@ -97,7 +97,7 @@ func TestAgainstReferenceModel(t *testing.T) {
 					if err == nil || e != nil {
 						t.Fatalf("%s: invalid ledger accepted", name)
 					}
-					wantErr(t, err, colseal.ErrInvalidConfig)
+					wantErr(t, err, reseal.ErrInvalidConfig)
 					continue
 				}
 				noErr(t, err)
@@ -111,9 +111,9 @@ func TestAgainstReferenceModel(t *testing.T) {
 				var sealErr error
 				switch {
 				case current == 0:
-					sealErr = colseal.ErrKeyUnavailable
+					sealErr = reseal.ErrKeyUnavailable
 				case states[current] == writableExpired:
-					sealErr = colseal.ErrEncryptionExpired
+					sealErr = reseal.ErrEncryptionExpired
 				}
 				seals := 0
 				expect := func(op string, out []byte, err, want error) {
@@ -141,7 +141,7 @@ func TestAgainstReferenceModel(t *testing.T) {
 				for g, ct := range inputs {
 					var readErr error
 					if !states[g].readable() {
-						readErr = colseal.ErrKeyUnavailable
+						readErr = reseal.ErrKeyUnavailable
 					}
 					pt, err := e.Decrypt(ctx, emailScope, ct)
 					expect("Decrypt", pt, err, readErr)
@@ -152,7 +152,7 @@ func TestAgainstReferenceModel(t *testing.T) {
 					need, err := e.NeedsRotation(ctx, emailScope, ct)
 					switch {
 					case readErr != nil || current == 0:
-						expect("NeedsRotation", nil, err, colseal.ErrKeyUnavailable)
+						expect("NeedsRotation", nil, err, reseal.ErrKeyUnavailable)
 					default:
 						noErr(t, err)
 						if need != (g != current) {

@@ -6,7 +6,7 @@ require "json"
 require "securerandom"
 
 def aad(id, name, header)
-  "sqletch/v1".b + [id.bytesize].pack("n") + id.b + [name.bytesize].pack("n") + name.b + header
+  "reseal/v1".b + [id.bytesize].pack("n") + id.b + [name.bytesize].pack("n") + name.b + header
 end
 
 def seal(key, id, name, generation, plaintext)
@@ -28,7 +28,9 @@ end
 
 seq = (0..31).to_a.pack("C*")
 rev = (0..31).map { |i| 255 - i }.pack("C*")
+zero = ([0] * 32).pack("C*")
 out = [
+  seal(zero, "account.email.v1", "pii", 1, "alice".b),
   seal(seq, "account.email.v1", "pii", 256, "alice".b),
   seal(seq, "account.email.v1", "pii", 0x01020304, "".b),
   seal(rev, "account.email.v1", "pii", 0xFFFFFFFF, [0, 255, 128, 127, 10, 0].pack("C*")),

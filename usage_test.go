@@ -1,4 +1,4 @@
-package colseal_test
+package reseal_test
 
 import (
 	"context"
@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/moznion/go-colseal"
+	"github.com/moznion/go-reseal"
 )
 
 // The Nth request succeeds, the N+1st is refused, and slots are never
@@ -29,12 +29,12 @@ func TestBudgetBoundary(t *testing.T) {
 	}
 	for range 3 {
 		out, err := e.Encrypt(ctx, emailScope, []byte("v"))
-		wantErr(t, err, colseal.ErrUsageDenied)
+		wantErr(t, err, reseal.ErrUsageDenied)
 		if out != nil {
 			t.Fatal("partial result")
 		}
 		out, err = e.Reencrypt(ctx, emailScope, last)
-		wantErr(t, err, colseal.ErrUsageDenied)
+		wantErr(t, err, reseal.ErrUsageDenied)
 		if out != nil {
 			t.Fatal("partial result")
 		}
@@ -66,8 +66,8 @@ func TestConsumeOncePerSeal(t *testing.T) {
 		got = append(got, keyID)
 		return nil
 	}
-	e, err := colseal.NewStaticWithClock(colseal.StaticConfig{
-		Metadata: []colseal.KeyMetadata{ro("pii", "k1", 1), rw("pii", "real-key-2", 2)},
+	e, err := reseal.NewStaticWithClock(reseal.StaticConfig{
+		Metadata: []reseal.KeyMetadata{ro("pii", "k1", 1), rw("pii", "real-key-2", 2)},
 		Keys:     keysOf(map[string]byte{"k1": 1, "real-key-2": 2}),
 		Consume:  consume,
 	}, newClock().Now)
@@ -90,8 +90,8 @@ func TestProviderErrorsAreNotExposed(t *testing.T) {
 	keys := keysOf(map[string]byte{"k1": 1})
 	budget := budgetOf(map[string]int{"k1": 10})
 	failing := func(context.Context, string) error { return secret }
-	e, err := colseal.NewStaticWithClock(colseal.StaticConfig{
-		Metadata: []colseal.KeyMetadata{rw("pii", "k1", 1)}, Keys: keys, Consume: failing,
+	e, err := reseal.NewStaticWithClock(reseal.StaticConfig{
+		Metadata: []reseal.KeyMetadata{rw("pii", "k1", 1)}, Keys: keys, Consume: failing,
 	}, newClock().Now)
 	noErr(t, err)
 	check := func(err, want error) {
@@ -102,7 +102,7 @@ func TestProviderErrorsAreNotExposed(t *testing.T) {
 		}
 	}
 	out, err := e.Encrypt(ctx, emailScope, []byte("v"))
-	check(err, colseal.ErrUsageDenied)
+	check(err, reseal.ErrUsageDenied)
 	if out != nil {
 		t.Fatal("partial result")
 	}
@@ -113,17 +113,17 @@ func TestProviderErrorsAreNotExposed(t *testing.T) {
 	before := budget.Calls()
 	keys.err = secret
 	out, err = ok.Encrypt(ctx, emailScope, []byte("v"))
-	check(err, colseal.ErrKeyUnavailable)
+	check(err, reseal.ErrKeyUnavailable)
 	if out != nil {
 		t.Fatal("partial result")
 	}
 	out, err = ok.Decrypt(ctx, emailScope, ct)
-	check(err, colseal.ErrKeyUnavailable)
+	check(err, reseal.ErrKeyUnavailable)
 	if out != nil {
 		t.Fatal("partial result")
 	}
 	out, err = ok.Reencrypt(ctx, emailScope, ct)
-	check(err, colseal.ErrKeyUnavailable)
+	check(err, reseal.ErrKeyUnavailable)
 	if out != nil {
 		t.Fatal("partial result")
 	}
@@ -134,9 +134,9 @@ func TestProviderErrorsAreNotExposed(t *testing.T) {
 	keys.err = nil
 	missing := mustEngine(t, newClock(), keysOf(nil), budget, rw("pii", "k1", 1))
 	_, err = missing.Encrypt(ctx, emailScope, []byte("v"))
-	wantErr(t, err, colseal.ErrKeyUnavailable)
+	wantErr(t, err, reseal.ErrKeyUnavailable)
 	_, err = missing.Decrypt(ctx, emailScope, ct)
-	wantErr(t, err, colseal.ErrKeyUnavailable)
+	wantErr(t, err, reseal.ErrKeyUnavailable)
 	if budget.Calls() != before {
 		t.Fatal("a missing key consumed budget")
 	}
@@ -158,18 +158,18 @@ func TestEncryptionDeadline(t *testing.T) {
 	noErr(t, err)
 	consumed, calls := budget.Consumed("k1"), budget.Calls()
 
-	restarted := func() *colseal.Engine { return mustEngine(t, clock, keys, budget, rw("pii", "k1", 1)) }
+	restarted := func() *reseal.Engine { return mustEngine(t, clock, keys, budget, rw("pii", "k1", 1)) }
 	for _, now := range []time.Time{expiry, expiry.Add(time.Nanosecond), expiry.AddDate(10, 0, 0)} {
 		clock.Set(now)
-		for _, eng := range []*colseal.Engine{e, restarted()} {
+		for _, eng := range []*reseal.Engine{e, restarted()} {
 			out, err := eng.Encrypt(ctx, emailScope, []byte("after"))
-			wantErr(t, err, colseal.ErrEncryptionExpired)
+			wantErr(t, err, reseal.ErrEncryptionExpired)
 			if out != nil {
 				t.Fatal("partial result")
 			}
 			keyCallsBefore := keys.TotalCalls()
 			out, err = eng.Reencrypt(ctx, emailScope, ct)
-			wantErr(t, err, colseal.ErrEncryptionExpired)
+			wantErr(t, err, reseal.ErrEncryptionExpired)
 			if out != nil {
 				t.Fatal("partial result")
 			}
@@ -189,7 +189,7 @@ func TestEncryptionDeadline(t *testing.T) {
 			c, err := eng.For(emailScope)
 			noErr(t, err)
 			_, err = c.Encrypt(ctx, nil)
-			wantErr(t, err, colseal.ErrEncryptionExpired)
+			wantErr(t, err, reseal.ErrEncryptionExpired)
 		}
 	}
 	if budget.Consumed("k1") != consumed || budget.Calls() != calls {
@@ -197,8 +197,8 @@ func TestEncryptionDeadline(t *testing.T) {
 	}
 
 	// Restart with the real clock and a deadline long past: reads continue.
-	past, err := colseal.NewStatic(colseal.StaticConfig{
-		Metadata: []colseal.KeyMetadata{{KeyName: "pii", KeyID: "k1", Version: 1, CanEncrypt: true, CanDecrypt: true, ExpiresAt: time.Unix(1, 0)}},
+	past, err := reseal.NewStatic(reseal.StaticConfig{
+		Metadata: []reseal.KeyMetadata{{KeyName: "pii", KeyID: "k1", Version: 1, CanEncrypt: true, CanDecrypt: true, ExpiresAt: time.Unix(1, 0)}},
 		Keys:     keys, Consume: budget.Consume,
 	})
 	noErr(t, err)
@@ -208,7 +208,7 @@ func TestEncryptionDeadline(t *testing.T) {
 		t.Fatalf("got %q", pt)
 	}
 	_, err = past.Encrypt(ctx, emailScope, nil)
-	wantErr(t, err, colseal.ErrEncryptionExpired)
+	wantErr(t, err, reseal.ErrEncryptionExpired)
 }
 
 // The deadline passes while Consume or Resolve waits. After Consume the slot
@@ -225,7 +225,7 @@ func TestDeadlinePassesWhileWaiting(t *testing.T) {
 		clock.Set(expiry.Add(-time.Nanosecond))
 		budget.hook = func() { clock.Set(expiry) }
 		out, err := e.Reencrypt(ctx, emailScope, ct)
-		wantErr(t, err, colseal.ErrEncryptionExpired)
+		wantErr(t, err, reseal.ErrEncryptionExpired)
 		if out != nil {
 			t.Fatal("partial result")
 		}
@@ -240,7 +240,7 @@ func TestDeadlinePassesWhileWaiting(t *testing.T) {
 		e := mustEngine(t, clock, keys, budget, rw("pii", "k1", 1))
 		keys.hook = func() { clock.Set(expiry) }
 		out, err := e.Encrypt(ctx, emailScope, []byte("v"))
-		wantErr(t, err, colseal.ErrEncryptionExpired)
+		wantErr(t, err, reseal.ErrEncryptionExpired)
 		if out != nil || budget.Calls() != 0 {
 			t.Fatal("expired request reached the budget")
 		}
@@ -345,8 +345,8 @@ func TestContext(t *testing.T) {
 
 	// Consume itself reports the cancellation.
 	ctx := &flipCtx{Context: context.Background()}
-	refusing, err := colseal.NewStaticWithClock(colseal.StaticConfig{
-		Metadata: []colseal.KeyMetadata{rw("pii", "k1", 1)}, Keys: keys,
+	refusing, err := reseal.NewStaticWithClock(reseal.StaticConfig{
+		Metadata: []reseal.KeyMetadata{rw("pii", "k1", 1)}, Keys: keys,
 		Consume: func(context.Context, string) error {
 			ctx.set(context.Canceled)
 			return errors.New("interrupted: SECRET")
@@ -375,11 +375,11 @@ func TestSharedRealKeyBudget(t *testing.T) {
 	writers := []func() error{
 		func() error { _, err := e.Encrypt(ctx, emailScope, nil); return err },
 		func() error {
-			_, err := e.Encrypt(ctx, colseal.Scope{ID: "account.phone.v1", KeyName: "pii"}, nil)
+			_, err := e.Encrypt(ctx, reseal.Scope{ID: "account.phone.v1", KeyName: "pii"}, nil)
 			return err
 		},
 		func() error {
-			_, err := e.Encrypt(ctx, colseal.Scope{ID: "invoice.address.v1", KeyName: "billing"}, nil)
+			_, err := e.Encrypt(ctx, reseal.Scope{ID: "invoice.address.v1", KeyName: "billing"}, nil)
 			return err
 		},
 		func() error { _, err := replaced.Encrypt(ctx, emailScope, nil); return err },
@@ -391,13 +391,13 @@ func TestSharedRealKeyBudget(t *testing.T) {
 			ok++
 			continue
 		}
-		wantErr(t, err, colseal.ErrUsageDenied)
+		wantErr(t, err, reseal.ErrUsageDenied)
 	}
 	if ok != n || budget.Consumed("shared") != n {
 		t.Fatalf("succeeded %d, consumed %d, want %d", ok, budget.Consumed("shared"), n)
 	}
 	// Another real key is unaffected.
-	_, err := replaced.Encrypt(ctx, colseal.Scope{ID: "log.actor.v1", KeyName: "audit"}, nil)
+	_, err := replaced.Encrypt(ctx, reseal.Scope{ID: "log.actor.v1", KeyName: "audit"}, nil)
 	noErr(t, err)
 	if budget.Consumed("k2") != 1 {
 		t.Fatalf("consumed k2=%d, want 1", budget.Consumed("k2"))
@@ -412,7 +412,7 @@ func TestConcurrentLastSlot(t *testing.T) {
 		keys := keysOf(map[string]byte{"k1": 1})
 		budget := budgetOf(map[string]int{"k1": slots})
 		e := mustEngine(t, newClock(), keys, budget, rw("pii", "k1", 1), rw("pii2", "k1", 1))
-		bound, err := e.For(colseal.Scope{ID: "account.email.v1", KeyName: "pii2"})
+		bound, err := e.For(reseal.Scope{ID: "account.email.v1", KeyName: "pii2"})
 		noErr(t, err)
 		seed, err := mustEngine(t, newClock(), keys, budgetOf(map[string]int{"k1": 1}), rw("pii", "k1", 1)).Encrypt(ctx, emailScope, []byte("seed"))
 		noErr(t, err)
@@ -450,7 +450,7 @@ func TestConcurrentLastSlot(t *testing.T) {
 				ok++
 				continue
 			}
-			wantErr(t, err, colseal.ErrUsageDenied)
+			wantErr(t, err, reseal.ErrUsageDenied)
 		}
 		if ok != slots || budget.Consumed("k1") != slots || budget.Calls() != workers {
 			t.Fatalf("slots %d: succeeded %d, consumed %d, calls %d", slots, ok, budget.Consumed("k1"), budget.Calls())

@@ -1,4 +1,4 @@
-package colseal_test
+package reseal_test
 
 import (
 	"context"
@@ -8,7 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/moznion/go-colseal"
+	"github.com/moznion/go-reseal"
 )
 
 // exampleKeys is a test-only KeyProvider. In production, load key material
@@ -46,8 +46,8 @@ func exampleBudget(n int64, keyIDs ...string) func(context.Context, string) erro
 // The smallest configuration: one key set with one generation.
 func Example() {
 	ctx := context.Background()
-	engine, err := colseal.NewStatic(colseal.StaticConfig{
-		Metadata: []colseal.KeyMetadata{{
+	engine, err := reseal.NewStatic(reseal.StaticConfig{
+		Metadata: []reseal.KeyMetadata{{
 			KeyName: "pii", KeyID: "pii-key-001", Version: 1,
 			CanEncrypt: true, CanDecrypt: true,
 			ExpiresAt: time.Now().Add(90 * 24 * time.Hour),
@@ -59,7 +59,7 @@ func Example() {
 		panic(err)
 	}
 
-	email, err := engine.For(colseal.Scope{ID: "account.email.v1", KeyName: "pii"})
+	email, err := engine.For(reseal.Scope{ID: "account.email.v1", KeyName: "pii"})
 	if err != nil {
 		panic(err)
 	}
@@ -74,9 +74,9 @@ func Example() {
 	fmt.Printf("%s\n", plaintext)
 
 	// Another Scope cannot read the value.
-	phone, _ := engine.For(colseal.Scope{ID: "account.phone.v1", KeyName: "pii"})
+	phone, _ := engine.For(reseal.Scope{ID: "account.phone.v1", KeyName: "pii"})
 	_, err = phone.Decrypt(ctx, ciphertext)
-	fmt.Println(errors.Is(err, colseal.ErrAuthenticationFailed))
+	fmt.Println(errors.Is(err, reseal.ErrAuthenticationFailed))
 	// Output:
 	// alice@example.com
 	// true
@@ -85,12 +85,12 @@ func Example() {
 // Switching the encryption key and retiring the old one.
 func Example_rotation() {
 	ctx := context.Background()
-	scope := colseal.Scope{ID: "account.email.v1", KeyName: "pii"}
+	scope := reseal.Scope{ID: "account.email.v1", KeyName: "pii"}
 	keys := exampleKeys{"pii-key-001": {1}, "pii-key-002": {2}} // test-only keys
 	consume := exampleBudget(1000, "pii-key-001", "pii-key-002")
 	deadline := time.Now().Add(90 * 24 * time.Hour)
-	build := func(rows ...colseal.KeyMetadata) *colseal.Engine {
-		e, err := colseal.NewStatic(colseal.StaticConfig{Metadata: rows, Keys: keys, Consume: consume})
+	build := func(rows ...reseal.KeyMetadata) *reseal.Engine {
+		e, err := reseal.NewStatic(reseal.StaticConfig{Metadata: rows, Keys: keys, Consume: consume})
 		if err != nil {
 			panic(err)
 		}
@@ -100,7 +100,7 @@ func Example_rotation() {
 
 	// 1. Generation 1 is current.
 	before := build(
-		colseal.KeyMetadata{KeyName: "pii", KeyID: "pii-key-001", Version: 1, CanEncrypt: true, CanDecrypt: true, ExpiresAt: deadline},
+		reseal.KeyMetadata{KeyName: "pii", KeyID: "pii-key-001", Version: 1, CanEncrypt: true, CanDecrypt: true, ExpiresAt: deadline},
 	)
 	stored, _ := before.Encrypt(ctx, scope, []byte("alice@example.com"))
 	fmt.Println("written with generation", generation(stored))
@@ -109,8 +109,8 @@ func Example_rotation() {
 	//    the old writers, drain their work, and rebuild the Engine with
 	//    generation 2 as current. Generation 1 stays decrypt-only.
 	after := build(
-		colseal.KeyMetadata{KeyName: "pii", KeyID: "pii-key-001", Version: 1, CanDecrypt: true},
-		colseal.KeyMetadata{KeyName: "pii", KeyID: "pii-key-002", Version: 2, CanEncrypt: true, CanDecrypt: true, ExpiresAt: deadline},
+		reseal.KeyMetadata{KeyName: "pii", KeyID: "pii-key-001", Version: 1, CanDecrypt: true},
+		reseal.KeyMetadata{KeyName: "pii", KeyID: "pii-key-002", Version: 2, CanEncrypt: true, CanDecrypt: true, ExpiresAt: deadline},
 	)
 
 	// 3. Migrate: the application scans its store, and for each candidate
@@ -123,7 +123,7 @@ func Example_rotation() {
 	// 4. Only after every stored value, backup and replica no longer needs
 	//    generation 1 may the ledger drop it.
 	final := build(
-		colseal.KeyMetadata{KeyName: "pii", KeyID: "pii-key-002", Version: 2, CanEncrypt: true, CanDecrypt: true, ExpiresAt: deadline},
+		reseal.KeyMetadata{KeyName: "pii", KeyID: "pii-key-002", Version: 2, CanEncrypt: true, CanDecrypt: true, ExpiresAt: deadline},
 	)
 	plaintext, _ := final.Decrypt(ctx, scope, stored)
 	fmt.Printf("%s\n", plaintext)

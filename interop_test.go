@@ -1,11 +1,11 @@
-package colseal_test
+package reseal_test
 
 import (
 	"context"
 	"testing"
 	"time"
 
-	"github.com/moznion/go-colseal"
+	"github.com/moznion/go-reseal"
 )
 
 // These two types are what a consuming code generator declares on its side.
@@ -17,14 +17,14 @@ type genCipher interface {
 
 type genBindCipher func(id, keyName string) (genCipher, error)
 
-var _ genCipher = (*colseal.Cipher)(nil)
+var _ genCipher = (*reseal.Cipher)(nil)
 
-func bind(e *colseal.Engine) genBindCipher {
+func bind(e *reseal.Engine) genBindCipher {
 	if e == nil {
 		return nil
 	}
 	return func(id, keyName string) (genCipher, error) {
-		c, err := e.For(colseal.Scope{ID: id, KeyName: keyName})
+		c, err := e.For(reseal.Scope{ID: id, KeyName: keyName})
 		if err != nil {
 			return nil, err
 		}
@@ -39,12 +39,12 @@ func TestConsumerContract(t *testing.T) {
 	}
 	keys := keysOf(map[string]byte{"k1": 1, "k2": 2})
 	budget := budgetOf(map[string]int{"k1": 100, "k2": 100})
-	cfg := func(rows ...colseal.KeyMetadata) *colseal.Engine {
-		e, err := colseal.NewStatic(colseal.StaticConfig{Metadata: rows, Keys: keys, Consume: budget.Consume})
+	cfg := func(rows ...reseal.KeyMetadata) *reseal.Engine {
+		e, err := reseal.NewStatic(reseal.StaticConfig{Metadata: rows, Keys: keys, Consume: budget.Consume})
 		noErr(t, err)
 		return e
 	}
-	live := func(m colseal.KeyMetadata) colseal.KeyMetadata {
+	live := func(m reseal.KeyMetadata) reseal.KeyMetadata {
 		m.ExpiresAt = time.Now().Add(24 * time.Hour)
 		return m
 	}
@@ -86,15 +86,15 @@ func TestConsumerContract(t *testing.T) {
 	phone, err := b("account.phone.v1", "pii")
 	noErr(t, err)
 	_, err = phone.Decrypt(ctx, bound)
-	wantErr(t, err, colseal.ErrAuthenticationFailed)
+	wantErr(t, err, reseal.ErrAuthenticationFailed)
 	billing, err := b("account.email.v1", "billing")
 	noErr(t, err)
 	_, err = billing.Decrypt(ctx, bound)
-	wantErr(t, err, colseal.ErrAuthenticationFailed)
+	wantErr(t, err, reseal.ErrAuthenticationFailed)
 	_, err = b("account.email.v1", "unknown")
-	wantErr(t, err, colseal.ErrInvalidScope)
+	wantErr(t, err, reseal.ErrInvalidScope)
 	_, err = b("", "pii")
-	wantErr(t, err, colseal.ErrInvalidScope)
+	wantErr(t, err, reseal.ErrInvalidScope)
 
 	// Generation switch: rebuild the Engine and the binding. A value written
 	// by the old binding is read while both keys are held, re-encrypted, and

@@ -1,4 +1,4 @@
-package colseal
+package reseal
 
 import "context"
 

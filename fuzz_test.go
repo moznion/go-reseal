@@ -1,4 +1,4 @@
-package colseal_test
+package reseal_test
 
 import (
 	"bytes"
@@ -9,7 +9,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"github.com/moznion/go-colseal"
+	"github.com/moznion/go-reseal"
 )
 
 // referenceOpen decodes format v1 for emailScope without using the package.
@@ -21,7 +21,7 @@ func referenceOpen(data []byte, keys map[uint32][32]byte) ([]byte, bool) {
 	if !ok {
 		return nil, false
 	}
-	aad := []byte("sqletch/v1\x00\x10account.email.v1\x00\x03pii")
+	aad := []byte("reseal/v1\x00\x10account.email.v1\x00\x03pii")
 	aad = append(aad, data[:6]...)
 	block, err := aes.NewCipher(key[:])
 	if err != nil {
@@ -48,7 +48,7 @@ func FuzzDecoder(f *testing.F) {
 
 	seeds := [][]byte{unhex(f, specCiphertextHex)}
 	for _, pt := range [][]byte{nil, []byte("a"), bytes.Repeat([]byte{0xFF}, 100)} {
-		for _, eng := range []*colseal.Engine{old, e} {
+		for _, eng := range []*reseal.Engine{old, e} {
 			ct, err := eng.Encrypt(ctx, emailScope, pt)
 			noErr(f, err)
 			seeds = append(seeds, ct)
@@ -65,7 +65,7 @@ func FuzzDecoder(f *testing.F) {
 	f.Add(bytes.Repeat([]byte{1}, 34))
 	f.Add(append([]byte{1, 2, 0, 0, 0, 1}, make([]byte, 28)...))
 
-	readClasses := []error{colseal.ErrInvalidLength, colseal.ErrInvalidFormat, colseal.ErrKeyUnavailable, colseal.ErrAuthenticationFailed}
+	readClasses := []error{reseal.ErrInvalidLength, reseal.ErrInvalidFormat, reseal.ErrKeyUnavailable, reseal.ErrAuthenticationFailed}
 	oneOf := func(t *testing.T, err error, classes []error) error {
 		class := classOf(t, err)
 		for _, c := range classes {
@@ -100,7 +100,7 @@ func FuzzDecoder(f *testing.F) {
 			t.Fatalf("Decrypt = %x, %v; reference = %x, %v", pt, err, want, ok)
 		}
 
-		generation, perr := colseal.ParseHeader(data)
+		generation, perr := reseal.ParseHeader(data)
 		need, nerr := e.NeedsRotation(ctx, emailScope, data)
 		switch {
 		case perr != nil:
@@ -112,7 +112,7 @@ func FuzzDecoder(f *testing.F) {
 				t.Fatalf("NeedsRotation = %v, %v for generation %d", need, nerr, generation)
 			}
 		default:
-			if nerr == nil || classOf(t, nerr) != colseal.ErrKeyUnavailable || need {
+			if nerr == nil || classOf(t, nerr) != reseal.ErrKeyUnavailable || need {
 				t.Fatalf("NeedsRotation = %v, %v for unknown generation", need, nerr)
 			}
 		}
@@ -157,22 +157,22 @@ func FuzzRoundTrip(f *testing.F) {
 	f.Add("顧客", []byte{0, 255})
 
 	f.Fuzz(func(t *testing.T, id string, plaintext []byte) {
-		scope := colseal.Scope{ID: id, KeyName: "pii"}
+		scope := reseal.Scope{ID: id, KeyName: "pii"}
 		in := bytes.Clone(plaintext)
 		ct, err := e.Encrypt(ctx, scope, plaintext)
 		if id == "" || len(id) > 65535 || !utf8.ValidString(id) {
-			wantErr(t, err, colseal.ErrInvalidScope)
+			wantErr(t, err, reseal.ErrInvalidScope)
 			if ct != nil {
 				t.Fatal("partial result")
 			}
 			return
 		}
-		if len(plaintext) > colseal.MaxPlaintextSize {
-			wantErr(t, err, colseal.ErrInvalidLength)
+		if len(plaintext) > reseal.MaxPlaintextSize {
+			wantErr(t, err, reseal.ErrInvalidLength)
 			return
 		}
 		noErr(t, err)
-		if len(ct) != len(plaintext)+colseal.MinCiphertextSize || !bytes.Equal(in, plaintext) {
+		if len(ct) != len(plaintext)+reseal.MinCiphertextSize || !bytes.Equal(in, plaintext) {
 			t.Fatal("wrong length or modified input")
 		}
 		got, err := e.Decrypt(ctx, scope, ct)
@@ -181,8 +181,8 @@ func FuzzRoundTrip(f *testing.F) {
 			t.Fatal("round trip mismatch")
 		}
 		if len(id) < 65535 {
-			_, err = e.Decrypt(ctx, colseal.Scope{ID: id + "x", KeyName: "pii"}, ct)
-			wantErr(t, err, colseal.ErrAuthenticationFailed)
+			_, err = e.Decrypt(ctx, reseal.Scope{ID: id + "x", KeyName: "pii"}, ct)
+			wantErr(t, err, reseal.ErrAuthenticationFailed)
 		}
 	})
 }

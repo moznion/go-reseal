@@ -1,5 +1,6 @@
-// Package colseal encrypts byte strings per purpose (typically database
-// columns) and keeps old values readable across key rotations.
+// Package reseal encrypts byte strings per purpose and keeps old values
+// readable across key rotations. Database columns, cache entries, queue
+// messages and small files are typical values.
 //
 // The package is storage agnostic: it converts one value at a time and never
 // scans or updates a store. Callers persist ciphertexts, detect concurrent
@@ -26,7 +27,7 @@
 // until the value is decrypted; use it only to select candidates.
 //
 // The additional authenticated data is the concatenation of the ASCII string
-// "sqletch/v1", the byte length of Scope.ID (uint16 big endian), Scope.ID, the
+// "reseal/v1", the byte length of Scope.ID (uint16 big endian), Scope.ID, the
 // byte length of Scope.KeyName (uint16 big endian), Scope.KeyName and the
 // 6-byte header. A ciphertext therefore authenticates only under the Scope and
 // generation it was written with. The real key ID is not part of the AAD.
@@ -53,4 +54,4 @@
 // All methods are safe for concurrent use. Inputs are neither modified nor
 // retained, returned slices are owned by the caller, and no partial result is
 // returned on failure.
-package colseal
+package reseal

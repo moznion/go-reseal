@@ -1,4 +1,4 @@
-package colseal_test
+package reseal_test
 
 import (
 	"context"
@@ -8,13 +8,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/moznion/go-colseal"
+	"github.com/moznion/go-reseal"
 )
 
 var (
 	t0         = time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC)
 	expiry     = t0.Add(time.Hour)
-	emailScope = colseal.Scope{ID: "account.email.v1", KeyName: "pii"}
+	emailScope = reseal.Scope{ID: "account.email.v1", KeyName: "pii"}
 )
 
 // fakeClock is a manually advanced clock. Tests never sleep.
@@ -144,21 +144,21 @@ func (b *testBudget) Calls() int {
 	return b.calls
 }
 
-func rw(name, keyID string, version uint32) colseal.KeyMetadata {
-	return colseal.KeyMetadata{KeyName: name, KeyID: keyID, Version: version, CanEncrypt: true, CanDecrypt: true, ExpiresAt: expiry}
+func rw(name, keyID string, version uint32) reseal.KeyMetadata {
+	return reseal.KeyMetadata{KeyName: name, KeyID: keyID, Version: version, CanEncrypt: true, CanDecrypt: true, ExpiresAt: expiry}
 }
 
-func ro(name, keyID string, version uint32) colseal.KeyMetadata {
-	return colseal.KeyMetadata{KeyName: name, KeyID: keyID, Version: version, CanDecrypt: true}
+func ro(name, keyID string, version uint32) reseal.KeyMetadata {
+	return reseal.KeyMetadata{KeyName: name, KeyID: keyID, Version: version, CanDecrypt: true}
 }
 
-func mustEngine(t testing.TB, clock *fakeClock, keys colseal.KeyProvider, budget *testBudget, rows ...colseal.KeyMetadata) *colseal.Engine {
+func mustEngine(t testing.TB, clock *fakeClock, keys reseal.KeyProvider, budget *testBudget, rows ...reseal.KeyMetadata) *reseal.Engine {
 	t.Helper()
-	cfg := colseal.StaticConfig{Metadata: rows, Keys: keys}
+	cfg := reseal.StaticConfig{Metadata: rows, Keys: keys}
 	if budget != nil {
 		cfg.Consume = budget.Consume
 	}
-	e, err := colseal.NewStaticWithClock(cfg, clock.Now)
+	e, err := reseal.NewStaticWithClock(cfg, clock.Now)
 	if err != nil {
 		t.Fatalf("NewStatic: %v", err)
 	}
@@ -166,9 +166,9 @@ func mustEngine(t testing.TB, clock *fakeClock, keys colseal.KeyProvider, budget
 }
 
 var errorClasses = []error{
-	colseal.ErrInvalidConfig, colseal.ErrInvalidScope, colseal.ErrInvalidFormat,
-	colseal.ErrInvalidLength, colseal.ErrKeyUnavailable, colseal.ErrEncryptionExpired,
-	colseal.ErrAuthenticationFailed, colseal.ErrUsageDenied,
+	reseal.ErrInvalidConfig, reseal.ErrInvalidScope, reseal.ErrInvalidFormat,
+	reseal.ErrInvalidLength, reseal.ErrKeyUnavailable, reseal.ErrEncryptionExpired,
+	reseal.ErrAuthenticationFailed, reseal.ErrUsageDenied,
 	context.Canceled, context.DeadlineExceeded,
 }
 

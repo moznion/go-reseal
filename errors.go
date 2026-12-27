@@ -1,4 +1,4 @@
-package colseal
+package reseal
 
 import (
 	"context"
@@ -12,28 +12,28 @@ import (
 // are never wrapped or quoted, because they may carry secrets.
 var (
 	// ErrInvalidConfig reports a StaticConfig rejected by NewStatic.
-	ErrInvalidConfig = errors.New("colseal: invalid configuration")
+	ErrInvalidConfig = errors.New("reseal: invalid configuration")
 	// ErrInvalidScope reports a Scope whose ID or KeyName is malformed, or
 	// whose KeyName is not in the ledger.
-	ErrInvalidScope = errors.New("colseal: invalid scope")
+	ErrInvalidScope = errors.New("reseal: invalid scope")
 	// ErrInvalidFormat reports a ciphertext with an unknown format version,
 	// an unknown scheme ID or the reserved generation 0.
-	ErrInvalidFormat = errors.New("colseal: invalid ciphertext format")
+	ErrInvalidFormat = errors.New("reseal: invalid ciphertext format")
 	// ErrInvalidLength reports a plaintext above the size limit or a
 	// ciphertext whose length is impossible for its scheme.
-	ErrInvalidLength = errors.New("colseal: invalid length")
+	ErrInvalidLength = errors.New("reseal: invalid length")
 	// ErrKeyUnavailable reports that no usable key exists for the operation:
 	// the key set has no encryption key, the generation is unknown or not
 	// allowed to decrypt, or the KeyProvider failed.
-	ErrKeyUnavailable = errors.New("colseal: key unavailable")
+	ErrKeyUnavailable = errors.New("reseal: key unavailable")
 	// ErrEncryptionExpired reports that the encryption deadline of the
 	// current key has been reached. Decryption is not affected.
-	ErrEncryptionExpired = errors.New("colseal: encryption deadline reached")
+	ErrEncryptionExpired = errors.New("reseal: encryption deadline reached")
 	// ErrAuthenticationFailed reports a ciphertext that does not authenticate
 	// under the given Scope and the key of the generation it names.
-	ErrAuthenticationFailed = errors.New("colseal: authentication failed")
+	ErrAuthenticationFailed = errors.New("reseal: authentication failed")
 	// ErrUsageDenied reports that StaticConfig.Consume refused a usage slot.
-	ErrUsageDenied = errors.New("colseal: usage denied")
+	ErrUsageDenied = errors.New("reseal: usage denied")
 )
 
 func errorf(class error, format string, args ...any) error {
@@ -48,7 +48,7 @@ func contextError(ctx context.Context) error {
 		return nil
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
-		return fmt.Errorf("colseal: %w", context.DeadlineExceeded)
+		return fmt.Errorf("reseal: %w", context.DeadlineExceeded)
 	}
-	return fmt.Errorf("colseal: %w", context.Canceled)
+	return fmt.Errorf("reseal: %w", context.Canceled)
 }

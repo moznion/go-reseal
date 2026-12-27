@@ -1,4 +1,4 @@
-package colseal_test
+package reseal_test
 
 import (
 	"bytes"
@@ -7,57 +7,57 @@ import (
 	"testing"
 	"time"
 
-	"github.com/moznion/go-colseal"
+	"github.com/moznion/go-reseal"
 )
 
 func TestNewStaticValidation(t *testing.T) {
 	keys := keysOf(map[string]byte{"k1": 1, "k2": 2})
 	consume := budgetOf(nil).Consume
-	with := func(m colseal.KeyMetadata, f func(*colseal.KeyMetadata)) colseal.KeyMetadata {
+	with := func(m reseal.KeyMetadata, f func(*reseal.KeyMetadata)) reseal.KeyMetadata {
 		f(&m)
 		return m
 	}
 	long := strings.Repeat("a", 65535)
 
-	invalid := map[string]colseal.StaticConfig{
+	invalid := map[string]reseal.StaticConfig{
 		"empty ledger":       {Keys: keys, Consume: consume},
-		"nil keys":           {Metadata: []colseal.KeyMetadata{rw("pii", "k1", 1)}, Consume: consume},
-		"empty key name":     {Metadata: []colseal.KeyMetadata{rw("", "k1", 1)}, Keys: keys, Consume: consume},
-		"long key name":      {Metadata: []colseal.KeyMetadata{rw(long+"a", "k1", 1)}, Keys: keys, Consume: consume},
-		"non UTF-8 key name": {Metadata: []colseal.KeyMetadata{rw("bad\xff", "k1", 1)}, Keys: keys, Consume: consume},
-		"empty key ID":       {Metadata: []colseal.KeyMetadata{rw("pii", "", 1)}, Keys: keys, Consume: consume},
-		"version 0":          {Metadata: []colseal.KeyMetadata{ro("pii", "k1", 0)}, Keys: keys},
-		"duplicate row":      {Metadata: []colseal.KeyMetadata{ro("pii", "k1", 1), ro("pii", "k1", 1)}, Keys: keys},
-		"duplicate version":  {Metadata: []colseal.KeyMetadata{ro("pii", "k1", 1), ro("pii", "k2", 1)}, Keys: keys},
-		"key ID reused":      {Metadata: []colseal.KeyMetadata{ro("pii", "k1", 1), ro("pii", "k1", 2)}, Keys: keys},
-		"two writers":        {Metadata: []colseal.KeyMetadata{rw("pii", "k1", 1), rw("pii", "k2", 2)}, Keys: keys, Consume: consume},
-		"write without read": {Metadata: []colseal.KeyMetadata{with(rw("pii", "k1", 1), func(m *colseal.KeyMetadata) { m.CanDecrypt = false })}, Keys: keys, Consume: consume},
-		"no deadline":        {Metadata: []colseal.KeyMetadata{with(rw("pii", "k1", 1), func(m *colseal.KeyMetadata) { m.ExpiresAt = time.Time{} })}, Keys: keys, Consume: consume},
-		"no consume":         {Metadata: []colseal.KeyMetadata{rw("pii", "k1", 1)}, Keys: keys},
-		"no consume, mixed":  {Metadata: []colseal.KeyMetadata{ro("pii", "k1", 1), rw("other", "k2", 1)}, Keys: keys},
+		"nil keys":           {Metadata: []reseal.KeyMetadata{rw("pii", "k1", 1)}, Consume: consume},
+		"empty key name":     {Metadata: []reseal.KeyMetadata{rw("", "k1", 1)}, Keys: keys, Consume: consume},
+		"long key name":      {Metadata: []reseal.KeyMetadata{rw(long+"a", "k1", 1)}, Keys: keys, Consume: consume},
+		"non UTF-8 key name": {Metadata: []reseal.KeyMetadata{rw("bad\xff", "k1", 1)}, Keys: keys, Consume: consume},
+		"empty key ID":       {Metadata: []reseal.KeyMetadata{rw("pii", "", 1)}, Keys: keys, Consume: consume},
+		"version 0":          {Metadata: []reseal.KeyMetadata{ro("pii", "k1", 0)}, Keys: keys},
+		"duplicate row":      {Metadata: []reseal.KeyMetadata{ro("pii", "k1", 1), ro("pii", "k1", 1)}, Keys: keys},
+		"duplicate version":  {Metadata: []reseal.KeyMetadata{ro("pii", "k1", 1), ro("pii", "k2", 1)}, Keys: keys},
+		"key ID reused":      {Metadata: []reseal.KeyMetadata{ro("pii", "k1", 1), ro("pii", "k1", 2)}, Keys: keys},
+		"two writers":        {Metadata: []reseal.KeyMetadata{rw("pii", "k1", 1), rw("pii", "k2", 2)}, Keys: keys, Consume: consume},
+		"write without read": {Metadata: []reseal.KeyMetadata{with(rw("pii", "k1", 1), func(m *reseal.KeyMetadata) { m.CanDecrypt = false })}, Keys: keys, Consume: consume},
+		"no deadline":        {Metadata: []reseal.KeyMetadata{with(rw("pii", "k1", 1), func(m *reseal.KeyMetadata) { m.ExpiresAt = time.Time{} })}, Keys: keys, Consume: consume},
+		"no consume":         {Metadata: []reseal.KeyMetadata{rw("pii", "k1", 1)}, Keys: keys},
+		"no consume, mixed":  {Metadata: []reseal.KeyMetadata{ro("pii", "k1", 1), rw("other", "k2", 1)}, Keys: keys},
 	}
 	for name, cfg := range invalid {
 		t.Run(name, func(t *testing.T) {
-			e, err := colseal.NewStatic(cfg)
-			wantErr(t, err, colseal.ErrInvalidConfig)
+			e, err := reseal.NewStatic(cfg)
+			wantErr(t, err, reseal.ErrInvalidConfig)
 			if e != nil {
 				t.Fatal("NewStatic returned an Engine with an error")
 			}
 		})
 	}
 
-	valid := map[string]colseal.StaticConfig{
-		"read-only without consume": {Metadata: []colseal.KeyMetadata{ro("pii", "k1", 1)}, Keys: keys},
-		"deadline in the past":      {Metadata: []colseal.KeyMetadata{with(rw("pii", "k1", 1), func(m *colseal.KeyMetadata) { m.ExpiresAt = t0.AddDate(-20, 0, 0) })}, Keys: keys, Consume: consume},
-		"alias across key sets":     {Metadata: []colseal.KeyMetadata{rw("pii", "k1", 1), rw("pii2", "k1", 7)}, Keys: keys, Consume: consume},
-		"two generations":           {Metadata: []colseal.KeyMetadata{ro("pii", "k1", 1), rw("pii", "k2", 2)}, Keys: keys, Consume: consume},
-		"current is not the latest": {Metadata: []colseal.KeyMetadata{rw("pii", "k1", 1), ro("pii", "k2", 2)}, Keys: keys, Consume: consume},
-		"row without permissions":   {Metadata: []colseal.KeyMetadata{{KeyName: "pii", KeyID: "k1", Version: 1}}, Keys: keys},
-		"longest names":             {Metadata: []colseal.KeyMetadata{ro(long, "k1", 0xFFFFFFFF)}, Keys: keys},
+	valid := map[string]reseal.StaticConfig{
+		"read-only without consume": {Metadata: []reseal.KeyMetadata{ro("pii", "k1", 1)}, Keys: keys},
+		"deadline in the past":      {Metadata: []reseal.KeyMetadata{with(rw("pii", "k1", 1), func(m *reseal.KeyMetadata) { m.ExpiresAt = t0.AddDate(-20, 0, 0) })}, Keys: keys, Consume: consume},
+		"alias across key sets":     {Metadata: []reseal.KeyMetadata{rw("pii", "k1", 1), rw("pii2", "k1", 7)}, Keys: keys, Consume: consume},
+		"two generations":           {Metadata: []reseal.KeyMetadata{ro("pii", "k1", 1), rw("pii", "k2", 2)}, Keys: keys, Consume: consume},
+		"current is not the latest": {Metadata: []reseal.KeyMetadata{rw("pii", "k1", 1), ro("pii", "k2", 2)}, Keys: keys, Consume: consume},
+		"row without permissions":   {Metadata: []reseal.KeyMetadata{{KeyName: "pii", KeyID: "k1", Version: 1}}, Keys: keys},
+		"longest names":             {Metadata: []reseal.KeyMetadata{ro(long, "k1", 0xFFFFFFFF)}, Keys: keys},
 	}
 	for name, cfg := range valid {
 		t.Run(name, func(t *testing.T) {
-			_, err := colseal.NewStatic(cfg)
+			_, err := reseal.NewStatic(cfg)
 			noErr(t, err)
 		})
 	}
@@ -71,10 +71,10 @@ func TestLedgerIsCopied(t *testing.T) {
 	ctx := context.Background()
 	keys := keysOf(map[string]byte{"k1": 1, "k2": 2})
 	budget := budgetOf(map[string]int{"k1": 10, "k2": 10})
-	rows := []colseal.KeyMetadata{ro("pii", "k1", 1), rw("pii", "k2", 2)}
-	cfg := colseal.StaticConfig{Metadata: rows, Keys: keys, Consume: budget.Consume}
+	rows := []reseal.KeyMetadata{ro("pii", "k1", 1), rw("pii", "k2", 2)}
+	cfg := reseal.StaticConfig{Metadata: rows, Keys: keys, Consume: budget.Consume}
 	clock := newClock()
-	e, err := colseal.NewStaticWithClock(cfg, clock.Now)
+	e, err := reseal.NewStaticWithClock(cfg, clock.Now)
 	noErr(t, err)
 	old := mustEngine(t, clock, keys, budget, rw("pii", "k1", 1))
 	v1, err := old.Encrypt(ctx, emailScope, []byte("v1"))
@@ -82,7 +82,7 @@ func TestLedgerIsCopied(t *testing.T) {
 
 	rows[0] = rw("pii", "k1", 1)
 	rows[0].CanDecrypt = false
-	rows[1] = colseal.KeyMetadata{KeyName: "other", KeyID: "k1", Version: 9}
+	rows[1] = reseal.KeyMetadata{KeyName: "other", KeyID: "k1", Version: 9}
 	cfg.Metadata[0].KeyID = "k2"
 
 	ct, err := e.Encrypt(ctx, emailScope, []byte("v2"))
@@ -119,27 +119,27 @@ func TestReadOnly(t *testing.T) {
 		t.Fatalf("got %q", pt)
 	}
 	out, err := c.Encrypt(ctx, []byte("x"))
-	wantErr(t, err, colseal.ErrKeyUnavailable)
+	wantErr(t, err, reseal.ErrKeyUnavailable)
 	if out != nil {
 		t.Fatal("partial result")
 	}
 	out, err = c.Reencrypt(ctx, ct)
-	wantErr(t, err, colseal.ErrKeyUnavailable)
+	wantErr(t, err, reseal.ErrKeyUnavailable)
 	if out != nil {
 		t.Fatal("partial result")
 	}
 	_, err = c.NeedsRotation(ctx, ct)
-	wantErr(t, err, colseal.ErrKeyUnavailable)
+	wantErr(t, err, reseal.ErrKeyUnavailable)
 	// A tampered value is still reported as such by a read-only Reencrypt.
 	mod := bytes.Clone(ct)
 	mod[len(mod)-1] ^= 1
 	_, err = c.Reencrypt(ctx, mod)
-	wantErr(t, err, colseal.ErrAuthenticationFailed)
+	wantErr(t, err, reseal.ErrAuthenticationFailed)
 
 	// A row that does not allow decryption is unavailable.
-	blocked := mustEngine(t, clock, keys, nil, colseal.KeyMetadata{KeyName: "pii", KeyID: "k1", Version: 1})
+	blocked := mustEngine(t, clock, keys, nil, reseal.KeyMetadata{KeyName: "pii", KeyID: "k1", Version: 1})
 	_, err = blocked.Decrypt(ctx, emailScope, ct)
-	wantErr(t, err, colseal.ErrKeyUnavailable)
+	wantErr(t, err, reseal.ErrKeyUnavailable)
 	if budget.Calls() != before {
 		t.Fatal("read-only operations consumed budget")
 	}
@@ -174,7 +174,7 @@ func TestGenerationSwitch(t *testing.T) {
 	if generationOf(v2) != 2 {
 		t.Fatalf("generation %d, want 2", generationOf(v2))
 	}
-	for _, e := range []*colseal.Engine{oldWriterNewReader, newWriter} {
+	for _, e := range []*reseal.Engine{oldWriterNewReader, newWriter} {
 		for ct, want := range map[string]string{string(v1): "alice", string(v2): "bob"} {
 			pt, err := e.Decrypt(ctx, emailScope, []byte(ct))
 			noErr(t, err)
@@ -185,7 +185,7 @@ func TestGenerationSwitch(t *testing.T) {
 	}
 	// A process that has not received the new key fails closed.
 	_, err = oldWriter.Decrypt(ctx, emailScope, v2)
-	wantErr(t, err, colseal.ErrKeyUnavailable)
+	wantErr(t, err, reseal.ErrKeyUnavailable)
 
 	need, err := newWriter.NeedsRotation(ctx, emailScope, v1)
 	noErr(t, err)
@@ -230,7 +230,7 @@ func TestGenerationSwitch(t *testing.T) {
 	}
 	consumedBefore := budget.Calls()
 	out, err := newWriter.Reencrypt(ctx, emailScope, forged)
-	wantErr(t, err, colseal.ErrAuthenticationFailed)
+	wantErr(t, err, reseal.ErrAuthenticationFailed)
 	if out != nil || budget.Calls() != consumedBefore {
 		t.Fatal("forged current value must be rejected without consuming budget")
 	}
@@ -249,9 +249,9 @@ func TestGenerationSwitch(t *testing.T) {
 		t.Fatal("old key was requested")
 	}
 	_, err = newOnly.Decrypt(ctx, emailScope, v1)
-	wantErr(t, err, colseal.ErrKeyUnavailable)
+	wantErr(t, err, reseal.ErrKeyUnavailable)
 	_, err = newOnly.NeedsRotation(ctx, emailScope, v1)
-	wantErr(t, err, colseal.ErrKeyUnavailable)
+	wantErr(t, err, reseal.ErrKeyUnavailable)
 
 	// A Cipher bound before the switch keeps using its own Engine.
 	stale, err := oldCipher.Encrypt(ctx, []byte("late"))

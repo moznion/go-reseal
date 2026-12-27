@@ -1,3 +1,3 @@
-module github.com/moznion/go-colseal
+module github.com/moznion/go-reseal
 
 go 1.24

@@ -1,4 +1,4 @@
-package colseal_test
+package reseal_test
 
 import (
 	"bytes"
@@ -6,14 +6,14 @@ import (
 	"testing"
 	"testing/quick"
 
-	"github.com/moznion/go-colseal"
+	"github.com/moznion/go-reseal"
 )
 
 // decodeAAD is an independent parser of the AAD layout. If every AAD decodes
 // back to the inputs it was built from, the encoding is injective: two
 // different (ID, KeyName, header) triples never share an AAD.
 func decodeAAD(aad []byte) (id, name string, header []byte, ok bool) {
-	const prefix = "sqletch/v1"
+	const prefix = "reseal/v1"
 	if !bytes.HasPrefix(aad, []byte(prefix)) {
 		return "", "", nil, false
 	}
@@ -51,17 +51,17 @@ func TestAADIsInjective(t *testing.T) {
 	}
 	roundTrip := func(id, name string, generation uint32) bool {
 		id, name = clamp(id), clamp(name)
-		header := colseal.EncodeHeader(generation)
-		gotID, gotName, gotHeader, ok := decodeAAD(colseal.BuildAAD(colseal.Scope{ID: id, KeyName: name}, header))
+		header := reseal.EncodeHeader(generation)
+		gotID, gotName, gotHeader, ok := decodeAAD(reseal.BuildAAD(reseal.Scope{ID: id, KeyName: name}, header))
 		return ok && gotID == id && gotName == name && bytes.Equal(gotHeader, header)
 	}
 	if err := quick.Check(roundTrip, &quick.Config{MaxCount: 5000}); err != nil {
 		t.Fatal(err)
 	}
 	// Moving bytes between the two names changes the AAD.
-	header := colseal.EncodeHeader(1)
-	a := colseal.BuildAAD(colseal.Scope{ID: "ab", KeyName: "c"}, header)
-	b := colseal.BuildAAD(colseal.Scope{ID: "a", KeyName: "bc"}, header)
+	header := reseal.EncodeHeader(1)
+	a := reseal.BuildAAD(reseal.Scope{ID: "ab", KeyName: "c"}, header)
+	b := reseal.BuildAAD(reseal.Scope{ID: "a", KeyName: "bc"}, header)
 	if bytes.Equal(a, b) {
 		t.Fatal("AAD is ambiguous")
 	}
@@ -69,12 +69,12 @@ func TestAADIsInjective(t *testing.T) {
 
 func TestHeaderRoundTrip(t *testing.T) {
 	roundTrip := func(generation uint32) bool {
-		ct := append(colseal.EncodeHeader(generation), make([]byte, 28)...)
-		got, err := colseal.ParseHeader(ct)
+		ct := append(reseal.EncodeHeader(generation), make([]byte, 28)...)
+		got, err := reseal.ParseHeader(ct)
 		if generation == 0 {
 			return err != nil
 		}
-		return err == nil && got == generation && len(ct) == colseal.MinCiphertextSize
+		return err == nil && got == generation && len(ct) == reseal.MinCiphertextSize
 	}
 	if err := quick.Check(roundTrip, &quick.Config{MaxCount: 5000}); err != nil {
 		t.Fatal(err)

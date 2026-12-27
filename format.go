@@ -1,4 +1,4 @@
-package colseal
+package reseal
 
 import (
 	"encoding/binary"
@@ -20,9 +20,9 @@ const (
 
 	maxNameSize = 65535
 
-	// aadPrefix is a protocol constant kept for compatibility with existing
-	// data. It must never change within format v1.
-	aadPrefix = "sqletch/v1"
+	// aadPrefix is a protocol constant of format v1. Changing it makes every
+	// stored value unreadable.
+	aadPrefix = "reseal/v1"
 )
 
 func encodeHeader(generation uint32) [headerSize]byte {

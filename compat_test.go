@@ -1,4 +1,4 @@
-package colseal_test
+package reseal_test
 
 import (
 	"bytes"
@@ -8,14 +8,14 @@ import (
 	"os"
 	"testing"
 
-	"github.com/moznion/go-colseal"
+	"github.com/moznion/go-reseal"
 )
 
 // The expected values in this file are fixed protocol data. They come from the
 // design document and from testdata/v1_vectors.json, which was produced with
 // Ruby's OpenSSL binding. Never regenerate them from this implementation.
 
-const specCiphertextHex = "0101000000019fbb3eed73e04857a4bb2e547d0918217abd40ff4b9400b8c865e3ab0ba63bbb5d"
+const specCiphertextHex = "010100000001d3c31af365ab8c1f8ce3cd946f6b70685b0690f887c2a9fccc8312d33f92d47c72"
 
 func unhex(t testing.TB, s string) []byte {
 	t.Helper()
@@ -30,17 +30,17 @@ func TestHeaderAndAADFixedVectors(t *testing.T) {
 		header     string
 		aad        string
 	}{
-		{1, "010100000001", "73716c657463682f763100106163636f756e742e656d61696c2e76310003706969010100000001"},
-		{256, "010100000100", "73716c657463682f763100106163636f756e742e656d61696c2e76310003706969010100000100"},
-		{0x01020304, "010101020304", "73716c657463682f763100106163636f756e742e656d61696c2e76310003706969010101020304"},
-		{0xFFFFFFFF, "0101ffffffff", "73716c657463682f763100106163636f756e742e656d61696c2e763100037069690101ffffffff"},
+		{1, "010100000001", "72657365616c2f763100106163636f756e742e656d61696c2e76310003706969010100000001"},
+		{256, "010100000100", "72657365616c2f763100106163636f756e742e656d61696c2e76310003706969010100000100"},
+		{0x01020304, "010101020304", "72657365616c2f763100106163636f756e742e656d61696c2e76310003706969010101020304"},
+		{0xFFFFFFFF, "0101ffffffff", "72657365616c2f763100106163636f756e742e656d61696c2e763100037069690101ffffffff"},
 	}
 	for _, c := range cases {
-		header := colseal.EncodeHeader(c.generation)
+		header := reseal.EncodeHeader(c.generation)
 		if got := hex.EncodeToString(header); got != c.header {
 			t.Errorf("generation %d: header %s, want %s", c.generation, got, c.header)
 		}
-		if got := hex.EncodeToString(colseal.BuildAAD(emailScope, header)); got != c.aad {
+		if got := hex.EncodeToString(reseal.BuildAAD(emailScope, header)); got != c.aad {
 			t.Errorf("generation %d: AAD %s, want %s", c.generation, got, c.aad)
 		}
 		// A freshly sealed value carries exactly this header.
@@ -56,7 +56,7 @@ func TestHeaderAndAADFixedVectors(t *testing.T) {
 
 func TestDecryptDesignDocumentVector(t *testing.T) {
 	keys := keysOf(map[string]byte{"zero": 0})
-	e, err := colseal.NewStatic(colseal.StaticConfig{Metadata: []colseal.KeyMetadata{ro("pii", "zero", 1)}, Keys: keys})
+	e, err := reseal.NewStatic(reseal.StaticConfig{Metadata: []reseal.KeyMetadata{ro("pii", "zero", 1)}, Keys: keys})
 	noErr(t, err)
 	pt, err := e.Decrypt(context.Background(), emailScope, unhex(t, specCiphertextHex))
 	noErr(t, err)
@@ -92,16 +92,16 @@ func TestDecryptIndependentVectors(t *testing.T) {
 		seen[v.Generation] = true
 		var key oneKey
 		copy(key[:], unhex(t, v.KeyHex))
-		scope := colseal.Scope{ID: v.ID, KeyName: v.KeyName}
+		scope := reseal.Scope{ID: v.ID, KeyName: v.KeyName}
 		ct := unhex(t, v.CiphertextHex)
-		if got := hex.EncodeToString(colseal.BuildAAD(scope, ct[:6])); got != v.AADHex {
+		if got := hex.EncodeToString(reseal.BuildAAD(scope, ct[:6])); got != v.AADHex {
 			t.Errorf("generation %d: AAD %s, want %s", v.Generation, got, v.AADHex)
 		}
 		if got := generationOf(ct); got != v.Generation {
 			t.Errorf("header generation %d, want %d", got, v.Generation)
 		}
-		e, err := colseal.NewStatic(colseal.StaticConfig{
-			Metadata: []colseal.KeyMetadata{ro(v.KeyName, "vector-key", v.Generation)},
+		e, err := reseal.NewStatic(reseal.StaticConfig{
+			Metadata: []reseal.KeyMetadata{ro(v.KeyName, "vector-key", v.Generation)},
 			Keys:     key,
 		})
 		noErr(t, err)
@@ -113,8 +113,8 @@ func TestDecryptIndependentVectors(t *testing.T) {
 		if pt == nil {
 			t.Errorf("generation %d: plaintext is nil", v.Generation)
 		}
-		_, err = e.Decrypt(context.Background(), colseal.Scope{ID: v.ID + "x", KeyName: v.KeyName}, ct)
-		wantErr(t, err, colseal.ErrAuthenticationFailed)
+		_, err = e.Decrypt(context.Background(), reseal.Scope{ID: v.ID + "x", KeyName: v.KeyName}, ct)
+		wantErr(t, err, reseal.ErrAuthenticationFailed)
 	}
 	for _, g := range []uint32{256, 0x01020304, 0xFFFFFFFF} {
 		if !seen[g] {
