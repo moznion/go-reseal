@@ -5,7 +5,9 @@ import (
 	"crypto/cipher"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/moznion/go-reseal"
@@ -75,6 +77,10 @@ type EngineConfig struct {
 	// LoadTimeout bounds one call of Store.Load. Required, and shorter
 	// than LeaseDuration.
 	LoadTimeout time.Duration
+	// PollInterval, when positive, makes the Engine call Refresh in the
+	// background about this often. It must be shorter than LeaseDuration.
+	// With 0 the caller calls Refresh.
+	PollInterval time.Duration
 }
 
 // Engine converts values with key sets whose state it reads from a
@@ -89,13 +95,30 @@ type EngineConfig struct {
 //
 // The Engine applies a state with a higher Revision as soon as a Refresh
 // returns it: from then on no value is sealed under the previous state. It
-// never applies a lower Revision. All methods are safe for concurrent use.
+// never applies a lower Revision.
+//
+// With a PollInterval the Engine refreshes in the background: each wait is
+// between 90% and 100% of the interval, so that processes started together
+// spread out, and after a failed Refresh it tries again sooner, backing off
+// from 100 ms up to the interval. Polling extends nothing by itself; a
+// process that cannot reach the store still stops when its lease has run
+// out. Call Close to stop the background work.
+//
+// All methods are safe for concurrent use.
 type Engine struct {
 	cfg  EngineConfig
 	now  func() time.Time
 	sets map[string]*keySet
 
 	refreshing sync.Mutex // one Load at a time
+
+	// Background polling and shutdown.
+	ctx       context.Context
+	cancel    context.CancelFunc
+	wait      func(ctx context.Context, d time.Duration) bool
+	polling   sync.WaitGroup
+	closed    atomic.Bool
+	closeOnce sync.Once
 }
 
 // keySet is the local state of one key set.
@@ -125,12 +148,24 @@ type setState struct {
 // and returns an Engine. It fails with ErrInvalidConfig for a malformed
 // configuration and with ErrStoreUnavailable when the store does not confirm
 // a valid state for every key set. It neither resolves keys nor consumes
-// usage slots.
+// usage slots. ctx bounds this first load only.
 func NewEngine(ctx context.Context, cfg EngineConfig) (*Engine, error) {
-	return newEngine(ctx, cfg, time.Now)
+	return newEngine(ctx, cfg, time.Now, waitFor)
 }
 
-func newEngine(ctx context.Context, cfg EngineConfig, now func() time.Time) (*Engine, error) {
+// waitFor waits for d and reports true, or reports false when ctx ends first.
+func waitFor(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func newEngine(ctx context.Context, cfg EngineConfig, now func() time.Time, wait func(context.Context, time.Duration) bool) (*Engine, error) {
 	switch {
 	case cfg.Store == nil:
 		return nil, fmt.Errorf("%w: store is nil", ErrInvalidConfig)
@@ -144,8 +179,10 @@ func newEngine(ctx context.Context, cfg EngineConfig, now func() time.Time) (*En
 		return nil, fmt.Errorf("%w: lease duration must be positive", ErrInvalidConfig)
 	case cfg.LoadTimeout <= 0 || cfg.LoadTimeout >= cfg.LeaseDuration:
 		return nil, fmt.Errorf("%w: load timeout must be positive and shorter than the lease duration", ErrInvalidConfig)
+	case cfg.PollInterval < 0 || cfg.PollInterval >= cfg.LeaseDuration:
+		return nil, fmt.Errorf("%w: poll interval must be shorter than the lease duration and not negative", ErrInvalidConfig)
 	}
-	e := &Engine{cfg: cfg, now: now, sets: make(map[string]*keySet, len(cfg.KeyNames))}
+	e := &Engine{cfg: cfg, now: now, wait: wait, sets: make(map[string]*keySet, len(cfg.KeyNames))}
 	e.cfg.KeyNames = append([]string(nil), cfg.KeyNames...)
 	for i, name := range e.cfg.KeyNames {
 		if !sealed.ValidName(name) {
@@ -159,7 +196,53 @@ func newEngine(ctx context.Context, cfg EngineConfig, now func() time.Time) (*En
 	if err := e.Refresh(ctx); err != nil {
 		return nil, err
 	}
+	// The background work runs on a context of its own: it must outlive
+	// the ctx of this call and end with Close.
+	e.ctx, e.cancel = context.WithCancel(context.Background())
+	if cfg.PollInterval > 0 {
+		e.polling.Add(1)
+		go e.poll()
+	}
 	return e, nil
+}
+
+// poll refreshes until Close. After a success it waits for 90% to 100% of
+// the poll interval; after a failure it waits for a back-off that grows
+// with consecutive failures and never exceeds the poll interval.
+func (e *Engine) poll() {
+	defer e.polling.Done()
+	failures := 0
+	for {
+		d := e.cfg.PollInterval - rand.N(e.cfg.PollInterval/10+1)
+		if failures > 0 {
+			d = min(backoff(failures-1), e.cfg.PollInterval)
+		}
+		if !e.wait(e.ctx, d) {
+			return
+		}
+		if e.refresh(e.ctx) != nil {
+			failures++
+		} else {
+			failures = 0
+		}
+	}
+}
+
+// Close stops the background polling and waits for a Load in flight to end.
+// Afterwards every operation and Refresh fail with ErrClosed, also calls
+// that were waiting for a key or a usage slot. Every call of Close waits for
+// the same shutdown. Close does not close the store, the key provider or
+// the supplier of Consume.
+func (e *Engine) Close() error {
+	e.closeOnce.Do(func() {
+		e.closed.Store(true)
+		e.cancel()
+		e.polling.Wait()
+		// A Refresh of a caller that is in flight ends before Close returns.
+		e.refreshing.Lock()
+		defer e.refreshing.Unlock()
+	})
+	return nil
 }
 
 // Refresh loads the state of all key sets from the store once and applies
@@ -176,10 +259,18 @@ func newEngine(ctx context.Context, cfg EngineConfig, now func() time.Time) (*En
 // A lease runs from the moment Refresh started the Load, so a slow answer
 // does not lengthen it. Refresh returns nil when every key set was confirmed,
 // ErrStoreUnavailable otherwise, and the context's error when ctx ended; key
-// sets that were confirmed are updated in every case. Calls are serialized.
+// sets that were confirmed are updated in every case. Calls are serialized,
+// also with the background polling.
 func (e *Engine) Refresh(ctx context.Context) error {
+	return e.refresh(ctx)
+}
+
+func (e *Engine) refresh(ctx context.Context) error {
 	e.refreshing.Lock()
 	defer e.refreshing.Unlock()
+	if e.closed.Load() {
+		return ErrClosed
+	}
 	if err := contextError(ctx); err != nil {
 		return err
 	}
@@ -187,6 +278,9 @@ func (e *Engine) Refresh(ctx context.Context) error {
 	states, ok := e.load(ctx)
 	if err := contextError(ctx); err != nil {
 		return err
+	}
+	if e.closed.Load() {
+		return ErrClosed
 	}
 	if !ok {
 		return fmt.Errorf("%w: load failed", ErrStoreUnavailable)
@@ -223,6 +317,11 @@ func (e *Engine) load(ctx context.Context) (states []KeySetState, ok bool) {
 	}()
 	ctx, cancel := context.WithTimeout(ctx, e.cfg.LoadTimeout)
 	defer cancel()
+	if e.ctx != nil {
+		// Close ends a Load in flight.
+		stop := context.AfterFunc(e.ctx, cancel)
+		defer stop()
+	}
 	states, err := e.cfg.Store.Load(ctx, append([]string(nil), e.cfg.KeyNames...))
 	if err != nil || ctx.Err() != nil {
 		return nil, false
@@ -387,7 +486,7 @@ func (e *Engine) Status(keyName string) (KeySetStatus, bool) {
 // For binds scope to the Engine and returns a Cipher that offers the same
 // four operations without a Scope argument. It fails with
 // reseal.ErrInvalidScope when the ID or KeyName is malformed or the Engine
-// does not serve the key set.
+// does not serve the key set, and with ErrClosed after Close.
 func (e *Engine) For(scope reseal.Scope) (*Cipher, error) {
 	if _, err := e.lookup(scope); err != nil {
 		return nil, err
@@ -483,6 +582,9 @@ func (e *Engine) Reencrypt(ctx context.Context, scope reseal.Scope, ciphertext [
 }
 
 func (e *Engine) lookup(scope reseal.Scope) (*keySet, error) {
+	if e.closed.Load() {
+		return nil, ErrClosed
+	}
 	if !sealed.ValidName(scope.ID) {
 		return nil, fmt.Errorf("%w: ID must be 1 to %d bytes of valid UTF-8", reseal.ErrInvalidScope, sealed.MaxNameSize)
 	}
@@ -563,6 +665,9 @@ func (e *Engine) sealOnce(ctx context.Context, scope reseal.Scope, set *keySet, 
 	}
 	set.mu.RLock()
 	defer set.mu.RUnlock()
+	if e.closed.Load() {
+		return nil, ErrClosed
+	}
 	if _, _, err := set.writable(e.now(), state); err != nil {
 		return nil, err
 	}
