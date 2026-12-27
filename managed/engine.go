@@ -37,7 +37,9 @@ type KeySetState struct {
 	Revision uint64
 	// Versions are the generations of the key set, under the rules of
 	// reseal.NewStatic: at most one row sets CanEncrypt and is the current
-	// generation; a set without one is read-only.
+	// generation; a set without one is read-only. A later Revision contains
+	// every generation of the earlier ones, each with the same KeyID; a
+	// retired generation stays as a row without permissions.
 	Versions []reseal.KeyMetadata
 	// Lease, when positive, shortens the lease of this state below
 	// EngineConfig.LeaseDuration. It never lengthens it.
@@ -116,8 +118,9 @@ type keySet struct {
 	highest uint64
 	// conflict is set when the store returned a state that contradicts the
 	// applied one: the same Revision with other content, or a higher
-	// Revision that maps a known generation to another real key. Writing
-	// stops until a Revision above highest arrives without a contradiction.
+	// Revision that drops a known generation or maps it to another real
+	// key. Writing stops until a Revision above highest arrives without a
+	// contradiction.
 	conflict bool
 }
 
@@ -180,10 +183,12 @@ func newEngine(ctx context.Context, cfg EngineConfig, now func() time.Time) (*En
 //     key set change nothing and extend nothing;
 //   - a state that contradicts the applied one — the same Revision with
 //     other content, or a higher Revision in which a generation the Engine
-//     knows names another real key — is not applied and stops encryption
-//     for the key set until a still higher Revision arrives without a
-//     contradiction. The mapping from a generation to its real key never
-//     changes; a store that changes it would make old values unreadable.
+//     knows is missing or names another real key — is not applied and stops
+//     encryption for the key set until a still higher Revision arrives
+//     without a contradiction. A generation keeps its real key for good and
+//     never leaves its key set: to retire it, the administrator clears its
+//     permissions. Otherwise values of one generation could need different
+//     keys.
 //
 // A lease runs from the moment Refresh started the Load, so a slow answer
 // does not lengthen it. A state whose lease has already run out when the
@@ -225,7 +230,7 @@ func (e *Engine) Refresh(ctx context.Context) error {
 		if set == nil || seen[states[i].KeyName] != 1 {
 			continue
 		}
-		if set.apply(&states[i], start, e.now(), e.cfg.LeaseDuration) {
+		if set.apply(&states[i], start, e.now, e.cfg.LeaseDuration) {
 			confirmed++
 		}
 	}
@@ -252,9 +257,10 @@ func (e *Engine) load(ctx context.Context) (states []KeySetState, ok bool) {
 	return states, true
 }
 
-// apply handles one state read by a Load that started at start and is
-// applied at now. It reports whether the state confirmed the key set.
-func (s *keySet) apply(in *KeySetState, start, now time.Time, leaseDuration time.Duration) bool {
+// apply handles one state read by a Load that started at start. It reports
+// whether the state confirmed the key set. It reads now once it holds the
+// lock, so that time spent waiting for the lock counts against the lease.
+func (s *keySet) apply(in *KeySetState, start time.Time, now func() time.Time, leaseDuration time.Duration) bool {
 	next, ok := validate(in)
 	if !ok {
 		return false
@@ -272,7 +278,7 @@ func (s *keySet) apply(in *KeySetState, start, now time.Time, leaseDuration time
 		return false
 	case next.revision > s.highest:
 		s.highest = next.revision
-		if s.state != nil && next.remaps(s.state) {
+		if s.state != nil && next.contradicts(s.state) {
 			s.conflict = true
 			return false
 		}
@@ -289,14 +295,16 @@ func (s *keySet) apply(in *KeySetState, start, now time.Time, leaseDuration time
 	s.leaseUntil = start.Add(lease)
 	// A slow Load can use up the whole lease. The state is in place, but
 	// the key set is not confirmed.
-	return s.fresh(now)
+	return s.fresh(now())
 }
 
-// remaps reports whether a generation that prev knows names another real
-// key in st.
-func (st *setState) remaps(prev *setState) bool {
-	for version, meta := range st.versions {
-		if old, ok := prev.versions[version]; ok && old.KeyID != meta.KeyID {
+// contradicts reports whether st breaks the history of prev: a generation
+// that prev knows is missing in st or names another real key there. A
+// generation that could disappear could come back with another key, and the
+// Engine would not notice.
+func (st *setState) contradicts(prev *setState) bool {
+	for version, old := range prev.versions {
+		if meta, ok := st.versions[version]; !ok || meta.KeyID != old.KeyID {
 			return true
 		}
 	}
