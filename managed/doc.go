@@ -27,4 +27,19 @@
 // for every real key across processes, aliases and restarts, provided that
 // every writer of the key uses the same allocator and that the allocator's
 // record is durable and never rolled back.
+//
+// # Engine
+//
+// [Engine] offers the operations of reseal.Engine on key sets whose state it
+// reads from a [KeyMetadataStore]. The administrator switches the current
+// generation, changes permissions or revokes a key by publishing a state
+// with a higher Revision; every Engine applies it with its next
+// [Engine.Refresh], without a restart.
+//
+// A state may be used for the lease duration after the start of the Refresh
+// that confirmed it, and no longer: a process that cannot reach the store
+// stops encrypting and decrypting when its lease has run out. A revocation
+// therefore reaches every process within one lease duration at the latest,
+// provided its clock runs; an immediate stop needs a block outside this
+// package.
 package managed

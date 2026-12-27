@@ -249,6 +249,59 @@ commit succeeded.
 - Its errors can contain connection details. `managed.UsageBudget` does not
   pass them on; log them where the allocator runs.
 
+## Key sets from a metadata store
+
+`managed.Engine` offers the four operations of `reseal.Engine` on key sets
+whose state it reads from a `managed.KeyMetadataStore`, so that a switch of
+the current generation needs no restart:
+
+```go
+engine, err := managed.NewEngine(ctx, managed.EngineConfig{
+	Store:         store, // where the administrator maintains the key sets
+	Keys:          keys,
+	Consume:       budget.Consume,
+	KeyNames:      []string{"pii"},
+	LeaseDuration: 120 * time.Second,
+	LoadTimeout:   5 * time.Second,
+})
+if err != nil {
+	return err
+}
+// Call regularly, for example every 30 seconds.
+err = engine.Refresh(ctx)
+```
+
+- The store returns, per key set, a `Revision` and the rows of the ledger.
+  The administrator increases the `Revision` with every change, including
+  a roll-back and a revocation, and never lets it go back.
+- `Refresh` applies a higher `Revision` at once: from then on nothing is
+  sealed under the previous state, also by calls that were waiting for a key
+  or a usage slot. A lower `Revision` is never applied.
+- Each state has a lease of `LeaseDuration`, counted from the start of the
+  `Refresh` that confirmed it. When no `Refresh` succeeds in that time,
+  encryption and decryption fail with `managed.ErrLeaseExpired`, whatever
+  usage slots are left. A failed, late or outdated answer extends nothing.
+- An answer that leaves out a key set extends the lease of the key sets it
+  contains and of no other; `Refresh` then returns an error.
+- A state that contradicts the applied one is not applied, and encryption
+  for that key set stops until a still higher `Revision` arrives without a
+  contradiction. That is the applied `Revision` with other content, or a
+  higher `Revision` in which a known generation is missing or names
+  another real key. A generation keeps its real key and stays in its key
+  set; to retire it, clear both of its permissions.
+- A state whose lease has already run out when the answer arrives — a slow
+  store, or a short lease set by the administrator — is not a confirmation:
+  `Refresh` and `NewEngine` return an error.
+- A switch reaches a process with its next successful `Refresh`. Until
+  then it keeps sealing with the previous generation, for at most the rest
+  of its lease. A revocation that must take effect at once needs a block
+  outside the library, for example in the database.
+- Encrypting and decrypting never call the store. The stored format is the
+  one of the core: values written by either Engine are read by the other.
+
+The package ships no store. `Load` must return a current, consistent read of
+the place where the state is maintained, not a cache or a lagging replica.
+
 ## Stored format v1
 
 | Bytes | Content |
@@ -324,6 +377,13 @@ branch, and opens an issue labelled `fuzz-failure` when a target fails.
 `spec/budget.qnt` models `managed.UsageBudget` with its allocator: lost
 answers, restarts and retirement. It checks that the slots used plus the
 slots in memory never exceed what the allocator recorded.
+
+`spec/lease.qnt` models `managed.Engine` with its store: Revisions, slow,
+failed and outdated answers, and a writer that waits between its check and
+its seal. It checks that nothing is sealed under a replaced or revoked state
+or after the lease, that a contradicting state is never applied and stops
+encryption, and that the applied Revision never goes back. Four variants
+that drop one rule each must violate a property.
 
 `quint verify` runs the Apalache model checker and needs Java; `mise.toml`
 pins Java and Node for it. The module `sealWithoutRecheck` omits the deadline
