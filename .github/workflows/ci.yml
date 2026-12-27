@@ -165,3 +165,9 @@ jobs:
           MAX_STEPS: "15"
         run: |
           spec/expect-violation.sh budgetWithDuplicate withinRecord 'remaining: [1-9]'
+      - name: The budget model without limit binding lets another limit spend slots
+        env:
+          SPEC: spec/budget.qnt
+          MAX_STEPS: "15"
+        run: |
+          spec/expect-violation.sh budgetWithoutBinding limitsAgree 'misuse: true'

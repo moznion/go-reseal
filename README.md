@@ -207,12 +207,21 @@ engine, err := reseal.NewStatic(reseal.StaticConfig{
 - The allocator is the durable record. It counts a block in full when it
   grants it, so the encryptions performed never exceed the slots recorded,
   and the slots recorded never exceed the limit of the key.
+- The allocator grants only when the `MaxEncryptions` the ledger declares
+  equals the limit on its record. The budget binds the key to the limit of
+  its first grant; an Engine whose ledger declares another limit for the
+  same key is refused, also while slots are in memory.
 - Slots left in memory when a process ends are lost. A block of 10,000 used
   3,000 times still counts as 10,000.
 - When the allocator fails, the budget keeps using the slots it already
-  holds, backs off, and refuses encryption once they are gone.
-- `Retire(keyID)` stops the use of a key in the process; a block that
-  arrives afterwards is discarded.
+  holds, backs off, and refuses encryption once they are gone. Its errors
+  never contain what the allocator reported; log the cause in the allocator.
+- `AllocateTimeout` is the deadline for accepting an answer. A block granted
+  after it is discarded and stays counted. The allocator must return when
+  its context ends.
+- `Retire(keyID)` stops the use of a key in the process: waiting callers
+  return at once, and a block that arrives afterwards is discarded.
+- `Close` returns only after every allocator call has ended.
 
 An allocator must keep its record durable and never roll it back, and every
 writer of a real key must use the same one. `managed` itself ships none.
