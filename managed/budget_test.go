@@ -3,7 +3,9 @@ package managed_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -47,14 +49,28 @@ type fakeAllocator struct {
 	fail    error                    // returned without recording
 	lose    bool                     // record, then report an error (unknown outcome)
 	grant   func(size uint64) uint64 // returned as is, without recording
-	panics  bool
+	panics  any                      // when set, Allocate panics with this value
+	late    bool                     // wait for ctx to end, then record and grant anyway
+	cleanup chan struct{}            // when set, Allocate waits for it after ctx ended
+}
+
+// Req is the request a correctly configured ledger sends for keyID: it
+// declares the limit the allocator has on record.
+func (a *fakeAllocator) Req(keyID string) reseal.UsageRequest {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	limit, ok := a.max[keyID]
+	if !ok {
+		limit = 1 << 32
+	}
+	return reseal.UsageRequest{KeyID: keyID, MaxEncryptions: limit}
 }
 
 func newAllocator(max map[string]uint64) *fakeAllocator {
 	return &fakeAllocator{max: max, allocated: map[string]uint64{}}
 }
 
-func (a *fakeAllocator) Allocate(ctx context.Context, keyID string, size uint64) (uint64, error) {
+func (a *fakeAllocator) Allocate(ctx context.Context, keyID string, maxEncryptions, size uint64) (uint64, error) {
 	a.mu.Lock()
 	a.calls = append(a.calls, size)
 	a.inflight++
@@ -73,18 +89,31 @@ func (a *fakeAllocator) Allocate(ctx context.Context, keyID string, size uint64)
 		select {
 		case <-gate:
 		case <-ctx.Done():
+			if a.cleanup != nil {
+				<-a.cleanup
+			}
 			return 0, ctx.Err()
 		}
 	}
 	a.mu.Lock()
+	late := a.late
+	a.mu.Unlock()
+	if late {
+		<-ctx.Done()
+	}
+	a.mu.Lock()
 	defer a.mu.Unlock()
 	switch {
-	case a.panics:
-		panic("fake: allocator bug")
+	case a.panics != nil:
+		panic(a.panics)
 	case a.fail != nil:
 		return 0, a.fail
 	case a.grant != nil:
 		return a.grant(size), nil
+	}
+	// As a durable store does: the declared limit must be the recorded one.
+	if limit, ok := a.max[keyID]; !ok || limit != maxEncryptions {
+		return 0, errors.New("fake: limit mismatch or unknown key")
 	}
 	left := a.max[keyID] - a.allocated[keyID]
 	if left == 0 {
@@ -128,8 +157,6 @@ func (a *fakeAllocator) MaxInflight() int {
 	return a.maxInflight
 }
 
-var keyReq = reseal.UsageRequest{KeyID: "k", MaxEncryptions: 1 << 32}
-
 func newBudget(t testing.TB, a *fakeAllocator, block uint64, threshold float64) (*managed.UsageBudget, *fakeClock) {
 	t.Helper()
 	clock := newClock()
@@ -143,10 +170,11 @@ func newBudget(t testing.TB, a *fakeAllocator, block uint64, threshold float64) 
 	return b, clock
 }
 
-func consume(t testing.TB, b *managed.UsageBudget, n int) {
+func consume(t testing.TB, b *managed.UsageBudget, a *fakeAllocator, n int) {
 	t.Helper()
+	req := a.Req("k")
 	for i := range n {
-		if err := b.Consume(context.Background(), keyReq); err != nil {
+		if err := b.Consume(context.Background(), req); err != nil {
 			t.Fatalf("consume %d: %v", i+1, err)
 		}
 	}
@@ -206,17 +234,17 @@ func TestConfigValidation(t *testing.T) {
 func TestBlockAndPrefetch(t *testing.T) {
 	a := newAllocator(map[string]uint64{"k": 1000})
 	b, _ := newBudget(t, a, 100, 0.1)
-	consume(t, b, 89)
+	consume(t, b, a, 89)
 	b.WaitIdle("k")
 	if a.Calls() != 1 || b.Remaining("k") != 11 {
 		t.Fatalf("calls %d, remaining %d", a.Calls(), b.Remaining("k"))
 	}
-	consume(t, b, 1) // 10 left: at the threshold
+	consume(t, b, a, 1) // 10 left: at the threshold
 	b.WaitIdle("k")
 	if a.Calls() != 2 || b.Remaining("k") != 110 || a.Allocated("k") != 200 {
 		t.Fatalf("calls %d, remaining %d, allocated %d", a.Calls(), b.Remaining("k"), a.Allocated("k"))
 	}
-	consume(t, b, 99)
+	consume(t, b, a, 99)
 	b.WaitIdle("k")
 	if a.Calls() != 2 || b.Remaining("k") != 11 {
 		t.Fatalf("calls %d, remaining %d", a.Calls(), b.Remaining("k"))
@@ -226,12 +254,12 @@ func TestBlockAndPrefetch(t *testing.T) {
 func TestPrefetchDisabled(t *testing.T) {
 	a := newAllocator(map[string]uint64{"k": 1000})
 	b, _ := newBudget(t, a, 10, 0)
-	consume(t, b, 10)
+	consume(t, b, a, 10)
 	b.WaitIdle("k")
 	if a.Calls() != 1 || b.Remaining("k") != 0 {
 		t.Fatalf("calls %d, remaining %d", a.Calls(), b.Remaining("k"))
 	}
-	consume(t, b, 1)
+	consume(t, b, a, 1)
 	if a.Calls() != 2 || b.Remaining("k") != 9 {
 		t.Fatalf("calls %d, remaining %d", a.Calls(), b.Remaining("k"))
 	}
@@ -242,10 +270,10 @@ func TestPrefetchDisabled(t *testing.T) {
 func TestLimitBoundary(t *testing.T) {
 	a := newAllocator(map[string]uint64{"k": 23})
 	b, clock := newBudget(t, a, 10, 0)
-	consume(t, b, 22)
-	consume(t, b, 1)
+	consume(t, b, a, 22)
+	consume(t, b, a, 1)
 	for range 3 {
-		wantIs(t, b.Consume(context.Background(), keyReq), managed.ErrUsageUnavailable)
+		wantIs(t, b.Consume(context.Background(), a.Req("k")), managed.ErrUsageUnavailable)
 		clock.Advance(managed.BackoffLimit)
 	}
 	if a.Allocated("k") != 23 || b.Remaining("k") != 0 {
@@ -255,14 +283,12 @@ func TestLimitBoundary(t *testing.T) {
 
 // A block is never larger than the limit the ledger declares for the key.
 func TestBlockIsClampedToMaxEncryptions(t *testing.T) {
-	a := newAllocator(map[string]uint64{"k": 100})
+	a := newAllocator(map[string]uint64{"k": 4})
 	b, _ := newBudget(t, a, 10, 0)
-	req := reseal.UsageRequest{KeyID: "k", MaxEncryptions: 4}
-	if err := b.Consume(context.Background(), req); err != nil {
-		t.Fatal(err)
-	}
-	if sizes := a.Sizes(); len(sizes) != 1 || sizes[0] != 4 {
-		t.Fatalf("requested %v, want [4]", sizes)
+	consume(t, b, a, 4)
+	wantIs(t, b.Consume(context.Background(), a.Req("k")), managed.ErrUsageUnavailable)
+	if sizes := a.Sizes(); len(sizes) != 2 || sizes[0] != 4 || sizes[1] != 4 || a.Allocated("k") != 4 {
+		t.Fatalf("requested %v, allocated %d, want [4 4] and 4", sizes, a.Allocated("k"))
 	}
 	for _, bad := range []reseal.UsageRequest{{KeyID: "", MaxEncryptions: 1}, {KeyID: "k"}} {
 		wantIs(t, b.Consume(context.Background(), bad), managed.ErrUsageUnavailable)
@@ -278,7 +304,7 @@ func TestInvalidGrantIsRejected(t *testing.T) {
 		a := newAllocator(nil)
 		a.grant = grant
 		b, _ := newBudget(t, a, 10, 0)
-		wantIs(t, b.Consume(context.Background(), keyReq), managed.ErrUsageUnavailable)
+		wantIs(t, b.Consume(context.Background(), a.Req("k")), managed.ErrUsageUnavailable)
 		if b.Remaining("k") != 0 {
 			t.Fatalf("%s: remaining %d", name, b.Remaining("k"))
 		}
@@ -287,9 +313,138 @@ func TestInvalidGrantIsRejected(t *testing.T) {
 
 func TestAllocatorPanicIsAnError(t *testing.T) {
 	a := newAllocator(nil)
-	a.panics = true
+	a.panics = "fake: allocator bug"
 	b, _ := newBudget(t, a, 10, 0)
-	wantIs(t, b.Consume(context.Background(), keyReq), managed.ErrUsageUnavailable)
+	wantIs(t, b.Consume(context.Background(), a.Req("k")), managed.ErrUsageUnavailable)
+}
+
+// The declared limit must be the one the allocator has on record. A request
+// that declares another limit, lower or higher, gets nothing — not even the
+// first slot — and records nothing.
+func TestLimitMismatchRefusesFirstRequest(t *testing.T) {
+	for _, declared := range []uint64{4, 99, 101, 1 << 32} {
+		a := newAllocator(map[string]uint64{"k": 100})
+		b, clock := newBudget(t, a, 10, 0)
+		wrong := reseal.UsageRequest{KeyID: "k", MaxEncryptions: declared}
+		wantIs(t, b.Consume(context.Background(), wrong), managed.ErrUsageUnavailable)
+		if a.Allocated("k") != 0 || b.Remaining("k") != 0 {
+			t.Fatalf("declared %d: allocated %d, remaining %d", declared, a.Allocated("k"), b.Remaining("k"))
+		}
+		// The refused limit is not bound: the recorded one still works.
+		clock.Advance(managed.BackoffLimit)
+		consume(t, b, a, 1)
+		if a.Allocated("k") != 10 {
+			t.Fatalf("declared %d: allocated %d, want 10", declared, a.Allocated("k"))
+		}
+	}
+}
+
+// Once a limit is validated, a caller that declares another one — such as a
+// second Engine with a different ledger — takes none of the slots in memory
+// and does not reach the allocator.
+func TestOtherLimitCannotSpendCachedSlots(t *testing.T) {
+	a := newAllocator(map[string]uint64{"k": 100})
+	b, _ := newBudget(t, a, 10, 0)
+	consume(t, b, a, 3)
+	for _, declared := range []uint64{4, 99, 101, 1 << 32} {
+		wrong := reseal.UsageRequest{KeyID: "k", MaxEncryptions: declared}
+		for range 3 {
+			wantIs(t, b.Consume(context.Background(), wrong), managed.ErrUsageUnavailable)
+		}
+	}
+	if a.Calls() != 1 || b.Remaining("k") != 7 {
+		t.Fatalf("calls %d, remaining %d, want 1 and 7", a.Calls(), b.Remaining("k"))
+	}
+	// Also with the budget empty: no request goes out for the other limit.
+	consume(t, b, a, 7)
+	wantIs(t, b.Consume(context.Background(), reseal.UsageRequest{KeyID: "k", MaxEncryptions: 4}), managed.ErrUsageUnavailable)
+	if a.Calls() != 1 {
+		t.Fatalf("calls %d, want 1", a.Calls())
+	}
+	consume(t, b, a, 1)
+}
+
+// Two Engines whose ledgers disagree share one budget: the one that matches
+// the allocator encrypts, the other never does, in either order.
+func TestEnginesWithDifferentLimits(t *testing.T) {
+	ctx := context.Background()
+	scope := reseal.Scope{ID: "account.email.v1", KeyName: "pii"}
+	for _, wrongFirst := range []bool{false, true} {
+		a := newAllocator(map[string]uint64{"k": 100})
+		b, clock := newBudget(t, a, 10, 0)
+		build := func(limit uint64) *reseal.Engine {
+			e, err := reseal.NewStatic(reseal.StaticConfig{
+				Metadata: []reseal.KeyMetadata{{
+					KeyName: "pii", KeyID: "k", Version: 1, CanEncrypt: true, CanDecrypt: true,
+					ExpiresAt: time.Now().Add(time.Hour), MaxEncryptions: limit,
+				}},
+				Keys: keys{"k": {1}}, Consume: b.Consume,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return e
+		}
+		right, wrong := build(100), build(4)
+		if wrongFirst {
+			if _, err := wrong.Encrypt(ctx, scope, nil); !errors.Is(err, reseal.ErrUsageDenied) {
+				t.Fatalf("got %v", err)
+			}
+			clock.Advance(managed.BackoffLimit)
+		}
+		for range 5 {
+			if _, err := right.Encrypt(ctx, scope, nil); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := wrong.Encrypt(ctx, scope, nil); !errors.Is(err, reseal.ErrUsageDenied) {
+				t.Fatalf("got %v", err)
+			}
+		}
+		if a.Allocated("k") != 10 || b.Remaining("k") != 5 {
+			t.Fatalf("allocated %d, remaining %d, want 10 and 5", a.Allocated("k"), b.Remaining("k"))
+		}
+	}
+}
+
+// Neither an allocator error nor a panic value reaches the caller: both may
+// carry details of the store.
+func TestAllocatorDetailsAreNotExposed(t *testing.T) {
+	const marker = "SECRET-dsn-password"
+	cause := errors.New("connect: " + marker)
+	for name, setup := range map[string]func(*fakeAllocator){
+		"error":        func(a *fakeAllocator) { a.fail = cause },
+		"panic string": func(a *fakeAllocator) { a.panics = "boom " + marker },
+		"panic error":  func(a *fakeAllocator) { a.panics = cause },
+	} {
+		a := newAllocator(map[string]uint64{"k": 100})
+		setup(a)
+		b, _ := newBudget(t, a, 10, 0)
+		// Twice: the first error is the request's, the second the back-off's.
+		for range 2 {
+			err := b.Consume(context.Background(), a.Req("k"))
+			wantIs(t, err, managed.ErrUsageUnavailable)
+			if errors.Is(err, cause) || strings.Contains(fmt.Sprintf("%v %+v %#v", err, err, err), marker) {
+				t.Fatalf("%s: allocator detail exposed: %#v", name, err)
+			}
+		}
+	}
+}
+
+// AllocateTimeout is a deadline for accepting the answer. A grant that the
+// allocator commits after it is not used; it stays recorded.
+func TestLateGrantIsDiscarded(t *testing.T) {
+	a := newAllocator(map[string]uint64{"k": 100})
+	a.late = true
+	b, err := managed.NewUsageBudget(managed.UsageBudgetConfig{Allocator: a, BlockSize: 4, AllocateTimeout: 5 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = b.Close() }()
+	wantIs(t, b.Consume(context.Background(), a.Req("k")), managed.ErrUsageUnavailable)
+	b.WaitIdle("k")
+	if b.Remaining("k") != 0 || a.Allocated("k") != 4 {
+		t.Fatalf("remaining %d, allocated %d, want 0 and 4", b.Remaining("k"), a.Allocated("k"))
+	}
 }
 
 // After a failure the allocator is left alone until the back-off has passed.
@@ -297,16 +452,16 @@ func TestBackoffAfterFailure(t *testing.T) {
 	a := newAllocator(map[string]uint64{"k": 100})
 	a.fail = errors.New("store down")
 	b, clock := newBudget(t, a, 10, 0)
-	wantIs(t, b.Consume(context.Background(), keyReq), managed.ErrUsageUnavailable)
+	wantIs(t, b.Consume(context.Background(), a.Req("k")), managed.ErrUsageUnavailable)
 	for range 5 {
-		wantIs(t, b.Consume(context.Background(), keyReq), managed.ErrUsageUnavailable)
+		wantIs(t, b.Consume(context.Background(), a.Req("k")), managed.ErrUsageUnavailable)
 	}
 	if a.Calls() != 1 {
 		t.Fatalf("calls %d during back-off, want 1", a.Calls())
 	}
 	a.set(func(a *fakeAllocator) { a.fail = nil })
 	clock.Advance(managed.BackoffLimit)
-	consume(t, b, 1)
+	consume(t, b, a, 1)
 	if a.Calls() != 2 {
 		t.Fatalf("calls %d, want 2", a.Calls())
 	}
@@ -316,15 +471,15 @@ func TestBackoffAfterFailure(t *testing.T) {
 func TestPrefetchFailureKeepsRemaining(t *testing.T) {
 	a := newAllocator(map[string]uint64{"k": 100})
 	b, _ := newBudget(t, a, 10, 0.5)
-	consume(t, b, 4)
+	consume(t, b, a, 4)
 	a.set(func(a *fakeAllocator) { a.fail = errors.New("store down") })
-	consume(t, b, 1) // 5 left: prefetch starts and fails
+	consume(t, b, a, 1) // 5 left: prefetch starts and fails
 	b.WaitIdle("k")
 	if a.Calls() != 2 || b.Remaining("k") != 5 {
 		t.Fatalf("calls %d, remaining %d", a.Calls(), b.Remaining("k"))
 	}
-	consume(t, b, 5)
-	wantIs(t, b.Consume(context.Background(), keyReq), managed.ErrUsageUnavailable)
+	consume(t, b, a, 5)
+	wantIs(t, b.Consume(context.Background(), a.Req("k")), managed.ErrUsageUnavailable)
 	if a.Calls() != 2 {
 		t.Fatalf("calls %d during back-off, want 2", a.Calls())
 	}
@@ -336,7 +491,7 @@ func TestLostResponseIsDiscarded(t *testing.T) {
 	a := newAllocator(map[string]uint64{"k": 25})
 	a.lose = true
 	b, clock := newBudget(t, a, 10, 0)
-	wantIs(t, b.Consume(context.Background(), keyReq), managed.ErrUsageUnavailable)
+	wantIs(t, b.Consume(context.Background(), a.Req("k")), managed.ErrUsageUnavailable)
 	if a.Allocated("k") != 10 || b.Remaining("k") != 0 {
 		t.Fatalf("allocated %d, remaining %d", a.Allocated("k"), b.Remaining("k"))
 	}
@@ -344,7 +499,7 @@ func TestLostResponseIsDiscarded(t *testing.T) {
 	clock.Advance(managed.BackoffLimit)
 	used := 0
 	for {
-		if err := b.Consume(context.Background(), keyReq); err != nil {
+		if err := b.Consume(context.Background(), a.Req("k")); err != nil {
 			break
 		}
 		used++
@@ -359,14 +514,14 @@ func TestLostResponseIsDiscarded(t *testing.T) {
 func TestRestartLosesUnusedSlots(t *testing.T) {
 	a := newAllocator(map[string]uint64{"k": 25})
 	first, _ := newBudget(t, a, 10, 0)
-	consume(t, first, 3)
+	consume(t, first, a, 3)
 	_ = first.Close()
 	second, _ := newBudget(t, a, 10, 0)
 	if second.Remaining("k") != 0 {
 		t.Fatal("slots survived a restart")
 	}
 	used := 3
-	for second.Consume(context.Background(), keyReq) == nil {
+	for second.Consume(context.Background(), a.Req("k")) == nil {
 		used++
 	}
 	if used != 18 || a.Allocated("k") != 25 {
@@ -384,13 +539,13 @@ func TestWaitersShareOneRequest(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	canceled := make(chan error, 1)
-	go func() { canceled <- b.Consume(ctx, keyReq) }()
+	go func() { canceled <- b.Consume(ctx, a.Req("k")) }()
 	<-a.entered // the request is in flight
 
 	const waiters = 8
 	results := make(chan error, waiters)
 	for range waiters {
-		go func() { results <- b.Consume(context.Background(), keyReq) }()
+		go func() { results <- b.Consume(context.Background(), a.Req("k")) }()
 	}
 	cancel()
 	wantIs(t, <-canceled, context.Canceled)
@@ -421,7 +576,7 @@ func TestNoExtraRequestUnderContention(t *testing.T) {
 			go func() {
 				defer wg.Done()
 				<-start
-				if err := b.Consume(context.Background(), keyReq); err != nil {
+				if err := b.Consume(context.Background(), a.Req("k")); err != nil {
 					t.Error(err)
 				}
 			}()
@@ -444,23 +599,32 @@ func TestRetireDiscardsLateBlock(t *testing.T) {
 	b, _ := newBudget(t, a, 10, 0)
 
 	waiting := make(chan error, 1)
-	go func() { waiting <- b.Consume(context.Background(), keyReq) }()
+	go func() { waiting <- b.Consume(context.Background(), a.Req("k")) }()
 	<-a.entered
 	if err := b.Retire("k"); err != nil {
 		t.Fatal(err)
 	}
+	// The waiter returns although the allocator has not answered yet.
+	select {
+	case err := <-waiting:
+		wantIs(t, err, managed.ErrUsageUnavailable)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the waiter stayed blocked after Retire")
+	}
+	if err := b.Retire("k"); err != nil { // retiring twice is harmless
+		t.Fatal(err)
+	}
 	close(a.gate)
-	wantIs(t, <-waiting, managed.ErrUsageUnavailable)
 	b.WaitIdle("k")
 	if b.Remaining("k") != 0 || a.Allocated("k") != 10 {
 		t.Fatalf("remaining %d, allocated %d", b.Remaining("k"), a.Allocated("k"))
 	}
-	wantIs(t, b.Consume(context.Background(), keyReq), managed.ErrUsageUnavailable)
+	wantIs(t, b.Consume(context.Background(), a.Req("k")), managed.ErrUsageUnavailable)
 	if a.Calls() != 1 {
 		t.Fatalf("calls %d, want 1", a.Calls())
 	}
 	// Slots in memory are dropped too, and other keys are unaffected.
-	other := reseal.UsageRequest{KeyID: "other", MaxEncryptions: 1 << 32}
+	other := a.Req("other")
 	if err := b.Consume(context.Background(), other); err != nil {
 		t.Fatal(err)
 	}
@@ -479,19 +643,54 @@ func TestClose(t *testing.T) {
 	a.entered = make(chan struct{}, 4)
 	b, _ := newBudget(t, a, 10, 0)
 	waiting := make(chan error, 1)
-	go func() { waiting <- b.Consume(context.Background(), keyReq) }()
+	go func() { waiting <- b.Consume(context.Background(), a.Req("k")) }()
 	<-a.entered
 	if err := b.Close(); err != nil {
 		t.Fatal(err)
 	}
 	wantIs(t, <-waiting, managed.ErrClosed)
-	wantIs(t, b.Consume(context.Background(), keyReq), managed.ErrClosed)
+	wantIs(t, b.Consume(context.Background(), a.Req("k")), managed.ErrClosed)
 	wantIs(t, b.Retire("k"), managed.ErrClosed)
 	if err := b.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if a.Calls() != 1 || b.Remaining("k") != 0 {
 		t.Fatalf("calls %d, remaining %d", a.Calls(), b.Remaining("k"))
+	}
+}
+
+// Every Close waits for the same shutdown: none returns while the allocator
+// is still at work, so the caller can release what the allocator uses.
+func TestConcurrentCloseWaitsForAllocator(t *testing.T) {
+	a := newAllocator(map[string]uint64{"k": 100})
+	a.gate = make(chan struct{}) // never opened
+	a.entered = make(chan struct{}, 1)
+	a.cleanup = make(chan struct{})
+	b, _ := newBudget(t, a, 10, 0)
+	waiting := make(chan error, 1)
+	go func() { waiting <- b.Consume(context.Background(), a.Req("k")) }()
+	<-a.entered
+
+	const closers = 4
+	closed := make(chan error, closers)
+	for range closers {
+		go func() { closed <- b.Close() }()
+	}
+	// The waiting caller is released at once; the allocator is still busy.
+	wantIs(t, <-waiting, managed.ErrClosed)
+	select {
+	case err := <-closed:
+		t.Fatalf("Close returned %v while the allocator was still running", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(a.cleanup)
+	for range closers {
+		if err := <-closed; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -504,7 +703,7 @@ func TestAllocateTimeout(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = b.Close() }()
-	wantIs(t, b.Consume(context.Background(), keyReq), managed.ErrUsageUnavailable)
+	wantIs(t, b.Consume(context.Background(), a.Req("k")), managed.ErrUsageUnavailable)
 }
 
 func TestContextEndedBeforeConsume(t *testing.T) {
@@ -512,7 +711,7 @@ func TestContextEndedBeforeConsume(t *testing.T) {
 	b, _ := newBudget(t, a, 10, 0)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	wantIs(t, b.Consume(ctx, keyReq), context.Canceled)
+	wantIs(t, b.Consume(ctx, a.Req("k")), context.Canceled)
 	if a.Calls() != 0 {
 		t.Fatal("an ended context reached the allocator")
 	}
@@ -536,7 +735,7 @@ func TestConcurrentConsumption(t *testing.T) {
 				defer wg.Done()
 				n := 0
 				for {
-					err := b.Consume(context.Background(), keyReq)
+					err := b.Consume(context.Background(), a.Req("k"))
 					if err != nil {
 						if !errors.Is(err, managed.ErrUsageUnavailable) {
 							t.Errorf("unexpected error: %v", err)
