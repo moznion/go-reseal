@@ -332,3 +332,222 @@ func TestPollingWithTheRealTimer(t *testing.T) {
 		t.Fatal("the poller ran after Close")
 	}
 }
+
+// Close while a call waits for its key: the call fails with ErrClosed,
+// returns nothing and takes no slot, whether the key provider then answers
+// or fails.
+func TestCloseWhileResolvingTheKey(t *testing.T) {
+	for name, fail := range map[string]error{"the provider answers": nil, "the provider fails": errors.New("test: down")} {
+		store := newStore(piiV1())
+		slots := newCounter(map[string]int{"k1": 10})
+		provider := &blockingKeys{keys: engineKeys}
+		e, err := managed.NewEngine(ctx, managed.EngineConfig{
+			Store: store, Keys: provider, Consume: slots.Consume, KeyNames: []string{"pii"},
+			LeaseDuration: lease, LoadTimeout: loadTimeout,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ct := mustEncrypt(t, e, email, "secret")
+		used := slots.Used("k1")
+		closeDuring := func() {
+			provider.during = func(string) {
+				provider.fail = fail
+				_ = e.Close()
+			}
+		}
+
+		closeDuring()
+		pt, err := e.Decrypt(ctx, email, ct)
+		if !errors.Is(err, managed.ErrClosed) || pt != nil {
+			t.Fatalf("%s: decrypt: %q, %v", name, pt, err)
+		}
+
+		// A new Engine for each operation: Close is final.
+		for op, call := range map[string]func(e *managed.Engine) (any, error){
+			"encrypt":   func(e *managed.Engine) (any, error) { return e.Encrypt(ctx, email, []byte("v")) },
+			"reencrypt": func(e *managed.Engine) (any, error) { return e.Reencrypt(ctx, email, ct) },
+			"rotation":  func(e *managed.Engine) (any, error) { return e.NeedsRotation(ctx, email, ct) },
+		} {
+			provider.during, provider.fail = nil, nil
+			e, err = managed.NewEngine(ctx, managed.EngineConfig{
+				Store: store, Keys: provider, Consume: slots.Consume, KeyNames: []string{"pii"},
+				LeaseDuration: lease, LoadTimeout: loadTimeout,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			closeDuring()
+			out, err := call(e)
+			if op == "rotation" {
+				// NeedsRotation resolves no key and was not interrupted.
+				if err != nil {
+					t.Fatalf("%s: %s: %v", name, op, err)
+				}
+				continue
+			}
+			if b, _ := out.([]byte); !errors.Is(err, managed.ErrClosed) || b != nil {
+				t.Fatalf("%s: %s: %x, %v", name, op, b, err)
+			}
+		}
+		if slots.Used("k1") != used {
+			t.Fatalf("%s: %d slots taken by calls that were closed while they resolved the key", name, slots.Used("k1")-used)
+		}
+	}
+}
+
+// Close while Consume refuses: ErrClosed, not the refusal.
+func TestCloseWhileConsumeFails(t *testing.T) {
+	f, timer := newPollingEngine(t, newStore(piiV1()))
+	timer.next(t)
+	f.slots.mu.Lock()
+	f.slots.left["k1"] = 0
+	f.slots.before = func(reseal.UsageRequest) { _ = f.e.Close() }
+	f.slots.mu.Unlock()
+	_, err := f.e.Encrypt(ctx, email, nil)
+	wantIs(t, err, managed.ErrClosed)
+}
+
+// The poller follows the lease that ends first, not only its interval: with
+// a lease the store shortened to 10 seconds it refreshes LoadTimeout before
+// the end, so encryption never meets an expired lease while the store
+// answers.
+func TestPollingFollowsAShortLease(t *testing.T) {
+	short := func(revision uint64, d time.Duration) managed.KeySetState {
+		st := piiV1()
+		st.Revision, st.Lease = revision, d
+		return st
+	}
+	inRange := func(d, limit time.Duration) bool { return d >= limit*9/10 && d <= limit }
+
+	t.Run("from the start", func(t *testing.T) {
+		f, timer := newPollingEngine(t, newStore(short(1, 10*time.Second)))
+		d := timer.next(t)
+		for i := range 20 {
+			if !inRange(d, 10*time.Second-loadTimeout) {
+				t.Fatalf("cycle %d: wait of %v for a lease of 10s and a load timeout of %v", i, d, loadTimeout)
+			}
+			f.clock.Advance(d)
+			mustEncrypt(t, f.e, email, "v")
+			d = timer.tick(t)
+			mustEncrypt(t, f.e, email, "v")
+		}
+	})
+	t.Run("shortened by a later refresh", func(t *testing.T) {
+		f, timer := newPollingEngine(t, newStore(piiV1()))
+		d := timer.next(t)
+		if !inRange(d, poll) {
+			t.Fatalf("wait of %v with the full lease", d)
+		}
+		f.store.put(short(2, 10*time.Second))
+		f.clock.Advance(d)
+		d = timer.tick(t)
+		if !inRange(d, 10*time.Second-loadTimeout) {
+			t.Fatalf("wait of %v after the lease was shortened", d)
+		}
+		f.clock.Advance(d)
+		mustEncrypt(t, f.e, email, "v")
+		// Back to the full lease: back to the interval.
+		f.store.put(short(3, 0))
+		if d = timer.tick(t); !inRange(d, poll) {
+			t.Fatalf("wait of %v after the lease was restored", d)
+		}
+	})
+	t.Run("shorter than the load timeout", func(t *testing.T) {
+		// Half of what is left, so that the poller neither spins nor
+		// sleeps through the lease.
+		_, timer := newPollingEngine(t, newStore(short(1, 4*time.Second)))
+		if d := timer.next(t); !inRange(d, 2*time.Second) {
+			t.Fatalf("wait of %v for a lease of 4s", d)
+		}
+	})
+	t.Run("almost none", func(t *testing.T) {
+		f, timer := newPollingEngine(t, newStore(short(1, time.Second)))
+		f.clock.Advance(time.Second - 50*time.Millisecond)
+		timer.next(t)
+		if d := timer.tick(t); !inRange(d, 500*time.Millisecond) {
+			t.Fatalf("wait of %v", d)
+		}
+	})
+	t.Run("used up by the load", func(t *testing.T) {
+		// 50 ms are left when the answer arrives: the poller waits for the
+		// minimum of 100 ms instead of spinning.
+		f, timer := newPollingEngine(t, newStore(short(1, time.Second)))
+		timer.next(t)
+		f.store.set(func(s *fakeStore) { s.during = func() { f.clock.Advance(950 * time.Millisecond) } })
+		if d := timer.tick(t); !inRange(d, 100*time.Millisecond) {
+			t.Fatalf("wait of %v", d)
+		}
+	})
+	t.Run("the lease that ends first counts", func(t *testing.T) {
+		for name, shortSet := range map[string]string{"first": "pii", "second": "audit"} {
+			pii, audit := piiV1(), state("audit", 1, row("audit", "audit1", 1, true))
+			if shortSet == "pii" {
+				pii.Lease = 10 * time.Second
+			} else {
+				audit.Lease = 10 * time.Second
+			}
+			clock, timer := newClock(), newTimer()
+			e, err := managed.NewEngineWithTimer(ctx, managed.EngineConfig{
+				Store: newStore(pii, audit), Keys: engineKeys, Consume: newCounter(nil).Consume, KeyNames: []string{"pii", "audit"},
+				LeaseDuration: lease, LoadTimeout: loadTimeout, PollInterval: poll,
+			}, clock.Now, timer.wait)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if d := timer.next(t); !inRange(d, 10*time.Second-loadTimeout) {
+				t.Errorf("%s: wait of %v", name, d)
+			}
+			_ = e.Close()
+		}
+	})
+	t.Run("an expired lease does not hide a running one", func(t *testing.T) {
+		pii, audit := piiV1(), state("audit", 1, row("audit", "audit1", 1, true))
+		pii.Lease, audit.Lease = 20*time.Second, 10*time.Second
+		store := newStore(pii, audit)
+		clock, timer := newClock(), newTimer()
+		e, err := managed.NewEngineWithTimer(ctx, managed.EngineConfig{
+			Store: store, Keys: engineKeys, Consume: newCounter(nil).Consume, KeyNames: []string{"pii", "audit"},
+			LeaseDuration: lease, LoadTimeout: loadTimeout, PollInterval: poll,
+		}, clock.Now, timer.wait)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = e.Close() }()
+		timer.next(t)
+		// The store stops answering for audit: its lease runs out, every
+		// refresh fails, and the back-off grows to the interval. The lease
+		// of pii is renewed each time and still bounds the wait.
+		store.set(func(s *fakeStore) { delete(s.states, "audit") })
+		clock.Advance(10 * time.Second)
+		for range 12 {
+			timer.tick(t)
+		}
+		for i := range 8 {
+			if d := timer.tick(t); d > 20*time.Second-loadTimeout {
+				t.Fatalf("wait %d of %v with a lease of 20s running", i, d)
+			}
+		}
+	})
+	t.Run("while the store fails", func(t *testing.T) {
+		f, timer := newPollingEngine(t, newStore(short(1, 10*time.Second)))
+		timer.next(t)
+		f.store.set(func(s *fakeStore) { s.fail = errors.New("down") })
+		for i := range 12 {
+			// 5 s are left for retries; the back-off stays below.
+			if d := timer.tick(t); d > 10*time.Second-loadTimeout || d < 50*time.Millisecond {
+				t.Fatalf("retry %d waits %v", i+1, d)
+			}
+		}
+		// The lease ran out: the back-off alone sets the pace, up to the
+		// interval, and the poller does not spin.
+		f.clock.Advance(10 * time.Second)
+		var d time.Duration
+		for range 12 {
+			d = timer.tick(t)
+		}
+		if d < poll/2 || d > poll {
+			t.Fatalf("wait of %v after the lease ran out", d)
+		}
+	})
+}

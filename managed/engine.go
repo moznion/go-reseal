@@ -102,7 +102,9 @@ type EngineConfig struct {
 // With a PollInterval the Engine refreshes in the background: each wait is
 // between 90% and 100% of the interval, so that processes started together
 // spread out, and after a failed Refresh it tries again sooner, backing off
-// from 100 ms up to the interval. Polling extends nothing by itself; a
+// from 100 ms up to the interval. When a lease is shorter than the interval
+// leaves room for — the store can shorten it — the Engine refreshes earlier,
+// LoadTimeout before the lease ends. Polling extends nothing by itself; a
 // process that cannot reach the store still stops when its lease has run
 // out. Call Close to stop the background work.
 //
@@ -219,7 +221,9 @@ func newEngine(ctx context.Context, cfg EngineConfig, now func() time.Time, wait
 
 // poll refreshes until Close. After a success it waits for 90% to 100% of
 // the poll interval; after a failure it waits for a back-off that grows
-// with consecutive failures and never exceeds the poll interval.
+// with consecutive failures and never exceeds the poll interval. Neither
+// wait runs past the point where the next Load must start to renew the
+// lease that ends first.
 func (e *Engine) poll() {
 	defer e.polling.Done()
 	failures := 0
@@ -227,6 +231,9 @@ func (e *Engine) poll() {
 		d := e.cfg.PollInterval - rand.N(e.cfg.PollInterval/10+1)
 		if failures > 0 {
 			d = min(backoff(failures-1), e.cfg.PollInterval)
+		}
+		if limit, ok := e.renewWithin(); ok {
+			d = min(d, limit-rand.N(limit/10+1))
 		}
 		if !e.wait(e.ctx, d) {
 			return
@@ -239,9 +246,37 @@ func (e *Engine) poll() {
 	}
 }
 
+// minRenewWait keeps the poller from spinning when a lease is about as
+// short as a Load takes.
+const minRenewWait = 100 * time.Millisecond
+
+// renewWithin returns how long the poller may wait at most so that the next
+// Load can renew the lease that ends first: until LoadTimeout before its
+// end, but not less than half of what is left of it, so that a lease
+// shorter than the timeout does not make the poller spin. It reports false
+// when no lease is running; the back-off then sets the pace.
+func (e *Engine) renewWithin() (time.Duration, bool) {
+	now := e.now()
+	var left time.Duration
+	for _, set := range e.sets {
+		set.mu.RLock()
+		d := set.leaseUntil.Sub(now)
+		running := set.state != nil && set.fresh(now)
+		set.mu.RUnlock()
+		if running && (left == 0 || d < left) {
+			left = d
+		}
+	}
+	if left <= 0 {
+		return 0, false
+	}
+	return max(left-e.cfg.LoadTimeout, left/2, minRenewWait), true
+}
+
 // Close stops the background polling and waits for a Load in flight to end.
-// Afterwards every operation and Refresh fail with ErrClosed, also calls
-// that were waiting for a key or a usage slot. Every call of Close waits for
+// Afterwards every operation and Refresh fail with ErrClosed. A call that is
+// waiting for a key or a usage slot fails with ErrClosed when its wait ends:
+// it returns no plaintext and spends no further slot. Every call of Close waits for
 // the same shutdown. Close does not close the store, the key provider or
 // the supplier of Consume.
 func (e *Engine) Close() error {
@@ -683,6 +718,9 @@ func (e *Engine) seal(ctx context.Context, scope reseal.Scope, set *keySet, plai
 
 // check is writable under the read lock, plus the state of ctx.
 func (e *Engine) check(ctx context.Context, set *keySet, want *setState) (*setState, reseal.KeyMetadata, error) {
+	if e.closed.Load() {
+		return nil, reseal.KeyMetadata{}, ErrClosed
+	}
 	if err := contextError(ctx); err != nil {
 		return nil, reseal.KeyMetadata{}, err
 	}
@@ -698,6 +736,10 @@ func (e *Engine) sealOnce(ctx context.Context, scope reseal.Scope, set *keySet, 
 	}
 	aead, err := e.aead(ctx, meta.KeyID)
 	if err != nil {
+		// Resolve may have waited, and Close may have ended it.
+		if e.closed.Load() {
+			return nil, ErrClosed
+		}
 		// A failure of a key that was replaced meanwhile says nothing about
 		// the new one: start over.
 		if contextError(ctx) == nil && e.replaced(set, state) {
@@ -710,6 +752,9 @@ func (e *Engine) sealOnce(ctx context.Context, scope reseal.Scope, set *keySet, 
 		return nil, err
 	}
 	if err := e.cfg.Consume(ctx, reseal.UsageRequest{KeyID: meta.KeyID, MaxEncryptions: meta.MaxEncryptions}); err != nil {
+		if e.closed.Load() {
+			return nil, ErrClosed
+		}
 		if cerr := contextError(ctx); cerr != nil {
 			return nil, cerr
 		}
@@ -722,6 +767,9 @@ func (e *Engine) sealOnce(ctx context.Context, scope reseal.Scope, set *keySet, 
 	// Consume may have waited: the slot is spent. Under the read lock the
 	// state cannot be replaced, so the last check and the seal belong to
 	// the same state.
+	if e.closed.Load() {
+		return nil, ErrClosed
+	}
 	if err := contextError(ctx); err != nil {
 		return nil, err
 	}
@@ -749,6 +797,9 @@ func (e *Engine) open(ctx context.Context, scope reseal.Scope, set *keySet, ciph
 		return nil, classified(err)
 	}
 	readable := func() (reseal.KeyMetadata, error) {
+		if e.closed.Load() {
+			return reseal.KeyMetadata{}, ErrClosed
+		}
 		set.mu.RLock()
 		defer set.mu.RUnlock()
 		return set.readable(e.now(), generation)
@@ -759,10 +810,13 @@ func (e *Engine) open(ctx context.Context, scope reseal.Scope, set *keySet, ciph
 	}
 	aead, err := e.aead(ctx, meta.KeyID)
 	if err != nil {
+		if e.closed.Load() {
+			return nil, ErrClosed
+		}
 		return nil, err
 	}
-	// Resolve may have waited: the permission must still hold, for the
-	// same real key.
+	// Resolve may have waited: the Engine must still be open and the
+	// permission must still hold, for the same real key.
 	again, err := readable()
 	if err != nil {
 		return nil, err
