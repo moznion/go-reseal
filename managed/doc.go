@@ -42,4 +42,17 @@
 // therefore reaches every process within one lease duration at the latest,
 // provided its clock runs; an immediate stop needs a block outside this
 // package.
+//
+// # Rotation policy
+//
+// [RotationPolicy] judges when the current real key of a key set needs a
+// successor: it has nothing left to give out from its deadline on and once
+// every usage slot was handed out, and the next generation is due when
+// either is closer than the time the switch takes. From the deadline on the
+// Engines refuse to encrypt. After the last slot was handed out the
+// allocator grants no more, but writers still spend the slots they
+// reserved; the judgement revokes none of them. The administrator's job
+// evaluates it with its own records and publishes the next generation
+// through the store. The policy never switches or stops anything itself,
+// and the Engines enforce the limits of each generation whatever it says.
 package managed
