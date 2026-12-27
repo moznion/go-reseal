@@ -1,0 +1,329 @@
+// Package sqlite provides a SQLite-backed usage allocator for reseal's
+// managed package. It is a separate module so that the reseal core stays
+// free of database dependencies; it uses database/sql only and works with
+// any SQLite driver.
+//
+// # Usage allocator
+//
+// [Allocator] implements managed.UsageAllocator on the table defined by
+// [Schema]. The table is the durable record of how many usage slots of each
+// real key were handed out.
+//
+// SQLite serves the processes of one host. Every process on the host that
+// uses a real key must open the same usage file; a file per worker gives
+// each worker a record of its own, and the same real key is then used
+// beyond its limit. When several hosts or containers share a real key, use
+// an allocator on a shared database instead.
+//
+// # A file of its own
+//
+// The usage record lives in a file that holds nothing else. The application
+// must be able to keep its own database locked for writing while a refill
+// commits, and a roll-back of the application's transaction must not take
+// allocations with it. The Allocator therefore refuses
+//
+//   - an in-memory or temporary database,
+//   - a file that is one of [Config.OtherFiles], also through a symbolic or
+//     a hard link,
+//   - a connection that has another database attached.
+//
+// Do not attach the usage file to a connection of the application either.
+//
+// # No fresh start
+//
+// The Allocator never creates the file, the table or a row. Create them
+// once when the host is set up, and open the pool so that it cannot create
+// a file (mode=rw in the DSN of most drivers). When the file is missing at
+// start, or was removed or replaced while the process runs, the Allocator
+// reports an error: a record that starts again from zero would hand out
+// slots a second time. For the same reason the file must not be restored
+// to an older state; after a loss or a restore, stop encrypting with the
+// affected keys and switch to new ones.
+//
+// # Transactions
+//
+// Each allocation runs on one connection: it sets synchronous to FULL, so
+// that a commit is on disk before it counts, starts the transaction with
+// BEGIN IMMEDIATE, so that the write lock is held before the record is
+// read, and commits. Set a busy timeout in the connection settings; without
+// one a request fails at once while another process writes.
+//
+// The Allocator does not repeat a failed transaction. A busy database and a
+// commit whose outcome is unknown are reported as errors; managed.UsageBudget
+// asks again with a new request after its back-off.
+//
+// # Trust boundary
+//
+// Every process that can write the file can change the record. Give write
+// access to the file and its directory only to the account that runs the
+// component trusted with the usage record.
+//
+// # Errors
+//
+// Errors other than the classes below wrap the driver's error, which can
+// contain file paths or SQL details. They are meant for the operator's logs
+// of the trusted component. managed.UsageBudget does not pass them on; a
+// caller that uses the Allocator directly must treat them as sensitive.
+package sqlite
+
+import (
+	"context"
+	"database/sql"
+	"database/sql/driver"
+	_ "embed"
+	"errors"
+	"fmt"
+	"math"
+	"os"
+	"strings"
+	"time"
+	"unicode/utf8"
+)
+
+// Schema is the DDL of the table the Allocator uses, one statement. Run it
+// once when the usage file is set up; the Allocator never creates or alters
+// the table.
+//
+//go:embed schema.sql
+var Schema string
+
+// Error classes of this package, for use with [errors.Is].
+var (
+	// ErrInvalidArgument reports an unusable configuration, a key ID that
+	// is empty, not valid UTF-8 or contains a NUL character, a declared
+	// limit outside 1 to 2^32 or a size outside 1 to 2^63-1.
+	ErrInvalidArgument = errors.New("reseal/sqlite: invalid argument")
+	// ErrNotGranted reports that the database granted nothing: the key has
+	// no row, is disabled, has reached its limit, or is recorded with a
+	// limit other than the declared one.
+	ErrNotGranted = errors.New("reseal/sqlite: no usage slot granted")
+	// ErrUnusableFile reports that the usage file is not the dedicated,
+	// existing file the Allocator was configured with: it is missing, was
+	// replaced, is in memory, is shared with the application, has no usage
+	// table, or the connection has another database attached.
+	ErrUnusableFile = errors.New("reseal/sqlite: unusable usage file")
+)
+
+// maxLimit is the highest limit a real key can have: 2^32 encryptions.
+const maxLimit = 1 << 32
+
+// rollbackTimeout bounds the ROLLBACK after a failure; the request's own
+// context may have ended by then.
+const rollbackTimeout = 5 * time.Second
+
+const (
+	readRow = `
+SELECT allocated, max_encryptions, enabled
+FROM encryption_key_usage
+WHERE key_id = ?`
+
+	// record repeats what was read under the write lock, so that a
+	// statement that would break the record changes no row.
+	record = `
+UPDATE encryption_key_usage
+SET allocated = allocated + ?
+WHERE key_id = ? AND enabled = 1
+  AND max_encryptions = ?
+  AND max_encryptions - allocated >= ?`
+)
+
+// Config configures an Allocator.
+type Config struct {
+	// DB is a pool of connections to the usage file, used for nothing
+	// else. Required.
+	DB *sql.DB
+	// Path is the usage file the connections of DB open. Required. The
+	// file must exist.
+	Path string
+	// OtherFiles are the database files of the application on this host.
+	// The usage file must be none of them.
+	OtherFiles []string
+}
+
+// Allocator records usage slots in SQLite. It is safe for concurrent use.
+type Allocator struct {
+	db   *sql.DB
+	file os.FileInfo
+}
+
+// NewAllocator checks the usage file and returns an Allocator that uses it.
+// It reports ErrInvalidArgument for an incomplete configuration and
+// ErrUnusableFile when the file is missing, is one of cfg.OtherFiles, is
+// not the file the connections open, or has no usage table. It creates
+// nothing.
+func NewAllocator(ctx context.Context, cfg Config) (*Allocator, error) {
+	if cfg.DB == nil || cfg.Path == "" {
+		return nil, fmt.Errorf("%w: db and path are required", ErrInvalidArgument)
+	}
+	// Before the first connection: a driver that may create files must not
+	// get the chance to make a missing file look present.
+	file, err := os.Stat(cfg.Path)
+	if err != nil || !file.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: the file does not exist or is not a regular file", ErrUnusableFile)
+	}
+	for _, other := range cfg.OtherFiles {
+		if info, err := os.Stat(other); err == nil && os.SameFile(file, info) {
+			return nil, fmt.Errorf("%w: the file is also a database of the application", ErrUnusableFile)
+		}
+	}
+	a := &Allocator{db: cfg.DB, file: file}
+
+	conn, err := a.db.Conn(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("reseal/sqlite: connect: %w", err)
+	}
+	defer func() { _ = conn.Close() }()
+	if err := a.checkConn(ctx, conn); err != nil {
+		return nil, err
+	}
+	var tables int
+	if err := conn.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'encryption_key_usage'").Scan(&tables); err != nil {
+		return nil, fmt.Errorf("reseal/sqlite: look up the usage table: %w", err)
+	}
+	if tables != 1 {
+		return nil, fmt.Errorf("%w: the file has no usage table", ErrUnusableFile)
+	}
+	return a, nil
+}
+
+// checkConn verifies that conn has the usage file open as its only database
+// and that the file on disk is still the one found at start.
+func (a *Allocator) checkConn(ctx context.Context, conn *sql.Conn) error {
+	rows, err := conn.QueryContext(ctx, "PRAGMA database_list")
+	if err != nil {
+		return fmt.Errorf("reseal/sqlite: list databases: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	seen := false
+	for rows.Next() {
+		var seq int
+		var name string
+		var file sql.NullString
+		if err := rows.Scan(&seq, &name, &file); err != nil {
+			return fmt.Errorf("reseal/sqlite: list databases: %w", err)
+		}
+		switch name {
+		case "main":
+			if file.String == "" {
+				return fmt.Errorf("%w: the connection uses an in-memory or temporary database", ErrUnusableFile)
+			}
+			// The name the connection opened must still lead to the file
+			// found at start: not to none, and not to a replacement.
+			opened, err := os.Stat(file.String)
+			if err != nil || !os.SameFile(a.file, opened) {
+				return fmt.Errorf("%w: the file was removed or replaced, or the connection opened another file", ErrUnusableFile)
+			}
+			seen = true
+		case "temp":
+			// SQLite's own schema for temporary objects.
+		default:
+			return fmt.Errorf("%w: the connection has another database attached", ErrUnusableFile)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("reseal/sqlite: list databases: %w", err)
+	}
+	if !seen {
+		return fmt.Errorf("%w: the connection has no main database", ErrUnusableFile)
+	}
+	return nil
+}
+
+// Allocate records up to size more slots for keyID and returns the number
+// recorded, which is at least 1 and at most size. It grants only when
+// maxEncryptions, the limit the caller's ledger declares, equals the limit
+// recorded for the key.
+//
+// It runs one short transaction of its own on one connection and returns a
+// number only after the commit succeeded. On any error — including a commit
+// whose outcome is unknown — the caller must not use slots from this call;
+// the file may have recorded them, and they are then lost.
+//
+// It returns ErrNotGranted when the key is unknown, disabled or exhausted, or
+// when the limits differ, and ErrUnusableFile when the file is no longer
+// the one found at start. Other errors wrap the driver's error and can
+// contain file paths or SQL details.
+func (a *Allocator) Allocate(ctx context.Context, keyID string, maxEncryptions, size uint64) (granted uint64, err error) {
+	if keyID == "" || !utf8.ValidString(keyID) || strings.ContainsRune(keyID, 0) {
+		return 0, fmt.Errorf("%w: key ID must be non-empty UTF-8 without NUL", ErrInvalidArgument)
+	}
+	if maxEncryptions < 1 || maxEncryptions > maxLimit {
+		return 0, fmt.Errorf("%w: declared limit must be 1 to 2^32", ErrInvalidArgument)
+	}
+	if size < 1 || size > math.MaxInt64 {
+		return 0, fmt.Errorf("%w: size must be 1 to 2^63-1", ErrInvalidArgument)
+	}
+	conn, err := a.db.Conn(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("reseal/sqlite: connect: %w", err)
+	}
+	defer func() { _ = conn.Close() }()
+	if err := a.checkConn(ctx, conn); err != nil {
+		return 0, err
+	}
+	// A commit must be on disk before its slots are used. The setting
+	// belongs to the connection and cannot change inside a transaction.
+	if _, err := conn.ExecContext(ctx, "PRAGMA synchronous = FULL"); err != nil {
+		return 0, fmt.Errorf("reseal/sqlite: set synchronous: %w", err)
+	}
+	var synchronous int
+	if err := conn.QueryRowContext(ctx, "PRAGMA synchronous").Scan(&synchronous); err != nil {
+		return 0, fmt.Errorf("reseal/sqlite: read synchronous: %w", err)
+	}
+	if synchronous < 2 {
+		return 0, errors.New("reseal/sqlite: the connection does not write commits through to disk")
+	}
+
+	// The transaction is the connection's, so BEGIN, the statements and
+	// COMMIT all run on this one connection. IMMEDIATE takes the write lock
+	// before the record is read.
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return 0, fmt.Errorf("reseal/sqlite: begin: %w", err)
+	}
+	defer func() {
+		if err != nil {
+			a.rollback(conn)
+		}
+	}()
+
+	var allocated, limit, enabled int64
+	switch err := conn.QueryRowContext(ctx, readRow, keyID).Scan(&allocated, &limit, &enabled); {
+	case errors.Is(err, sql.ErrNoRows):
+		return 0, fmt.Errorf("%w: key is unknown", ErrNotGranted)
+	case err != nil:
+		return 0, fmt.Errorf("reseal/sqlite: read: %w", err)
+	}
+	if limit < 1 || limit > maxLimit || allocated < 0 || allocated > limit || (enabled != 0 && enabled != 1) {
+		return 0, errors.New("reseal/sqlite: the usage record of the key is out of range")
+	}
+	if enabled != 1 || uint64(limit) != maxEncryptions || allocated == limit {
+		return 0, fmt.Errorf("%w: key is disabled or exhausted, or its limit differs", ErrNotGranted)
+	}
+	n := min(size, uint64(limit-allocated))
+
+	res, err := conn.ExecContext(ctx, record, int64(n), keyID, limit, int64(n))
+	if err != nil {
+		return 0, fmt.Errorf("reseal/sqlite: record: %w", err)
+	}
+	switch changed, err := res.RowsAffected(); {
+	case err != nil:
+		return 0, fmt.Errorf("reseal/sqlite: record: %w", err)
+	case changed != 1:
+		return 0, fmt.Errorf("reseal/sqlite: recording changed %d rows, want 1", changed)
+	}
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		return 0, fmt.Errorf("reseal/sqlite: commit: %w", err)
+	}
+	return n, nil
+}
+
+// rollback ends the transaction of a failed request. A connection whose
+// transaction cannot be ended is not returned to the pool: the next request
+// on it would run inside the old transaction.
+func (a *Allocator) rollback(conn *sql.Conn) {
+	ctx, cancel := context.WithTimeout(context.Background(), rollbackTimeout)
+	defer cancel()
+	if _, err := conn.ExecContext(ctx, "ROLLBACK"); err != nil {
+		_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+	}
+}

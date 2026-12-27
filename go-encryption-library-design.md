@@ -430,14 +430,19 @@ CREATE TABLE encryption_key_usage (
     allocated INTEGER NOT NULL DEFAULT 0,
     max_encryptions INTEGER NOT NULL,
     enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
-    CHECK (typeof(allocated) = 'integer' AND typeof(max_encryptions) = 'integer'),
-    CHECK (max_encryptions > 0 AND allocated BETWEEN 0 AND max_encryptions)
-);
+    CHECK (typeof(key_id) = 'text' AND key_id <> ''),
+    CHECK (typeof(allocated) = 'integer' AND typeof(max_encryptions) = 'integer' AND typeof(enabled) = 'integer'),
+    CHECK (max_encryptions BETWEEN 1 AND 4294967296),
+    CHECK (allocated BETWEEN 0 AND max_encryptions)
+) STRICT;
 
+PRAGMA synchronous = FULL;
 BEGIN IMMEDIATE;
-SELECT allocated, max_encryptions FROM encryption_key_usage
-WHERE key_id = ? AND enabled = 1 AND allocated < max_encryptions;
+SELECT allocated, max_encryptions, enabled FROM encryption_key_usage
+WHERE key_id = ?;
 ```
+
+SQLiteAllocator は、プールから 1 本の接続を確保し、上記の PRAGMA から COMMIT までをその接続で実行する。各トランザクションの前に、接続が管理ファイルだけを開いていること、そのファイルが起動時に確認したファイルと同一であることを検査する。ファイルが削除または置き換えられていた場合、別の DB が ATTACH されていた場合はエラーとし、枠を付与しない。無効化、上限への到達、宣言した上限との不一致は、書き込み権を取得した後に読んだ値で判定する。ロールバックに失敗した接続はプールに戻さない。
 
 **両方言共通の確定処理**　上記の SELECT から以下の UPDATE と COMMIT までを、同一接続・同一トランザクションで実行する。要求数は正の符号付き 64 bit 整数に収まる範囲で検証する。対象行なし、値の範囲違反、更新件数が 1 以外の場合はロールバックし、使用枠を付与しない。
 
