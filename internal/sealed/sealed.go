@@ -65,9 +65,11 @@ const (
 	AuthenticationFailed
 )
 
-// Error is the only error type this package returns. Detail never contains
-// key material, plaintext or ciphertext bytes beyond the two header bytes
-// that select format and scheme.
+// Error is the only error type this package returns. Detail may contain
+// public metadata of the header — the format version, the scheme ID and the
+// key generation — and lengths. The generation is the one the header names;
+// on a failed authentication it is not authenticated. Detail never contains
+// key material, plaintext, or the nonce, ciphertext or tag of the payload.
 type Error struct {
 	Class  Class
 	Detail string
@@ -156,10 +158,15 @@ func Seal(aead cipher.AEAD, scopeID, keyName string, generation uint32, plaintex
 	return aead.Seal(out, nil, plaintext, BuildAAD(scopeID, keyName, header[:]))
 }
 
-// Open authenticates a stored value that has passed ParseHeader and returns
-// its plaintext, which is never nil. aead belongs to the generation the
-// header names. A non-nil error is an *Error.
+// Open authenticates a stored value and returns its plaintext, which is
+// never nil on success. Callers pass a value that has passed ParseHeader, and
+// an aead that belongs to the generation the header names. A value too short
+// to hold a header and an empty payload is rejected rather than sliced. A
+// non-nil error is an *Error.
 func Open(aead cipher.AEAD, scopeID, keyName string, ciphertext []byte) ([]byte, error) {
+	if len(ciphertext) < MinCiphertextSize {
+		return nil, errorf(InvalidLength, "ciphertext is shorter than %d bytes", MinCiphertextSize)
+	}
 	plaintext, err := aead.Open(nil, nil, ciphertext[HeaderSize:], BuildAAD(scopeID, keyName, ciphertext[:HeaderSize]))
 	if err != nil {
 		return nil, errorf(AuthenticationFailed, "generation %d", binary.BigEndian.Uint32(ciphertext[2:HeaderSize]))
