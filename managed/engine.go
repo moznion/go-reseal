@@ -104,7 +104,8 @@ type EngineConfig struct {
 // spread out, and after a failed Refresh it tries again sooner, backing off
 // from 100 ms up to the interval. When a lease is shorter than the interval
 // leaves room for — the store can shorten it — the Engine refreshes earlier,
-// LoadTimeout before the lease ends. Polling extends nothing by itself; a
+// LoadTimeout before the lease ends; a Refresh by the caller makes it plan
+// its wait again. Polling extends nothing by itself; a
 // process that cannot reach the store still stops when its lease has run
 // out. Call Close to stop the background work.
 //
@@ -122,6 +123,7 @@ type Engine struct {
 	ctx       context.Context
 	cancel    context.CancelFunc
 	wait      func(ctx context.Context, d time.Duration) bool
+	wake      chan struct{} // a caller's Refresh ended
 	polling   sync.WaitGroup
 	closed    atomic.Bool
 	closeOnce sync.Once
@@ -195,7 +197,7 @@ func newEngine(ctx context.Context, cfg EngineConfig, now func() time.Time, wait
 	case cfg.PollInterval < 0 || cfg.PollInterval >= cfg.LeaseDuration:
 		return nil, fmt.Errorf("%w: poll interval must be shorter than the lease duration and not negative", ErrInvalidConfig)
 	}
-	e := &Engine{cfg: cfg, now: now, wait: wait, sets: make(map[string]*keySet, len(cfg.KeyNames)), refreshing: make(chan struct{}, 1)}
+	e := &Engine{cfg: cfg, now: now, wait: wait, sets: make(map[string]*keySet, len(cfg.KeyNames)), refreshing: make(chan struct{}, 1), wake: make(chan struct{}, 1)}
 	e.cfg.KeyNames = append([]string(nil), cfg.KeyNames...)
 	for i, name := range e.cfg.KeyNames {
 		if !sealed.ValidName(name) {
@@ -206,7 +208,7 @@ func newEngine(ctx context.Context, cfg EngineConfig, now func() time.Time, wait
 		}
 		e.sets[name] = &keySet{name: name}
 	}
-	if err := e.Refresh(ctx); err != nil {
+	if err := e.refresh(ctx); err != nil {
 		return nil, err
 	}
 	// The background work runs on a context of its own: it must outlive
@@ -235,8 +237,12 @@ func (e *Engine) poll() {
 		if limit, ok := e.renewWithin(); ok {
 			d = min(d, limit-rand.N(limit/10+1))
 		}
-		if !e.wait(e.ctx, d) {
+		switch e.waitOrWake(d) {
+		case waitClosed:
 			return
+		case waitWoken:
+			// A Refresh of a caller changed the leases: plan again.
+			continue
 		}
 		if e.refresh(e.ctx) != nil {
 			failures++
@@ -246,15 +252,53 @@ func (e *Engine) poll() {
 	}
 }
 
+const (
+	waitElapsed = iota
+	waitWoken
+	waitClosed
+)
+
+// waitOrWake waits for d, until a caller's Refresh wakes the poller, or
+// until Close.
+func (e *Engine) waitOrWake(d time.Duration) int {
+	ctx, cancel := context.WithCancel(e.ctx)
+	woken, stop, done := false, make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		select {
+		case <-e.wake:
+			woken = true
+			cancel()
+		case <-stop:
+		}
+	}()
+	elapsed := e.wait(ctx, d)
+	close(stop)
+	<-done
+	cancel()
+	switch {
+	case e.ctx.Err() != nil:
+		return waitClosed
+	case elapsed:
+		// A wake-up that came with the end of the wait needs no second
+		// plan: the poller refreshes now.
+		return waitElapsed
+	case woken:
+		return waitWoken
+	}
+	return waitClosed
+}
+
 // minRenewWait keeps the poller from spinning when a lease is about as
 // short as a Load takes.
 const minRenewWait = 100 * time.Millisecond
 
 // renewWithin returns how long the poller may wait at most so that the next
 // Load can renew the lease that ends first: until LoadTimeout before its
-// end, but not less than half of what is left of it, so that a lease
-// shorter than the timeout does not make the poller spin. It reports false
-// when no lease is running; the back-off then sets the pace.
+// end, so that a Load that takes its whole timeout still ends in time.
+// When less than LoadTimeout is left, it is half of what is left. Neither
+// is below minRenewWait. It reports false when no lease is running; the
+// back-off then sets the pace.
 func (e *Engine) renewWithin() (time.Duration, bool) {
 	now := e.now()
 	var left time.Duration
@@ -270,15 +314,18 @@ func (e *Engine) renewWithin() (time.Duration, bool) {
 	if left <= 0 {
 		return 0, false
 	}
-	return max(left-e.cfg.LoadTimeout, left/2, minRenewWait), true
+	if budget := left - e.cfg.LoadTimeout; budget > 0 {
+		return max(budget, minRenewWait), true
+	}
+	return max(left/2, minRenewWait), true
 }
 
 // Close stops the background polling and waits for a Load in flight to end.
 // Afterwards every operation and Refresh fail with ErrClosed. A call that is
 // waiting for a key or a usage slot fails with ErrClosed when its wait ends:
-// it returns no plaintext and spends no further slot. Every call of Close waits for
-// the same shutdown. Close does not close the store, the key provider or
-// the supplier of Consume.
+// it returns no plaintext and spends no further slot. Every call of Close
+// waits for the same shutdown. Close does not close the store, the key
+// provider or the supplier of Consume.
 func (e *Engine) Close() error {
 	e.closeOnce.Do(func() {
 		e.closed.Store(true)
@@ -320,7 +367,17 @@ func (e *Engine) Close() error {
 // background polling; a call that waits for another one returns when its
 // ctx ends.
 func (e *Engine) Refresh(ctx context.Context) error {
-	return e.refresh(ctx)
+	err := e.refresh(ctx)
+	// The leases may have changed, also when only some key sets were
+	// confirmed: a poller plans its wait again. A call that did not get to
+	// apply an answer leaves the poller's plan alone.
+	if err == nil || errors.Is(err, ErrStoreUnavailable) {
+		select {
+		case e.wake <- struct{}{}:
+		default:
+		}
+	}
+	return err
 }
 
 func (e *Engine) refresh(ctx context.Context) error {

@@ -501,6 +501,49 @@ func TestPollingFollowsAShortLease(t *testing.T) {
 			_ = e.Close()
 		}
 	})
+	t.Run("a load that takes most of its timeout", func(t *testing.T) {
+		// Lease 10 s, timeout 5 s, each Load takes 4 s: 6 s are left after
+		// the first one, and the next must start within 1 s to be able to
+		// take its whole timeout.
+		clock, timer := newClock(), newTimer()
+		store := newStore(short(1, 10*time.Second))
+		store.during = func() { clock.Advance(4 * time.Second) }
+		e, err := managed.NewEngineWithTimer(ctx, managed.EngineConfig{
+			Store: store, Keys: engineKeys, Consume: newCounter(map[string]int{"k1": 100}).Consume, KeyNames: []string{"pii"},
+			LeaseDuration: lease, LoadTimeout: loadTimeout, PollInterval: poll,
+		}, clock.Now, timer.wait)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = e.Close() }()
+		d := timer.next(t)
+		for i := range 10 {
+			if !inRange(d, time.Second) {
+				t.Fatalf("cycle %d: wait of %v with 6s of the lease left", i, d)
+			}
+			clock.Advance(d)
+			store.set(func(s *fakeStore) {
+				s.during = func() {
+					// Just before the Load returns the old lease still runs.
+					clock.Advance(4*time.Second - time.Millisecond)
+					mustEncrypt(t, e, email, "v")
+					clock.Advance(time.Millisecond)
+				}
+			})
+			d = timer.tick(t)
+			mustEncrypt(t, e, email, "v")
+		}
+	})
+	t.Run("hardly more than the load timeout left", func(t *testing.T) {
+		// 5.05 s are left, 50 ms more than a Load may take: the poller
+		// waits for the minimum of 100 ms instead of spinning.
+		f, timer := newPollingEngine(t, newStore(short(1, 10*time.Second)))
+		timer.next(t)
+		f.store.set(func(s *fakeStore) { s.during = func() { f.clock.Advance(4950 * time.Millisecond) } })
+		if d := timer.tick(t); !inRange(d, 100*time.Millisecond) {
+			t.Fatalf("wait of %v", d)
+		}
+	})
 	t.Run("an expired lease does not hide a running one", func(t *testing.T) {
 		pii, audit := piiV1(), state("audit", 1, row("audit", "audit1", 1, true))
 		pii.Lease, audit.Lease = 20*time.Second, 10*time.Second
@@ -548,6 +591,92 @@ func TestPollingFollowsAShortLease(t *testing.T) {
 		}
 		if d < poll/2 || d > poll {
 			t.Fatalf("wait of %v after the lease ran out", d)
+		}
+	})
+}
+
+// A Refresh by the caller can move the end of a lease while the poller is
+// already waiting. The poller then plans its wait again; it does not load
+// by itself, and the wait it had planned is given up.
+func TestCallerRefreshReschedulesThePoller(t *testing.T) {
+	inRange := func(d, limit time.Duration) bool { return d >= limit*9/10 && d <= limit }
+	t.Run("shorter lease", func(t *testing.T) {
+		f, timer := newPollingEngine(t, newStore(piiV1()))
+		if d := timer.next(t); !inRange(d, poll) {
+			t.Fatalf("first wait of %v", d)
+		}
+		st := piiV1()
+		st.Revision, st.Lease = 2, 10*time.Second
+		f.store.put(st)
+		refresh(t, f.e)
+		d := timer.next(t) // without firing the first wait
+		if !inRange(d, 10*time.Second-loadTimeout) {
+			t.Fatalf("wait of %v after the caller's refresh shortened the lease", d)
+		}
+		if f.store.Calls() != 2 {
+			t.Fatalf("%d store calls, want the initial one and the caller's", f.store.Calls())
+		}
+		f.clock.Advance(d)
+		timer.tick(t)
+		f.clock.Advance(10*time.Second - loadTimeout)
+		mustEncrypt(t, f.e, email, "v")
+	})
+	t.Run("partial answer", func(t *testing.T) {
+		pii, audit := piiV1(), state("audit", 1, row("audit", "audit1", 1, true))
+		store := newStore(pii, audit)
+		clock, timer := newClock(), newTimer()
+		e, err := managed.NewEngineWithTimer(ctx, managed.EngineConfig{
+			Store: store, Keys: engineKeys, Consume: newCounter(nil).Consume, KeyNames: []string{"pii", "audit"},
+			LeaseDuration: lease, LoadTimeout: loadTimeout, PollInterval: poll,
+		}, clock.Now, timer.wait)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = e.Close() }()
+		timer.next(t)
+		pii.Revision, pii.Lease = 2, 10*time.Second
+		store.put(pii)
+		store.set(func(s *fakeStore) { s.omit = map[string]bool{"audit": true} })
+		wantIs(t, e.Refresh(ctx), managed.ErrStoreUnavailable)
+		if d := timer.next(t); !inRange(d, 10*time.Second-loadTimeout) {
+			t.Fatalf("wait of %v after a partial refresh shortened one lease", d)
+		}
+	})
+	t.Run("a refresh that loads nothing", func(t *testing.T) {
+		// A call that ends on its own context applied nothing: the poller
+		// keeps its plan, so such calls cannot keep it from polling.
+		f, timer := newPollingEngine(t, newStore(piiV1()))
+		timer.next(t)
+		canceled, cancel := context.WithCancel(ctx)
+		cancel()
+		wantIs(t, f.e.Refresh(canceled), context.Canceled)
+		select {
+		case d := <-timer.asked:
+			t.Fatalf("the poller planned a new wait of %v", d)
+		case <-time.After(20 * time.Millisecond):
+		}
+		timer.tick(t)
+		if f.store.Calls() != 2 {
+			t.Fatalf("%d store calls", f.store.Calls())
+		}
+	})
+	t.Run("many refreshes", func(t *testing.T) {
+		// Each one makes the poller plan again; none makes it load.
+		f, timer := newPollingEngine(t, newStore(piiV1()))
+		timer.next(t)
+		for range 50 {
+			refresh(t, f.e)
+			if d := timer.next(t); !inRange(d, poll) {
+				t.Fatalf("wait of %v", d)
+			}
+		}
+		if f.store.Calls() != 51 {
+			t.Fatalf("%d store calls", f.store.Calls())
+		}
+		// The poller still polls.
+		timer.tick(t)
+		if f.store.Calls() != 52 {
+			t.Fatalf("%d store calls after a poll", f.store.Calls())
 		}
 	})
 }
