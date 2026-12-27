@@ -223,8 +223,31 @@ engine, err := reseal.NewStatic(reseal.StaticConfig{
   return at once, and a block that arrives afterwards is discarded.
 - `Close` returns only after every allocator call has ended.
 
-The package ships no allocator. An allocator must keep its record durable and
-never roll it back, and every writer of a real key must use the same one.
+An allocator must keep its record durable and never roll it back, and every
+writer of a real key must use the same one. `managed` itself ships none.
+
+The separate module `github.com/moznion/go-reseal/contrib/postgres` provides
+one on PostgreSQL through `database/sql`:
+
+```go
+allocator, err := postgres.NewAllocator(usageDB) // a small pool of its own
+```
+
+Create the table from `postgres.Schema` once, and one row per real key before
+the key is enabled for writing, with the same limit the ledger declares. Each
+allocation runs in a short transaction of its own and counts only after its
+commit succeeded.
+
+- The module requires Go 1.25 or later, whichever PostgreSQL driver you use.
+  The core and `managed` require Go 1.24.
+- The allocator updates the table directly, so its database role can change
+  the usage record. Run it only in a component that is trusted with the
+  record, and give no other role write access to the table.
+- Every connection of every writer must resolve `encryption_key_usage` to
+  the same table. Pin one schema as the `search_path` in the connection
+  settings so that it also holds after a reconnect.
+- Its errors can contain connection details. `managed.UsageBudget` does not
+  pass them on; log them where the allocator runs.
 
 ## Stored format v1
 

@@ -344,13 +344,17 @@ type UsageAllocator interface {
 
 #### PostgreSQL での割り当て例
 
-管理基盤が鍵の有効化前に実鍵ごとに 1 行を作る。利用者による行の再作成、カウンターの減算、上限の引き上げを許可しない。次の SQL は管理用であり、利用者の生成クエリには混ぜない。
+管理基盤が鍵の有効化前に実鍵ごとに 1 行を作る。max_encryptions には台帳が宣言する上限と同じ値を入れる。次の SQL は管理用であり、利用者の生成クエリには混ぜない。
+
+割当元はこのテーブルを直接 UPDATE する。テーブルの制約は記録を上限内に保つが、書き込み権限を持つロールによるカウンターの減算や行の再作成は防げない。そのため、割当元は使用記録を任せられるコンポーネント（鍵を保持するプロセスや割当専用のサービス）の中だけで動かし、ほかのロールにはこのテーブルへの書き込み権限を与えない。
+
+テーブル名はスキーマで修飾しない。同じ実鍵を使う全ライターの全接続が同じテーブルを参照するように、接続設定で search_path を 1 つのスキーマに固定する。再接続後も同じ設定が適用される方法で固定する。
 
 ```sql
 CREATE TABLE encryption_key_usage (
     key_id text PRIMARY KEY,
     allocated bigint NOT NULL DEFAULT 0,
-    max_encryptions bigint NOT NULL CHECK (max_encryptions > 0),
+    max_encryptions bigint NOT NULL CHECK (max_encryptions BETWEEN 1 AND 4294967296),
     enabled boolean NOT NULL DEFAULT true,
     CHECK (allocated BETWEEN 0 AND max_encryptions)
 );
@@ -359,6 +363,7 @@ WITH grant_size AS (
     SELECT key_id, LEAST($2::bigint, max_encryptions - allocated) AS n
     FROM encryption_key_usage
     WHERE key_id = $1 AND enabled AND $2::bigint > 0
+      AND max_encryptions = $3::bigint
       AND allocated < max_encryptions
     FOR UPDATE
 )
@@ -369,7 +374,7 @@ WHERE u.key_id = g.key_id
 RETURNING g.n;
 ```
 
-$1 は実鍵 ID、$2 は検証済みの要求数。Read Committed で対象行をロックし、最終ブロックは残余分だけを配分する。返却行がなければ枠を追加しない。enabled は新規割当の制御に限り、配分済みの枠の利用可否は §6.6 の Lease と失効状態で判定する。
+$1 は実鍵 ID、$2 は検証済みの要求数、$3 は台帳が宣言した上限。Read Committed で対象行をロックし、最終ブロックは残余分だけを配分する。宣言した上限が記録と異なる場合は行が返らない。返却行がなければ枠を追加しない。enabled は新規割当の制御に限り、配分済みの枠の利用可否は §6.6 の Lease と失効状態で判定する。
 
 **コミットが成功して初めて使用可能になる。** 業務トランザクションとは別の接続・短いトランザクションを使う。業務側がプールを使い切って補充待ちになる事態を避けるため、割当専用の小さな接続プールを推奨する。RETURNING の結果を得てもコミット未確認なら消費しない。
 
