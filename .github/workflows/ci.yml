@@ -99,6 +99,18 @@ jobs:
         run: |
           go mod tidy
           git diff --exit-code -- go.mod go.sum
+      # The integration module uses the reseal module and contrib/postgres of
+      # this checkout together, so a change of managed.UsageAllocator that
+      # the PostgreSQL allocator does not follow fails here.
+      - name: Integration with the reseal module of this checkout
+        working-directory: contrib/postgres/integration
+        run: |
+          gofmt -l . | tee /tmp/fmt-integration.out
+          test ! -s /tmp/fmt-integration.out
+          go vet ./...
+          go test -count=1 -race ./...
+          go mod tidy
+          git diff --exit-code -- go.mod go.sum
 
   fuzz-smoke:
     name: fuzz (short)

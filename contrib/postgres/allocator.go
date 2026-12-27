@@ -13,9 +13,33 @@
 // guarantee this, stop encrypting with the affected keys and switch to new
 // ones.
 //
-// Use a small connection pool of its own for the allocator, separate from the
-// application's, so that a business workload that exhausts its pool cannot
-// block refills.
+// # One table for all writers
+//
+// The statements name the table without a schema. Every connection of every
+// writer must therefore resolve encryption_key_usage to the same table: pin
+// one trusted schema as the search_path in the connection settings (the DSN
+// or the role's configuration), so that it also holds after a reconnect, and
+// do not let the role create tables in a schema that comes earlier in the
+// path. Writers that resolve different schemas draw on separate records, and
+// the same real key is then used beyond its limit.
+//
+// # Trust boundary
+//
+// The Allocator runs UPDATE on the table directly, so its database role can
+// also lower allocated within the table's constraints. The table has no
+// protection against its own writers. Run the Allocator only in a component
+// that is trusted with the usage record — the process that holds the keys, or
+// an allocation service — and give no other role write access to the table.
+// A pool of its own does not separate privileges; it only keeps a business
+// workload that exhausts its pool from blocking refills, which is why a
+// small dedicated pool is still recommended.
+//
+// # Errors
+//
+// Errors other than the two classes below wrap the driver's error, which can
+// contain connection or SQL details. They are meant for the operator's logs
+// of the trusted component. managed.UsageBudget does not pass them on; a
+// caller that uses the Allocator directly must treat them as sensitive.
 package postgres
 
 import (
@@ -35,22 +59,29 @@ var Schema string
 
 // Error classes of this package, for use with [errors.Is].
 var (
-	// ErrInvalidArgument reports a nil database, an empty key ID or a size
-	// outside 1 to 2^63-1.
+	// ErrInvalidArgument reports a nil database, an empty key ID, a declared
+	// limit outside 1 to 2^32 or a size outside 1 to 2^63-1.
 	ErrInvalidArgument = errors.New("reseal/postgres: invalid argument")
 	// ErrNotGranted reports that the database granted nothing: the key has
-	// no row, is disabled, or has reached its limit.
+	// no row, is disabled, has reached its limit, or is recorded with a
+	// limit other than the declared one.
 	ErrNotGranted = errors.New("reseal/postgres: no usage slot granted")
 )
 
+// maxLimit is the highest limit a real key can have: 2^32 encryptions.
+const maxLimit = 1 << 32
+
 // allocate locks the row of the key, grants the requested size or what is
 // left of the limit, and returns the granted number. It returns no row when
-// the key is unknown, disabled or exhausted.
+// the key is unknown, disabled or exhausted, or when the declared limit ($3)
+// is not the recorded one. The comparison reads the locked row, so it holds
+// for the grant.
 const allocate = `
 WITH grant_size AS (
     SELECT key_id, LEAST($2::bigint, max_encryptions - allocated) AS n
     FROM encryption_key_usage
     WHERE key_id = $1 AND enabled AND $2::bigint > 0
+      AND max_encryptions = $3::bigint
       AND allocated < max_encryptions
     FOR UPDATE
 )
@@ -65,8 +96,9 @@ type Allocator struct {
 	db *sql.DB
 }
 
-// NewAllocator returns an Allocator that uses db. The table of Schema must
-// exist in the search path of its connections.
+// NewAllocator returns an Allocator that uses db. Every connection of db must
+// resolve encryption_key_usage to the one table all writers share; see the
+// package documentation.
 func NewAllocator(db *sql.DB) (*Allocator, error) {
 	if db == nil {
 		return nil, fmt.Errorf("%w: db is nil", ErrInvalidArgument)
@@ -75,17 +107,24 @@ func NewAllocator(db *sql.DB) (*Allocator, error) {
 }
 
 // Allocate records up to size more slots for keyID and returns the number
-// recorded, which is at least 1 and at most size.
+// recorded, which is at least 1 and at most size. It grants only when
+// maxEncryptions, the limit the caller's ledger declares, equals the limit
+// recorded for the key.
 //
 // It runs one short Read Committed transaction of its own and returns a
 // number only after the commit succeeded. On any error — including a commit
 // whose outcome is unknown — the caller must not use slots from this call;
 // the database may have recorded them, and they are then lost.
 //
-// It returns ErrNotGranted when the key is unknown, disabled or exhausted.
-func (a *Allocator) Allocate(ctx context.Context, keyID string, size uint64) (uint64, error) {
+// It returns ErrNotGranted when the key is unknown, disabled or exhausted, or
+// when the limits differ. Other errors wrap the driver's error and can
+// contain connection or SQL details.
+func (a *Allocator) Allocate(ctx context.Context, keyID string, maxEncryptions, size uint64) (uint64, error) {
 	if keyID == "" {
 		return 0, fmt.Errorf("%w: key ID is empty", ErrInvalidArgument)
+	}
+	if maxEncryptions < 1 || maxEncryptions > maxLimit {
+		return 0, fmt.Errorf("%w: declared limit must be 1 to 2^32", ErrInvalidArgument)
 	}
 	if size < 1 || size > math.MaxInt64 {
 		return 0, fmt.Errorf("%w: size must be 1 to 2^63-1", ErrInvalidArgument)
@@ -98,9 +137,9 @@ func (a *Allocator) Allocate(ctx context.Context, keyID string, size uint64) (ui
 	defer func() { _ = tx.Rollback() }()
 
 	var granted int64
-	switch err := tx.QueryRowContext(ctx, allocate, keyID, int64(size)).Scan(&granted); {
+	switch err := tx.QueryRowContext(ctx, allocate, keyID, int64(size), int64(maxEncryptions)).Scan(&granted); {
 	case errors.Is(err, sql.ErrNoRows):
-		return 0, fmt.Errorf("%w: key is unknown, disabled or exhausted", ErrNotGranted)
+		return 0, fmt.Errorf("%w: key is unknown, disabled or exhausted, or its limit differs", ErrNotGranted)
 	case err != nil:
 		return 0, fmt.Errorf("reseal/postgres: allocate: %w", err)
 	}

@@ -17,12 +17,6 @@ import (
 	"github.com/moznion/go-reseal/contrib/postgres"
 )
 
-// The Allocator has the method set of managed.UsageAllocator. The interface
-// is repeated here so that this module does not depend on the reseal module.
-var _ interface {
-	Allocate(ctx context.Context, keyID string, size uint64) (uint64, error)
-} = (*postgres.Allocator)(nil)
-
 // openDB connects to the PostgreSQL named by RESEAL_TEST_POSTGRES_DSN and
 // creates the table in a schema of its own. Without the variable the test is
 // skipped, unless RESEAL_REQUIRE_POSTGRES is set (as in CI).
@@ -110,9 +104,11 @@ func TestArgumentsAreValidatedWithoutDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, call := range map[string]func() (uint64, error){
-		"empty key":      func() (uint64, error) { return a.Allocate(context.Background(), "", 1) },
-		"size 0":         func() (uint64, error) { return a.Allocate(context.Background(), "k", 0) },
-		"size too large": func() (uint64, error) { return a.Allocate(context.Background(), "k", math.MaxInt64+1) },
+		"empty key":       func() (uint64, error) { return a.Allocate(context.Background(), "", 10, 1) },
+		"limit 0":         func() (uint64, error) { return a.Allocate(context.Background(), "k", 0, 1) },
+		"limit over 2^32": func() (uint64, error) { return a.Allocate(context.Background(), "k", 1<<32+1, 1) },
+		"size 0":          func() (uint64, error) { return a.Allocate(context.Background(), "k", 10, 0) },
+		"size too large":  func() (uint64, error) { return a.Allocate(context.Background(), "k", 10, math.MaxInt64+1) },
 	} {
 		if n, err := call(); !errors.Is(err, postgres.ErrInvalidArgument) || n != 0 {
 			t.Errorf("%s: got %d, %v", name, n, err)
@@ -137,7 +133,7 @@ func TestLimitIsSharedByConcurrentConnections(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			n, err := a.Allocate(context.Background(), "k", 10)
+			n, err := a.Allocate(context.Background(), "k", 23, 10)
 			if err != nil {
 				if !errors.Is(err, postgres.ErrNotGranted) || n != 0 {
 					t.Errorf("unexpected result: %d, %v", n, err)
@@ -161,7 +157,7 @@ func TestLimitIsSharedByConcurrentConnections(t *testing.T) {
 	if allocated(t, db, "k") != 23 {
 		t.Fatalf("allocated %d, want 23", allocated(t, db, "k"))
 	}
-	if n, err := a.Allocate(context.Background(), "k", 1); !errors.Is(err, postgres.ErrNotGranted) || n != 0 {
+	if n, err := a.Allocate(context.Background(), "k", 23, 1); !errors.Is(err, postgres.ErrNotGranted) || n != 0 {
 		t.Fatalf("got %d, %v after exhaustion", n, err)
 	}
 }
@@ -181,7 +177,7 @@ func TestGrantsNeverExceedTheLimit(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for {
-				n, err := a.Allocate(context.Background(), "k", uint64(w%7+1))
+				n, err := a.Allocate(context.Background(), "k", 1000, uint64(w%7+1))
 				if err != nil {
 					if !errors.Is(err, postgres.ErrNotGranted) {
 						t.Errorf("unexpected error: %v", err)
@@ -212,28 +208,65 @@ func TestUnknownAndDisabledKeys(t *testing.T) {
 	a := newAllocator(t, db)
 	ctx := context.Background()
 
-	if n, err := a.Allocate(ctx, "missing", 10); !errors.Is(err, postgres.ErrNotGranted) || n != 0 {
+	if n, err := a.Allocate(ctx, "missing", 100, 10); !errors.Is(err, postgres.ErrNotGranted) || n != 0 {
 		t.Fatalf("unknown key: %d, %v", n, err)
 	}
 	// Key IDs are compared exactly.
-	if n, err := a.Allocate(ctx, "K", 10); !errors.Is(err, postgres.ErrNotGranted) || n != 0 {
+	if n, err := a.Allocate(ctx, "K", 100, 10); !errors.Is(err, postgres.ErrNotGranted) || n != 0 {
 		t.Fatalf("other case: %d, %v", n, err)
 	}
-	if n, err := a.Allocate(ctx, "k", 10); err != nil || n != 10 {
+	if n, err := a.Allocate(ctx, "k", 100, 10); err != nil || n != 10 {
 		t.Fatalf("got %d, %v", n, err)
 	}
 	if _, err := db.Exec("UPDATE encryption_key_usage SET enabled = false WHERE key_id = 'k'"); err != nil {
 		t.Fatal(err)
 	}
-	if n, err := a.Allocate(ctx, "k", 10); !errors.Is(err, postgres.ErrNotGranted) || n != 0 {
+	if n, err := a.Allocate(ctx, "k", 100, 10); !errors.Is(err, postgres.ErrNotGranted) || n != 0 {
 		t.Fatalf("disabled key: %d, %v", n, err)
 	}
 	if allocated(t, db, "k") != 10 || allocated(t, db, "other") != 0 {
 		t.Fatal("a refused request changed the record")
 	}
 	// Disabling one key does not affect another.
-	if n, err := a.Allocate(ctx, "other", 200); err != nil || n != 100 {
+	if n, err := a.Allocate(ctx, "other", 100, 200); err != nil || n != 100 {
 		t.Fatalf("got %d, %v, want the 100 that are left", n, err)
+	}
+}
+
+// The declared limit must be the recorded one. A lower or a higher one is
+// refused from the very first request and changes nothing.
+func TestDeclaredLimitMustMatchTheRecord(t *testing.T) {
+	db := openDB(t)
+	addKey(t, db, "k", 100)
+	a := newAllocator(t, db)
+	ctx := context.Background()
+	for _, declared := range []uint64{1, 4, 99, 101, 1 << 32} {
+		if n, err := a.Allocate(ctx, "k", declared, 10); !errors.Is(err, postgres.ErrNotGranted) || n != 0 {
+			t.Fatalf("declared %d: got %d, %v", declared, n, err)
+		}
+		if allocated(t, db, "k") != 0 {
+			t.Fatalf("declared %d: allocated %d, want 0", declared, allocated(t, db, "k"))
+		}
+	}
+	if n, err := a.Allocate(ctx, "k", 100, 10); err != nil || n != 10 {
+		t.Fatalf("got %d, %v", n, err)
+	}
+	// Also after slots were granted, and after the administrator changed
+	// the recorded limit: the old declaration no longer matches.
+	if n, err := a.Allocate(ctx, "k", 4, 10); !errors.Is(err, postgres.ErrNotGranted) || n != 0 {
+		t.Fatalf("got %d, %v", n, err)
+	}
+	if _, err := db.Exec("UPDATE encryption_key_usage SET max_encryptions = 50 WHERE key_id = 'k'"); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := a.Allocate(ctx, "k", 100, 10); !errors.Is(err, postgres.ErrNotGranted) || n != 0 {
+		t.Fatalf("got %d, %v", n, err)
+	}
+	if n, err := a.Allocate(ctx, "k", 50, 100); err != nil || n != 40 {
+		t.Fatalf("got %d, %v, want the 40 that are left", n, err)
+	}
+	if allocated(t, db, "k") != 50 {
+		t.Fatalf("allocated %d, want 50", allocated(t, db, "k"))
 	}
 }
 
@@ -248,12 +281,15 @@ func TestLockContentionRecordsNothingOnTimeout(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Releases the lock also when an assertion below fails; otherwise the
+	// cleanup's DROP SCHEMA would wait for it.
+	defer func() { _ = holder.Rollback() }()
 	if _, err := holder.Exec("SELECT 1 FROM encryption_key_usage WHERE key_id = 'k' FOR UPDATE"); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
-	n, err := a.Allocate(ctx, "k", 10)
+	n, err := a.Allocate(ctx, "k", 100, 10)
 	if err == nil || n != 0 || errors.Is(err, postgres.ErrNotGranted) {
 		t.Fatalf("got %d, %v, want a timeout", n, err)
 	}
@@ -263,7 +299,7 @@ func TestLockContentionRecordsNothingOnTimeout(t *testing.T) {
 	if allocated(t, db, "k") != 0 {
 		t.Fatalf("allocated %d after a timed-out request, want 0", allocated(t, db, "k"))
 	}
-	if n, err := a.Allocate(context.Background(), "k", 10); err != nil || n != 10 {
+	if n, err := a.Allocate(context.Background(), "k", 100, 10); err != nil || n != 10 {
 		t.Fatalf("got %d, %v", n, err)
 	}
 }
@@ -274,7 +310,7 @@ func TestEndedContextRecordsNothing(t *testing.T) {
 	a := newAllocator(t, db)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if n, err := a.Allocate(ctx, "k", 10); err == nil || n != 0 {
+	if n, err := a.Allocate(ctx, "k", 100, 10); err == nil || n != 0 {
 		t.Fatalf("got %d, %v", n, err)
 	}
 	if allocated(t, db, "k") != 0 {
@@ -287,14 +323,14 @@ func TestEndedContextRecordsNothing(t *testing.T) {
 func TestRecordSurvivesReconnect(t *testing.T) {
 	db := openDB(t)
 	addKey(t, db, "k", 25)
-	if n, err := newAllocator(t, db).Allocate(context.Background(), "k", 10); err != nil || n != 10 {
+	if n, err := newAllocator(t, db).Allocate(context.Background(), "k", 25, 10); err != nil || n != 10 {
 		t.Fatalf("got %d, %v", n, err)
 	}
 	again := connect(t, os.Getenv("RESEAL_TEST_POSTGRES_DSN"), os.Getenv("RESEAL_TEST_SCHEMA"))
 	a := newAllocator(t, again)
 	var got []uint64
 	for len(got) < 10 {
-		n, err := a.Allocate(context.Background(), "k", 10)
+		n, err := a.Allocate(context.Background(), "k", 25, 10)
 		if err != nil {
 			break
 		}
@@ -323,7 +359,7 @@ func TestSchemaConstraints(t *testing.T) {
 	if _, err := db.Exec("INSERT INTO encryption_key_usage (key_id, max_encryptions) VALUES ('max', 4294967296)"); err != nil {
 		t.Fatal(err)
 	}
-	if n, err := newAllocator(t, db).Allocate(context.Background(), "max", math.MaxInt64); err != nil || n != 1<<32 {
+	if n, err := newAllocator(t, db).Allocate(context.Background(), "max", 1<<32, math.MaxInt64); err != nil || n != 1<<32 {
 		t.Fatalf("got %d, %v, want 2^32", n, err)
 	}
 }
