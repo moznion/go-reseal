@@ -180,6 +180,43 @@ tests and examples exist for tests only. In production you guarantee:
   for writing. Automatically restarted or horizontally scaled writers need an
   external allocator.
 
+### Sharing a real key between processes
+
+The optional package `managed` supplies `Consume` for writers that share real
+keys. `managed.UsageBudget` takes slots from a `managed.UsageAllocator` in
+blocks, hands them out from memory, and requests the next block in the
+background before they run out:
+
+```go
+budget, err := managed.NewUsageBudget(managed.UsageBudgetConfig{
+	Allocator:         allocator, // durable, shared by every writer of the key
+	BlockSize:         10000,
+	PrefetchThreshold: 0.1,
+	AllocateTimeout:   5 * time.Second,
+})
+if err != nil {
+	return err
+}
+defer budget.Close()
+
+engine, err := reseal.NewStatic(reseal.StaticConfig{
+	Metadata: ledger, Keys: keys, Consume: budget.Consume,
+})
+```
+
+- The allocator is the durable record. It counts a block in full when it
+  grants it, so the encryptions performed never exceed the slots recorded,
+  and the slots recorded never exceed the limit of the key.
+- Slots left in memory when a process ends are lost. A block of 10,000 used
+  3,000 times still counts as 10,000.
+- When the allocator fails, the budget keeps using the slots it already
+  holds, backs off, and refuses encryption once they are gone.
+- `Retire(keyID)` stops the use of a key in the process; a block that
+  arrives afterwards is discarded.
+
+The package ships no allocator. An allocator must keep its record durable and
+never roll it back, and every writer of a real key must use the same one.
+
 ## Stored format v1
 
 | Bytes | Content |
@@ -251,6 +288,10 @@ mise exec -- npx @informalsystems/quint verify spec/seal.qnt --main=sealMVP --in
 CI fuzzes both targets for 30 seconds per run. `.github/workflows/fuzz.yml`
 fuzzes them daily for 10 minutes each, keeps the corpus on the `fuzz-corpus`
 branch, and opens an issue labelled `fuzz-failure` when a target fails.
+
+`spec/budget.qnt` models `managed.UsageBudget` with its allocator: lost
+answers, restarts and retirement. It checks that the slots used plus the
+slots in memory never exceed what the allocator recorded.
 
 `quint verify` runs the Apalache model checker and needs Java; `mise.toml`
 pins Java and Node for it. The module `sealWithoutRecheck` omits the deadline

@@ -80,7 +80,7 @@ jobs:
   model:
     name: Quint model
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     env:
       QUINT: npx --yes @informalsystems/quint@0.35.1
     steps:
@@ -104,3 +104,18 @@ jobs:
       - name: The model without the re-check seals after the deadline
         run: |
           spec/expect-violation.sh sealWithoutRecheck noLateSeal 'lateSeals: [1-9]'
+      # spec/budget.qnt models managed.UsageBudget and its allocator.
+      - name: Typecheck the budget model
+        run: $QUINT typecheck spec/budget.qnt
+      - name: Simulate the budget model
+        run: $QUINT run spec/budget.qnt --main=budgetMVP --invariant=safety --max-steps=40 --max-samples=20000
+      - name: Verify the budget model
+        run: $QUINT verify spec/budget.qnt --main=budgetMVP --invariant=safety --max-steps=15
+      - name: The budget model with duplicate answers keeps the limit
+        run: $QUINT run spec/budget.qnt --main=budgetWithDuplicate --invariant=withinLimit --max-steps=40 --max-samples=20000
+      - name: The budget model with duplicate answers exceeds the record
+        env:
+          SPEC: spec/budget.qnt
+          MAX_STEPS: "15"
+        run: |
+          spec/expect-violation.sh budgetWithDuplicate withinRecord 'remaining: [1-9]'
