@@ -2,8 +2,9 @@ package reseal
 
 import (
 	"context"
-	"crypto/aes"
 	"crypto/cipher"
+
+	"github.com/moznion/go-reseal/internal/sealed"
 )
 
 // For binds scope to the Engine and returns a Cipher that offers the same
@@ -148,13 +149,9 @@ func (e *Engine) aead(ctx context.Context, keyID string) (cipher.AEAD, error) {
 	if err != nil {
 		return nil, errorf(ErrKeyUnavailable, "key provider failed")
 	}
-	block, err := aes.NewCipher(key[:])
+	aead, err := sealed.NewAEAD(&key)
 	if err != nil {
-		return nil, errorf(ErrKeyUnavailable, "cannot initialize AES")
-	}
-	aead, err := cipher.NewGCMWithRandomNonce(block)
-	if err != nil {
-		return nil, errorf(ErrKeyUnavailable, "cannot initialize AES-GCM")
+		return nil, classified(err)
 	}
 	return aead, nil
 }
@@ -195,10 +192,7 @@ func (e *Engine) seal(ctx context.Context, scope Scope, set *keySet, plaintext [
 	if err := e.writeAllowed(ctx, meta); err != nil {
 		return nil, err
 	}
-	header := encodeHeader(meta.Version)
-	out := make([]byte, headerSize, headerSize+len(plaintext)+schemeOverhead)
-	copy(out, header[:])
-	return aead.Seal(out, nil, plaintext, buildAAD(scope, header[:])), nil
+	return sealed.Seal(aead, scope.ID, scope.KeyName, meta.Version, plaintext), nil
 }
 
 func (e *Engine) open(ctx context.Context, scope Scope, set *keySet, ciphertext []byte) ([]byte, error) {
@@ -214,16 +208,6 @@ func (e *Engine) open(ctx context.Context, scope Scope, set *keySet, ciphertext 
 	if err != nil {
 		return nil, err
 	}
-	plaintext, err := aead.Open(nil, nil, ciphertext[headerSize:], buildAAD(scope, ciphertext[:headerSize]))
-	if err != nil {
-		return nil, errorf(ErrAuthenticationFailed, "generation %d", generation)
-	}
-	if len(plaintext) > maxPlaintextSize {
-		clear(plaintext)
-		return nil, errorf(ErrInvalidLength, "plaintext is longer than %d bytes", maxPlaintextSize)
-	}
-	if plaintext == nil {
-		plaintext = []byte{}
-	}
-	return plaintext, nil
+	plaintext, err := sealed.Open(aead, scope.ID, scope.KeyName, ciphertext)
+	return plaintext, classified(err)
 }
