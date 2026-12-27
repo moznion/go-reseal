@@ -286,8 +286,9 @@ defer engine.Close()
 - A state that contradicts the applied one is not applied, and encryption
   for that key set stops until a still higher `Revision` arrives without a
   contradiction. That is the applied `Revision` with other content, or a
-  higher `Revision` in which a known generation names another real key:
-  the key behind a generation never changes.
+  higher `Revision` in which a known generation is missing or names
+  another real key. A generation keeps its real key and stays in its key
+  set; to retire it, clear both of its permissions.
 - A state whose lease has already run out when the answer arrives — a slow
   store, or a short lease set by the administrator — is not a confirmation:
   `Refresh` and `NewEngine` return an error.

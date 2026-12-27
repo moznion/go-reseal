@@ -140,6 +140,11 @@ func state(name string, revision uint64, rows ...reseal.KeyMetadata) managed.Key
 }
 
 // pii at revision 1: generation 1 (k1) is current.
+// retired is a generation without permissions.
+func retired(keyName, keyID string, version uint32) reseal.KeyMetadata {
+	return reseal.KeyMetadata{KeyName: keyName, KeyID: keyID, Version: version}
+}
+
 func piiV1() managed.KeySetState { return state("pii", 1, row("pii", "k1", 1, true)) }
 
 // pii at a later revision: generation 2 (k2) is current, generation 1 readable.
@@ -647,10 +652,9 @@ func TestRevocation(t *testing.T) {
 	_, err = f.e.Decrypt(ctx, email, v2)
 	wantIs(t, err, reseal.ErrKeyUnavailable)
 
-	// A generation removed from the state is unknown.
-	f.store.put(state("pii", 4, row("pii", "k1", 1, false)))
-	refresh(t, f.e)
-	_, err = f.e.Decrypt(ctx, email, v2)
+	// A generation that was never in the state is unknown.
+	g := newEngine(t, newStore(piiV1()), "pii")
+	_, err = g.e.Decrypt(ctx, email, v2)
 	wantIs(t, err, reseal.ErrKeyUnavailable)
 }
 
@@ -787,11 +791,63 @@ func TestRemappedReadableGenerationIsRefused(t *testing.T) {
 	wantIs(t, err, reseal.ErrKeyUnavailable)
 	mustDecrypt(t, f.e, email, old, "old")
 
-	// Dropping a generation and adding new ones is not a remap.
-	f.store.put(state("pii", 4, row("pii", "k2", 2, false), row("pii", "k3", 3, true)))
+	// Retiring a generation by clearing its permissions and adding a new
+	// one is no contradiction.
+	f.store.put(state("pii", 4, retired("pii", "k1", 1), row("pii", "k2", 2, false), row("pii", "k3", 3, true)))
 	refresh(t, f.e)
+	_, err = f.e.Decrypt(ctx, email, old)
+	wantIs(t, err, reseal.ErrKeyUnavailable)
 	if generationOf(mustEncrypt(t, f.e, email, "v")) != 3 {
 		t.Fatal("did not switch")
+	}
+}
+
+// A generation never leaves its key set. Otherwise it could come back with
+// another real key without the Engine seeing both at once: revision 1 has
+// generation 1 on k1, revision 2 only generation 2, revision 3 generation 1
+// on k2.
+func TestDroppedGenerationIsRefused(t *testing.T) {
+	f := newEngine(t, newStore(piiV1()), "pii")
+	old := mustEncrypt(t, f.e, email, "old")
+	before, _ := f.e.Status("pii")
+
+	f.clock.Advance(time.Second)
+	f.store.put(state("pii", 2, row("pii", "k2", 2, true)))
+	wantIs(t, f.e.Refresh(ctx), managed.ErrStoreUnavailable)
+	after, _ := f.e.Status("pii")
+	if after.Revision != 1 || !after.Conflict || !after.LeaseUntil.Equal(before.LeaseUntil) {
+		t.Fatalf("%+v", after)
+	}
+	_, err := f.e.Encrypt(ctx, email, nil)
+	wantIs(t, err, reseal.ErrKeyUnavailable)
+
+	// The generation comes back on another key: refused as a remap.
+	f.store.put(state("pii", 3, row("pii", "k2", 1, true)))
+	wantIs(t, f.e.Refresh(ctx), managed.ErrStoreUnavailable)
+	if got, _ := f.e.Status("pii"); got != after {
+		t.Fatalf("%+v", got)
+	}
+	_, err = f.e.Encrypt(ctx, email, nil)
+	wantIs(t, err, reseal.ErrKeyUnavailable)
+	mustDecrypt(t, f.e, email, old, "old")
+
+	// A read-only generation is protected in the same way.
+	f.store.put(piiV2(4))
+	refresh(t, f.e)
+	f.store.put(state("pii", 5, row("pii", "k2", 2, true)))
+	wantIs(t, f.e.Refresh(ctx), managed.ErrStoreUnavailable)
+	if got, _ := f.e.Status("pii"); got.Revision != 4 || !got.Conflict {
+		t.Fatalf("%+v", got)
+	}
+
+	// Recovery: every known generation is back, with its key.
+	f.store.put(state("pii", 6, retired("pii", "k1", 1), row("pii", "k2", 2, true)))
+	refresh(t, f.e)
+	if got, _ := f.e.Status("pii"); got.Revision != 6 || got.Conflict {
+		t.Fatalf("%+v", got)
+	}
+	if generationOf(mustEncrypt(t, f.e, email, "v")) != 2 {
+		t.Fatal("did not resume")
 	}
 }
 
