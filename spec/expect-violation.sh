@@ -5,6 +5,7 @@
 # or a run without a violation fails.
 #
 # usage: spec/expect-violation.sh <main module> <invariant> <state pattern>
+# SPEC selects the model file (default spec/seal.qnt).
 set -u
 
 if [ "$#" -ne 3 ]; then
@@ -14,9 +15,10 @@ fi
 main=$1
 invariant=$2
 pattern=$3
+spec=${SPEC:-spec/seal.qnt}
 quint=${QUINT:-npx --yes @informalsystems/quint@0.35.1}
 
-out=$($quint verify spec/seal.qnt --main="$main" --invariant="$invariant" --max-steps="${MAX_STEPS:-20}" 2>&1)
+out=$($quint verify "$spec" --main="$main" --invariant="$invariant" --max-steps="${MAX_STEPS:-20}" 2>&1)
 status=$?
 printf '%s\n' "$out"
 
