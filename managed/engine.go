@@ -83,6 +83,34 @@ type EngineConfig struct {
 	// background about this often. It must be shorter than LeaseDuration.
 	// With 0 the caller calls Refresh.
 	PollInterval time.Duration
+	// Notifier, when set, makes the background polling refresh soon after
+	// the state of a key set changed instead of at its next turn. It
+	// requires a PollInterval. Optional.
+	Notifier KeyNotifier
+}
+
+// KeyNotifier tells an Engine that the state of key sets may have changed,
+// so that the Engine asks its store before the next poll is due. PostgreSQL
+// LISTEN and Redis Pub/Sub are typical sources.
+//
+// A notification carries nothing: it grants no permission, applies no state
+// and extends no lease. All it does is make the Engine call its store, and
+// the answer of the store is handled like that of any other Refresh. The
+// Engine therefore needs no notification to be correct: when notifications
+// arrive twice, late or never, polling and the leases work as without a
+// Notifier.
+type KeyNotifier interface {
+	// Listen subscribes and calls changed for every notification until
+	// ctx ends. It also calls changed once every time it has subscribed,
+	// because changes made before that moment were not announced. It
+	// returns when ctx has ended or when it lost its subscription; the
+	// Engine then calls it again, after a wait that grows from 100 ms to
+	// at most the poll interval while it keeps failing before it has
+	// subscribed. The Engine does not read the returned error.
+	//
+	// changed never blocks and may be called from any goroutine, also
+	// after Listen has returned.
+	Listen(ctx context.Context, changed func()) error
 }
 
 // Engine converts values with key sets whose state it reads from a
@@ -109,6 +137,10 @@ type EngineConfig struct {
 // process that cannot reach the store still stops when its lease has run
 // out. Call Close to stop the background work.
 //
+// With a Notifier the poller also refreshes 50 to 100 ms after a
+// notification. The delay spreads the processes that were notified
+// together, and notifications that arrive during it lead to one Refresh.
+//
 // All methods are safe for concurrent use.
 type Engine struct {
 	cfg  EngineConfig
@@ -124,6 +156,7 @@ type Engine struct {
 	cancel    context.CancelFunc
 	wait      func(ctx context.Context, d time.Duration) bool
 	wake      chan struct{} // a caller's Refresh ended
+	notified  chan struct{} // the Notifier reported a change
 	polling   sync.WaitGroup
 	closed    atomic.Bool
 	closeOnce sync.Once
@@ -196,8 +229,10 @@ func newEngine(ctx context.Context, cfg EngineConfig, now func() time.Time, wait
 		return nil, fmt.Errorf("%w: load timeout must be positive and shorter than the lease duration", ErrInvalidConfig)
 	case cfg.PollInterval < 0 || cfg.PollInterval >= cfg.LeaseDuration:
 		return nil, fmt.Errorf("%w: poll interval must be shorter than the lease duration and not negative", ErrInvalidConfig)
+	case cfg.Notifier != nil && cfg.PollInterval == 0:
+		return nil, fmt.Errorf("%w: a notifier requires a poll interval", ErrInvalidConfig)
 	}
-	e := &Engine{cfg: cfg, now: now, wait: wait, sets: make(map[string]*keySet, len(cfg.KeyNames)), refreshing: make(chan struct{}, 1), wake: make(chan struct{}, 1)}
+	e := &Engine{cfg: cfg, now: now, wait: wait, sets: make(map[string]*keySet, len(cfg.KeyNames)), refreshing: make(chan struct{}, 1), wake: make(chan struct{}, 1), notified: make(chan struct{}, 1)}
 	e.cfg.KeyNames = append([]string(nil), cfg.KeyNames...)
 	for i, name := range e.cfg.KeyNames {
 		if !sealed.ValidName(name) {
@@ -218,8 +253,61 @@ func newEngine(ctx context.Context, cfg EngineConfig, now func() time.Time, wait
 		e.polling.Add(1)
 		go e.poll()
 	}
+	if cfg.Notifier != nil {
+		e.polling.Add(1)
+		go e.listen()
+	}
 	return e, nil
 }
+
+// notify is the changed function of the Notifier: it asks the poller for a
+// Refresh. Requests that the poller has not taken up yet count as one.
+func (e *Engine) notify() {
+	select {
+	case e.notified <- struct{}{}:
+	default:
+	}
+}
+
+// listen keeps the Notifier subscribed until Close. A Listen that returns
+// is called again after a back-off; the back-off starts over once a Listen
+// has reported a notification, which it does when it has subscribed.
+func (e *Engine) listen() {
+	defer e.polling.Done()
+	failures := 0
+	for {
+		if e.listenOnce() {
+			failures = 0
+		}
+		if !e.wait(e.ctx, min(backoff(failures), e.cfg.PollInterval)) {
+			return
+		}
+		failures++
+	}
+}
+
+// listenOnce calls the Notifier once and reports whether it delivered a
+// notification. A panic of the Notifier counts as a lost subscription.
+func (e *Engine) listenOnce() (delivered bool) {
+	var seen atomic.Bool
+	defer func() {
+		_ = recover()
+		delivered = seen.Load()
+	}()
+	_ = e.cfg.Notifier.Listen(e.ctx, func() {
+		seen.Store(true)
+		e.notify()
+	})
+	return
+}
+
+// notifyDelay is how long the poller waits between a notification and its
+// Refresh: 50 to 100 ms.
+func notifyDelay() time.Duration {
+	return notifyDelayMax/2 + rand.N(notifyDelayMax/2+1)
+}
+
+const notifyDelayMax = 100 * time.Millisecond
 
 // poll refreshes until Close. After a success it waits for 90% to 100% of
 // the poll interval; after a failure it waits for a back-off that grows
@@ -243,6 +331,16 @@ func (e *Engine) poll() {
 		case waitWoken:
 			// A Refresh of a caller changed the leases: plan again.
 			continue
+		case waitNotified:
+			// Notifications that arrive during the delay are answered by
+			// the Refresh that follows it.
+			if !e.wait(e.ctx, notifyDelay()) {
+				return
+			}
+			select {
+			case <-e.notified:
+			default:
+			}
 		}
 		if _, err := e.refresh(e.ctx); err != nil {
 			failures++
@@ -255,17 +353,21 @@ func (e *Engine) poll() {
 const (
 	waitElapsed = iota
 	waitWoken
+	waitNotified
 	waitClosed
 )
 
-// waitOrWake waits for d, until a caller's Refresh wakes the poller, or
-// until Close.
+// waitOrWake waits for d, until a caller's Refresh wakes the poller, until
+// a notification, or until Close.
 func (e *Engine) waitOrWake(d time.Duration) int {
 	ctx, cancel := context.WithCancel(e.ctx)
-	woken, stop, done := false, make(chan struct{}), make(chan struct{})
+	woken, notified, stop, done := false, false, make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(done)
 		select {
+		case <-e.notified:
+			notified = true
+			cancel()
 		case <-e.wake:
 			woken = true
 			cancel()
@@ -280,9 +382,11 @@ func (e *Engine) waitOrWake(d time.Duration) int {
 	case e.ctx.Err() != nil:
 		return waitClosed
 	case elapsed:
-		// A wake-up that came with the end of the wait needs no second
-		// plan: the poller refreshes now.
+		// A wake-up or a notification that came with the end of the wait
+		// needs no second step: the poller refreshes now.
 		return waitElapsed
+	case notified:
+		return waitNotified
 	case woken:
 		return waitWoken
 	}
