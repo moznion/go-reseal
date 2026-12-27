@@ -223,11 +223,11 @@ func TestFailuresRollBack(t *testing.T) {
 	zero, two := int64(0), int64(2)
 	deadlock := errors.New("Error 1213 (40001): Deadlock found when trying to get lock")
 	for name, d := range map[string]*ledgerDriver{
-		"select error":           {limit: 100, enabled: 1, selectErr: deadlock},
-		"update error":           {limit: 100, enabled: 1, updateErr: deadlock},
-		"no row changed":         {limit: 100, enabled: 1, affected: &zero},
-		"two rows changed":       {limit: 100, enabled: 1, affected: &two},
-		"unknown count":          {limit: 100, enabled: 1, noCount: true},
+		"select error":     {limit: 100, enabled: 1, selectErr: deadlock},
+		"update error":     {limit: 100, enabled: 1, updateErr: deadlock},
+		"no row changed":   {limit: 100, enabled: 1, affected: &zero},
+		"two rows changed": {limit: 100, enabled: 1, affected: &two},
+		"unknown count":    {limit: 100, enabled: 1, noCount: true},
 	} {
 		a := ledgerAllocator(t, d)
 		n, err := a.Allocate(context.Background(), "k", 100, 10)
