@@ -212,6 +212,35 @@ func TestRevisionFollowsEveryChange(t *testing.T) {
 	step(false, "UPDATE encryption_key_sets SET lease_seconds = NULL WHERE key_name = 'pii'")
 	step(false, "UPDATE encryption_key_versions SET can_decrypt = true WHERE key_name = 'pii' AND version = 99")
 
+	// An INSERT that is skipped because the generation exists writes no
+	// row, so a retry of the administrator's job leaves the revision alone.
+	const skip = " ON CONFLICT DO NOTHING"
+	step(false, addVersion+skip, "pii", 2, "k2", false, true, nil, 10)        // same generation
+	step(false, addVersion+skip, "pii", 1, "other-key", false, true, nil, 10) // same number
+	step(false, addVersion+skip, "pii", 9, "k1", false, true, nil, 10)        // same real key
+	step(true, addVersion+skip, "pii", 3, "k3", false, true, nil, 10)         // a new one is written
+	step(false, addVersion+skip, "pii", 3, "k3", false, true, nil, 10)
+	const upsert = " ON CONFLICT (key_name, version) DO UPDATE SET max_encryptions = EXCLUDED.max_encryptions"
+	step(false, addVersion+upsert, "pii", 3, "k3", false, true, nil, 10)
+	step(true, addVersion+upsert, "pii", 3, "k3", false, true, nil, 11)
+	// One statement, two rows: only the new one counts.
+	before := last
+	step(true, "INSERT INTO encryption_key_versions (key_name, version, key_id) VALUES ('pii', 3, 'k3'), ('pii', 4, 'k4') ON CONFLICT DO NOTHING")
+	if last != before+1 {
+		t.Errorf("revision moved from %d to %d for one new row", before, last)
+	}
+	// The administrator's compare-and-swap on a revision read before a
+	// skipped INSERT still succeeds.
+	exec(t, db, addVersion+skip, "pii", 4, "k4", false, true, nil, 10)
+	res, err := db.Exec("UPDATE encryption_key_sets SET revision = revision + 1 WHERE key_name = 'pii' AND revision = $1", int64(last))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		t.Fatalf("compare-and-swap on revision %d updated %d rows", last, n)
+	}
+	step(true, "SELECT 1")
+
 	// A transaction that is rolled back leaves the revision alone.
 	tx, err := db.Begin()
 	if err != nil {

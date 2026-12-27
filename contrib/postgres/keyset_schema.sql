@@ -80,22 +80,33 @@ BEGIN
     IF TG_OP = 'DELETE' THEN
         RAISE EXCEPTION 'reseal: a generation cannot be deleted; clear its permissions instead';
     END IF;
-    IF TG_OP = 'UPDATE' THEN
-        IF NEW.key_name <> OLD.key_name OR NEW.version <> OLD.version OR NEW.key_id <> OLD.key_id THEN
-            RAISE EXCEPTION 'reseal: the key set, the number and the real key of a generation cannot change';
-        END IF;
-        IF NEW IS NOT DISTINCT FROM OLD THEN
-            RETURN NEW;
-        END IF;
+    IF NEW.key_name <> OLD.key_name OR NEW.version <> OLD.version OR NEW.key_id <> OLD.key_id THEN
+        RAISE EXCEPTION 'reseal: the key set, the number and the real key of a generation cannot change';
     END IF;
-    UPDATE encryption_key_sets SET revision = revision + 1 WHERE key_name = NEW.key_name;
     RETURN NEW;
 END
 $$;
 
 CREATE TRIGGER encryption_key_versions_guard
-    BEFORE INSERT OR UPDATE OR DELETE ON encryption_key_versions
+    BEFORE UPDATE OR DELETE ON encryption_key_versions
     FOR EACH ROW EXECUTE FUNCTION reseal_guard_key_version();
+
+-- The revision follows the rows that were written, so it runs after the
+-- row: an INSERT that ON CONFLICT skipped and an UPDATE that changed nothing
+-- leave it as it is.
+CREATE FUNCTION reseal_bump_revision() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF TG_OP = 'UPDATE' AND NEW IS NOT DISTINCT FROM OLD THEN
+        RETURN NULL;
+    END IF;
+    UPDATE encryption_key_sets SET revision = revision + 1 WHERE key_name = NEW.key_name;
+    RETURN NULL;
+END
+$$;
+
+CREATE TRIGGER encryption_key_versions_revision
+    AFTER INSERT OR UPDATE ON encryption_key_versions
+    FOR EACH ROW EXECUTE FUNCTION reseal_bump_revision();
 
 -- encryption_key_sets is referenced by the foreign key above, so it can be
 -- truncated only together with encryption_key_versions.
