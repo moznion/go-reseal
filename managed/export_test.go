@@ -1,6 +1,9 @@
 package managed
 
-import "time"
+import (
+	"context"
+	"time"
+)
 
 // Test-only access to unexported pieces. Not part of the public API.
 
@@ -26,4 +29,9 @@ func (u *UsageBudget) WaitIdle(keyID string) {
 		}
 		<-inflight
 	}
+}
+
+// NewEngineWithClock builds an Engine that reads time from now.
+func NewEngineWithClock(ctx context.Context, cfg EngineConfig, now func() time.Time) (*Engine, error) {
+	return newEngine(ctx, cfg, now)
 }

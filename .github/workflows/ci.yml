@@ -177,6 +177,21 @@ jobs:
           MAX_STEPS: "15"
         run: |
           spec/expect-violation.sh budgetWithDuplicate withinRecord 'remaining: [1-9]'
+      # spec/lease.qnt models the managed Engine: refresh, lease and writer.
+      - name: Typecheck the lease model
+        run: $QUINT typecheck spec/lease.qnt
+      - name: Simulate the lease model
+        run: $QUINT run spec/lease.qnt --main=leaseMVP --invariant=safety --max-steps=40 --max-samples=20000
+      - name: Verify the lease model
+        run: $QUINT verify spec/lease.qnt --main=leaseMVP --invariant=safety --max-steps=12
+      - name: The lease model's broken variants violate their properties
+        env:
+          SPEC: spec/lease.qnt
+          MAX_STEPS: "12"
+        run: |
+          spec/expect-violation.sh leaseWithoutRecheck sealsUseTheAppliedState 'sealed(Stale|Revoked): true'
+          spec/expect-violation.sh leaseFromAnswer leaseIsBounded 'leaseUntil: [0-9]+'
+          spec/expect-violation.sh leaseAppliesOlder revisionNeverGoesBack 'wentBack: true'
       - name: The budget model without limit binding lets another limit spend slots
         env:
           SPEC: spec/budget.qnt
