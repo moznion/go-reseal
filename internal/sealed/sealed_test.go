@@ -153,6 +153,29 @@ func TestSealMatchesIndependentGCM(t *testing.T) {
 	}
 }
 
+// Open does not rely on its caller for the minimum length: a short input is
+// an error, not a slice out of range.
+func TestOpenRejectsShortInput(t *testing.T) {
+	aead := newAEAD(t, testKey)
+	empty := sealed.Seal(aead, "scope", "name", 7, nil)
+	if len(empty) != sealed.MinCiphertextSize {
+		t.Fatalf("length %d", len(empty))
+	}
+	for _, n := range []int{0, sealed.HeaderSize - 1, sealed.HeaderSize, sealed.MinCiphertextSize - 1} {
+		var in []byte
+		if n > 0 {
+			in = empty[:n]
+		}
+		pt, err := sealed.Open(aead, "scope", "name", in)
+		if pt != nil || err == nil || classOf(t, err) != sealed.InvalidLength {
+			t.Errorf("%d bytes: got %q, %v", n, pt, err)
+		}
+	}
+	if pt, err := sealed.Open(aead, "scope", "name", empty); err != nil || pt == nil || len(pt) != 0 {
+		t.Fatalf("the sealed empty plaintext: %q, %v", pt, err)
+	}
+}
+
 func TestOpenRejectsTampering(t *testing.T) {
 	aead := newAEAD(t, testKey)
 	ct := sealed.Seal(aead, "scope", "name", 7, []byte("plaintext"))
