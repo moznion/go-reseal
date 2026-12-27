@@ -2,7 +2,10 @@ module github.com/moznion/go-reseal/contrib/postgres
 
 go 1.25.0
 
-require github.com/jackc/pgx/v5 v5.14.1
+require (
+	github.com/jackc/pgx/v5 v5.14.1
+	github.com/moznion/go-reseal v0.0.0
+)
 
 require (
 	github.com/jackc/pgpassfile v1.0.0 // indirect
@@ -11,3 +14,7 @@ require (
 	golang.org/x/sync v0.22.0 // indirect
 	golang.org/x/text v0.41.0 // indirect
 )
+
+// The reseal module of this repository. Until both modules are released
+// together, the working tree stands in for a version.
+replace github.com/moznion/go-reseal => ../..

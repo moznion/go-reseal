@@ -34,12 +34,36 @@
 // workload that exhausts its pool from blocking refills, which is why a
 // small dedicated pool is still recommended.
 //
+// # Key set store
+//
+// [KeyStore] implements managed.KeyMetadataStore on the tables defined by
+// [KeySetSchema]: the key administrator records there which generations a
+// key set has, which one is the current one and what each may be used for,
+// and a managed.Engine reads it at start and with every refresh.
+//
+// The KeyStore only reads. Give its role SELECT on the two tables and
+// nothing else. Connect it to the primary: an answer from a standby can be
+// behind and is refused with [ErrNotPrimary]. A connection pooler or proxy
+// that answers from a cache must not sit in between. The note on the
+// search_path above applies to these tables as well.
+//
+// The triggers of [KeySetSchema] increase a key set's revision with every
+// change and refuse to change the real key of a generation, to delete a
+// generation or a key set, and to lower a revision. A restore of the
+// database to an older state lowers revisions all the same; after one, give
+// every key set a revision above the highest one the writers have seen
+// before they refresh again. If the restore also set back the usage record,
+// raising revisions does not recover the slots already handed out: as
+// described for the Allocator, stop encrypting with the affected real keys
+// and switch to new ones before writing resumes.
+//
 // # Errors
 //
-// Errors other than the two classes below wrap the driver's error, which can
+// Errors other than the classes below wrap the driver's error, which can
 // contain connection or SQL details. They are meant for the operator's logs
-// of the trusted component. managed.UsageBudget does not pass them on; a
-// caller that uses the Allocator directly must treat them as sensitive.
+// of the trusted component. managed.UsageBudget and managed.Engine do not
+// pass them on; a caller that uses the Allocator or the KeyStore directly
+// must treat them as sensitive.
 package postgres
 
 import (
