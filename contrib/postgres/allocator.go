@@ -23,6 +23,15 @@
 // path. Writers that resolve different schemas draw on separate records, and
 // the same real key is then used beyond its limit.
 //
+// # Notifications
+//
+// [Notifier] implements managed.KeyNotifier with LISTEN: with the trigger of
+// [NotifySchema] in place, a managed.Engine reads the key sets soon after a
+// change was committed instead of at its next poll. The Notifier holds one
+// connection of its own per Engine, opened by the function it is given.
+// Notifications only bring the next read forward; an Engine without them,
+// or with a Notifier that cannot connect, polls as usual.
+//
 // # Trust boundary
 //
 // The Allocator runs UPDATE on the table directly, so its database role can
