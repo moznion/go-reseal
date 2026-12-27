@@ -21,7 +21,10 @@ import (
 )
 
 // Fails to compile when the two modules drift apart.
-var _ managed.UsageAllocator = (*postgres.Allocator)(nil)
+var (
+	_ managed.UsageAllocator   = (*postgres.Allocator)(nil)
+	_ managed.KeyMetadataStore = (*postgres.KeyStore)(nil)
+)
 
 func newBudget(t *testing.T, a managed.UsageAllocator, block uint64) *managed.UsageBudget {
 	t.Helper()
@@ -155,6 +158,9 @@ func openDB(t *testing.T) *sql.DB {
 	if _, err := db.Exec(postgres.Schema); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := db.Exec(postgres.KeySetSchema); err != nil {
+		t.Fatal(err)
+	}
 	return db
 }
 
@@ -234,5 +240,125 @@ func TestEnginesShareTheLimitThroughPostgres(t *testing.T) {
 	}
 	if sealed != limit {
 		t.Fatalf("sealed %d, want %d: no slot is left in memory when both run dry", sealed, limit)
+	}
+}
+
+// A managed.Engine whose key sets, usage record and switches all live in
+// PostgreSQL: it starts from the tables, follows a switch and a revocation
+// the administrator commits, and refuses a remapped generation.
+func TestManagedEngineOnPostgres(t *testing.T) {
+	db := openDB(t)
+	ctx := context.Background()
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := db.Exec(query, args...); err != nil {
+			t.Fatalf("%s: %v", query, err)
+		}
+	}
+	expires := time.Now().Add(time.Hour)
+	exec("INSERT INTO encryption_key_usage (key_id, max_encryptions) VALUES ('k1', 3), ('k2', 100)")
+	exec("INSERT INTO encryption_key_sets (key_name) VALUES ('pii')")
+	exec("INSERT INTO encryption_key_versions (key_name, version, key_id, can_encrypt, expires_at, max_encryptions) VALUES ('pii', 1, 'k1', true, $1, 3)", expires)
+
+	store, err := postgres.NewKeyStore(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := postgres.NewAllocator(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, err := managed.NewEngine(ctx, managed.EngineConfig{
+		Store: store, Keys: keys{"k1": {1}, "k2": {2}}, Consume: newBudget(t, a, 2).Consume,
+		KeyNames: []string{"pii"}, LeaseDuration: time.Minute, LoadTimeout: 10 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := reseal.Scope{ID: "account.email.v1", KeyName: "pii"}
+	generation := func(ct []byte) uint32 {
+		return uint32(ct[2])<<24 | uint32(ct[3])<<16 | uint32(ct[4])<<8 | uint32(ct[5])
+	}
+
+	// The limit of the table holds through the Engine: 3 values, not 4.
+	var old []byte
+	for i := range 3 {
+		if old, err = e.Encrypt(ctx, scope, []byte("old")); err != nil || generation(old) != 1 {
+			t.Fatalf("value %d: %v", i+1, err)
+		}
+	}
+	if _, err := e.Encrypt(ctx, scope, []byte("v")); !errors.Is(err, reseal.ErrUsageDenied) {
+		t.Fatalf("a fourth value of a key limited to 3: %v", err)
+	}
+
+	// The administrator switches to generation 2 in one transaction.
+	before, _ := e.Status("pii")
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		"INSERT INTO encryption_key_versions (key_name, version, key_id, max_encryptions) VALUES ('pii', 2, 'k2', 100)",
+		"UPDATE encryption_key_versions SET can_encrypt = false WHERE key_name = 'pii' AND version = 1",
+	} {
+		if _, err := tx.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := tx.Exec("UPDATE encryption_key_versions SET can_encrypt = true, expires_at = $1 WHERE key_name = 'pii' AND version = 2", expires); err != nil {
+		t.Fatal(err)
+	}
+	// Not committed yet: a refresh confirms the old state.
+	if err := e.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := e.Status("pii"); got.Revision != before.Revision || got.CurrentVersion != 1 {
+		t.Fatalf("an uncommitted switch was applied: %+v", got)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := e.Status("pii"); got.Revision <= before.Revision || got.CurrentVersion != 2 {
+		t.Fatalf("after the switch: %+v", got)
+	}
+	ct, err := e.Encrypt(ctx, scope, []byte("new"))
+	if err != nil || generation(ct) != 2 {
+		t.Fatalf("after the switch: %v", err)
+	}
+	if rotate, err := e.NeedsRotation(ctx, scope, old); err != nil || !rotate {
+		t.Fatalf("old value: %v, %v", rotate, err)
+	}
+	moved, err := e.Reencrypt(ctx, scope, old)
+	if err != nil || generation(moved) != 2 {
+		t.Fatalf("reencrypt: %v", err)
+	}
+	if pt, err := e.Decrypt(ctx, scope, moved); err != nil || string(pt) != "old" {
+		t.Fatalf("decrypt: %q, %v", pt, err)
+	}
+
+	// Revocation of writing: reading goes on.
+	exec("UPDATE encryption_key_versions SET can_encrypt = false WHERE key_name = 'pii' AND version = 2")
+	if err := e.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Encrypt(ctx, scope, []byte("v")); !errors.Is(err, reseal.ErrKeyUnavailable) {
+		t.Fatalf("after the revocation: %v", err)
+	}
+	if pt, err := e.Decrypt(ctx, scope, ct); err != nil || string(pt) != "new" {
+		t.Fatalf("decrypt after the revocation: %q, %v", pt, err)
+	}
+
+	// The schema refuses another real key for a generation the Engine knows.
+	if _, err := db.Exec("UPDATE encryption_key_versions SET key_id = 'k9' WHERE key_name = 'pii' AND version = 1"); err == nil {
+		t.Fatal("the database accepted another real key for generation 1")
+	}
+	if err := e.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := e.Status("pii"); got.Conflict {
+		t.Fatalf("%+v", got)
 	}
 }

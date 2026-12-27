@@ -298,8 +298,34 @@ err = engine.Refresh(ctx)
 - Encrypting and decrypting never call the store. The stored format is the
   one of the core: values written by either Engine are read by the other.
 
-The package ships no store. `Load` must return a current, consistent read of
-the place where the state is maintained, not a cache or a lagging replica.
+`Load` must return a current, consistent read of the place where the state
+is maintained, not a cache or a lagging replica. `managed` itself ships no
+store. The module `github.com/moznion/go-reseal/contrib/postgres` provides
+one on PostgreSQL:
+
+```go
+store, err := postgres.NewKeyStore(db) // connected to the primary
+```
+
+Create the tables from `postgres.KeySetSchema` once. The administrator
+keeps one row per key set in `encryption_key_sets` and one row per
+generation in `encryption_key_versions`; the store only reads them, with
+one statement per `Load`.
+
+- Triggers increase the revision of a key set with every change of its rows
+  and refuse to lower it, to change the real key of a generation and to
+  delete a generation or a key set. To retire a generation, clear its
+  permissions.
+- To switch the current generation, clear `can_encrypt` of the old row and
+  set it on the new one in one transaction. To change a key set only if
+  nobody else changed it, begin that transaction with
+  `UPDATE encryption_key_sets SET revision = revision + 1 WHERE key_name = $1 AND revision = $2`
+  and go on only when it updated a row.
+- An answer from a database in recovery, such as a standby, is refused.
+- Give the store's role `SELECT` on the two tables and nothing else, and
+  write access to the administrator's role only.
+- After a restore of the database to an older state, give every key set a
+  revision above the highest one the writers have seen.
 
 ## Stored format v1
 

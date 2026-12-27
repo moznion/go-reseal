@@ -99,9 +99,8 @@ jobs:
         run: |
           go mod tidy
           git diff --exit-code -- go.mod go.sum
-      # The integration module uses the reseal module and contrib/postgres of
-      # this checkout together, so a change of managed.UsageAllocator that
-      # the PostgreSQL allocator does not follow fails here.
+      # The integration module runs a managed.Engine on the PostgreSQL
+      # allocator and key set store of this checkout.
       - name: Integration with the reseal module of this checkout
         working-directory: contrib/postgres/integration
         run: |
