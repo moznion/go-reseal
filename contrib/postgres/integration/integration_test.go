@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -36,17 +37,24 @@ func newBudget(t *testing.T, a managed.UsageAllocator, block uint64) *managed.Us
 
 // failing is a database whose connections fail with an error that carries a
 // marker, as a driver error can carry a host name or a password.
-type failing struct{ err error }
+type failing struct {
+	err   error
+	calls atomic.Int64
+}
 
-func (f failing) Connect(context.Context) (driver.Conn, error) { return nil, f.err }
-func (f failing) Driver() driver.Driver                        { return nil }
+func (f *failing) Connect(context.Context) (driver.Conn, error) {
+	f.calls.Add(1)
+	return nil, f.err
+}
+func (f *failing) Driver() driver.Driver { return nil }
 
 // The Allocator reports the driver's error to its direct caller; the
 // UsageBudget and the Engine do not pass it on.
 func TestDriverErrorStopsAtTheBudget(t *testing.T) {
 	const marker = "SECRET-host-and-password"
 	cause := errors.New("dial tcp: " + marker)
-	db := sql.OpenDB(failing{err: cause})
+	connector := &failing{err: cause}
+	db := sql.OpenDB(connector)
 	defer func() { _ = db.Close() }()
 	a, err := postgres.NewAllocator(db)
 	if err != nil {
@@ -55,27 +63,46 @@ func TestDriverErrorStopsAtTheBudget(t *testing.T) {
 	if _, err := a.Allocate(context.Background(), "k", 100, 10); !errors.Is(err, cause) {
 		t.Fatalf("the allocator's own error should keep the cause for the operator: %v", err)
 	}
+	// reached runs f and reports whether the driver was called meanwhile:
+	// an error produced without the driver would prove nothing here.
+	reached := func(f func()) bool {
+		before := connector.calls.Load()
+		f()
+		return connector.calls.Load() > before
+	}
 
 	b := newBudget(t, a, 10)
 	exposed := func(err error) bool {
 		return errors.Is(err, cause) || strings.Contains(fmt.Sprintf("%v %+v %#v", err, err, err), marker)
 	}
-	err = b.Consume(context.Background(), reseal.UsageRequest{KeyID: "k", MaxEncryptions: 100})
+	if !reached(func() {
+		err = b.Consume(context.Background(), reseal.UsageRequest{KeyID: "k", MaxEncryptions: 100})
+	}) {
+		t.Fatal("Consume did not reach the driver")
+	}
 	if !errors.Is(err, managed.ErrUsageUnavailable) || exposed(err) {
 		t.Fatalf("budget error: %#v", err)
 	}
+
+	// The Engine gets a budget of its own: the one above is backing off
+	// after its failure and would refuse without calling the driver.
+	engineBudget := newBudget(t, a, 10)
 
 	e, err := reseal.NewStatic(reseal.StaticConfig{
 		Metadata: []reseal.KeyMetadata{{
 			KeyName: "pii", KeyID: "k", Version: 1, CanEncrypt: true, CanDecrypt: true,
 			ExpiresAt: time.Now().Add(time.Hour), MaxEncryptions: 100,
 		}},
-		Keys: keys{"k": {1}}, Consume: b.Consume,
+		Keys: keys{"k": {1}}, Consume: engineBudget.Consume,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = e.Encrypt(context.Background(), reseal.Scope{ID: "account.email.v1", KeyName: "pii"}, []byte("v"))
+	if !reached(func() {
+		_, err = e.Encrypt(context.Background(), reseal.Scope{ID: "account.email.v1", KeyName: "pii"}, []byte("v"))
+	}) {
+		t.Fatal("Encrypt did not reach the driver")
+	}
 	if !errors.Is(err, reseal.ErrUsageDenied) || exposed(err) {
 		t.Fatalf("engine error: %#v", err)
 	}
