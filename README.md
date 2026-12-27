@@ -263,12 +263,12 @@ engine, err := managed.NewEngine(ctx, managed.EngineConfig{
 	KeyNames:      []string{"pii"},
 	LeaseDuration: 120 * time.Second,
 	LoadTimeout:   5 * time.Second,
+	PollInterval:  30 * time.Second,
 })
 if err != nil {
 	return err
 }
-// Call regularly, for example every 30 seconds.
-err = engine.Refresh(ctx)
+defer engine.Close()
 ```
 
 - The store returns, per key set, a `Revision` and the rows of the ledger.
@@ -292,6 +292,15 @@ err = engine.Refresh(ctx)
 - A state whose lease has already run out when the answer arrives — a slow
   store, or a short lease set by the administrator — is not a confirmation:
   `Refresh` and `NewEngine` return an error.
+- With a `PollInterval` the Engine calls `Refresh` in the background. Each
+  wait is 90% to 100% of the interval, so that processes started together do
+  not all ask at once. After a failure it tries again sooner, from 100 ms
+  doubling up to the interval. When a lease is shorter than that — the store
+  can shorten it — the Engine refreshes `LoadTimeout` before the lease ends,
+  also when a `Refresh` by the caller shortened it meanwhile. With `PollInterval` 0 the caller calls
+  `Refresh`. `Close` stops the polling, ends a load in flight and makes
+  every later operation fail with `managed.ErrClosed`; a call that is
+  waiting for a key or a usage slot fails the same way when its wait ends.
 - A switch reaches a process with its next successful `Refresh`. Until
   then it keeps sealing with the previous generation, for at most the rest
   of its lease. A revocation that must take effect at once needs a block

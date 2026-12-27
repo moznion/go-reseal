@@ -5,7 +5,9 @@ import (
 	"crypto/cipher"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/moznion/go-reseal"
@@ -77,6 +79,10 @@ type EngineConfig struct {
 	// LoadTimeout bounds one call of Store.Load. Required, and shorter
 	// than LeaseDuration.
 	LoadTimeout time.Duration
+	// PollInterval, when positive, makes the Engine call Refresh in the
+	// background about this often. It must be shorter than LeaseDuration.
+	// With 0 the caller calls Refresh.
+	PollInterval time.Duration
 }
 
 // Engine converts values with key sets whose state it reads from a
@@ -91,7 +97,19 @@ type EngineConfig struct {
 //
 // The Engine applies a state with a higher Revision as soon as a Refresh
 // returns it: from then on no value is sealed under the previous state. It
-// never applies a lower Revision. All methods are safe for concurrent use.
+// never applies a lower Revision.
+//
+// With a PollInterval the Engine refreshes in the background: each wait is
+// between 90% and 100% of the interval, so that processes started together
+// spread out, and after a failed Refresh it tries again sooner, backing off
+// from 100 ms up to the interval. When a lease is shorter than the interval
+// leaves room for — the store can shorten it — the Engine refreshes earlier,
+// LoadTimeout before the lease ends; a Refresh by the caller makes it plan
+// its wait again. Polling extends nothing by itself; a
+// process that cannot reach the store still stops when its lease has run
+// out. Call Close to stop the background work.
+//
+// All methods are safe for concurrent use.
 type Engine struct {
 	cfg  EngineConfig
 	now  func() time.Time
@@ -100,6 +118,15 @@ type Engine struct {
 	// refreshing holds one token: the Refresh that has it runs, the others
 	// wait and can give up when their context ends.
 	refreshing chan struct{}
+
+	// Background polling and shutdown.
+	ctx       context.Context
+	cancel    context.CancelFunc
+	wait      func(ctx context.Context, d time.Duration) bool
+	wake      chan struct{} // a caller's Refresh ended
+	polling   sync.WaitGroup
+	closed    atomic.Bool
+	closeOnce sync.Once
 }
 
 // keySet is the local state of one key set.
@@ -136,12 +163,24 @@ type setState struct {
 // and returns an Engine. It fails with ErrInvalidConfig for a malformed
 // configuration and with ErrStoreUnavailable when the store does not confirm
 // a valid state for every key set. It neither resolves keys nor consumes
-// usage slots.
+// usage slots. ctx bounds this first load only.
 func NewEngine(ctx context.Context, cfg EngineConfig) (*Engine, error) {
-	return newEngine(ctx, cfg, time.Now)
+	return newEngine(ctx, cfg, time.Now, waitFor)
 }
 
-func newEngine(ctx context.Context, cfg EngineConfig, now func() time.Time) (*Engine, error) {
+// waitFor waits for d and reports true, or reports false when ctx ends first.
+func waitFor(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func newEngine(ctx context.Context, cfg EngineConfig, now func() time.Time, wait func(context.Context, time.Duration) bool) (*Engine, error) {
 	switch {
 	case cfg.Store == nil:
 		return nil, fmt.Errorf("%w: store is nil", ErrInvalidConfig)
@@ -155,8 +194,10 @@ func newEngine(ctx context.Context, cfg EngineConfig, now func() time.Time) (*En
 		return nil, fmt.Errorf("%w: lease duration must be positive", ErrInvalidConfig)
 	case cfg.LoadTimeout <= 0 || cfg.LoadTimeout >= cfg.LeaseDuration:
 		return nil, fmt.Errorf("%w: load timeout must be positive and shorter than the lease duration", ErrInvalidConfig)
+	case cfg.PollInterval < 0 || cfg.PollInterval >= cfg.LeaseDuration:
+		return nil, fmt.Errorf("%w: poll interval must be shorter than the lease duration and not negative", ErrInvalidConfig)
 	}
-	e := &Engine{cfg: cfg, now: now, sets: make(map[string]*keySet, len(cfg.KeyNames)), refreshing: make(chan struct{}, 1)}
+	e := &Engine{cfg: cfg, now: now, wait: wait, sets: make(map[string]*keySet, len(cfg.KeyNames)), refreshing: make(chan struct{}, 1), wake: make(chan struct{}, 1)}
 	e.cfg.KeyNames = append([]string(nil), cfg.KeyNames...)
 	for i, name := range e.cfg.KeyNames {
 		if !sealed.ValidName(name) {
@@ -167,10 +208,134 @@ func newEngine(ctx context.Context, cfg EngineConfig, now func() time.Time) (*En
 		}
 		e.sets[name] = &keySet{name: name}
 	}
-	if err := e.Refresh(ctx); err != nil {
+	if _, err := e.refresh(ctx); err != nil {
 		return nil, err
 	}
+	// The background work runs on a context of its own: it must outlive
+	// the ctx of this call and end with Close.
+	e.ctx, e.cancel = context.WithCancel(context.Background())
+	if cfg.PollInterval > 0 {
+		e.polling.Add(1)
+		go e.poll()
+	}
 	return e, nil
+}
+
+// poll refreshes until Close. After a success it waits for 90% to 100% of
+// the poll interval; after a failure it waits for a back-off that grows
+// with consecutive failures and never exceeds the poll interval. Neither
+// wait runs past the point where the next Load must start to renew the
+// lease that ends first.
+func (e *Engine) poll() {
+	defer e.polling.Done()
+	failures := 0
+	for {
+		d := e.cfg.PollInterval - rand.N(e.cfg.PollInterval/10+1)
+		if failures > 0 {
+			d = min(backoff(failures-1), e.cfg.PollInterval)
+		}
+		if limit, ok := e.renewWithin(); ok {
+			d = min(d, limit-rand.N(limit/10+1))
+		}
+		switch e.waitOrWake(d) {
+		case waitClosed:
+			return
+		case waitWoken:
+			// A Refresh of a caller changed the leases: plan again.
+			continue
+		}
+		if _, err := e.refresh(e.ctx); err != nil {
+			failures++
+		} else {
+			failures = 0
+		}
+	}
+}
+
+const (
+	waitElapsed = iota
+	waitWoken
+	waitClosed
+)
+
+// waitOrWake waits for d, until a caller's Refresh wakes the poller, or
+// until Close.
+func (e *Engine) waitOrWake(d time.Duration) int {
+	ctx, cancel := context.WithCancel(e.ctx)
+	woken, stop, done := false, make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		select {
+		case <-e.wake:
+			woken = true
+			cancel()
+		case <-stop:
+		}
+	}()
+	elapsed := e.wait(ctx, d)
+	close(stop)
+	<-done
+	cancel()
+	switch {
+	case e.ctx.Err() != nil:
+		return waitClosed
+	case elapsed:
+		// A wake-up that came with the end of the wait needs no second
+		// plan: the poller refreshes now.
+		return waitElapsed
+	case woken:
+		return waitWoken
+	}
+	return waitClosed
+}
+
+// minRenewWait keeps the poller from spinning when a lease is about as
+// short as a Load takes.
+const minRenewWait = 100 * time.Millisecond
+
+// renewWithin returns how long the poller may wait at most so that the next
+// Load can renew the lease that ends first: until LoadTimeout before its
+// end, so that a Load that takes its whole timeout still ends in time.
+// When less than LoadTimeout is left, it is half of what is left. Neither
+// is below minRenewWait. It reports false when no lease is running; the
+// back-off then sets the pace.
+func (e *Engine) renewWithin() (time.Duration, bool) {
+	now := e.now()
+	var left time.Duration
+	for _, set := range e.sets {
+		set.mu.RLock()
+		d := set.leaseUntil.Sub(now)
+		running := set.state != nil && set.fresh(now)
+		set.mu.RUnlock()
+		if running && (left == 0 || d < left) {
+			left = d
+		}
+	}
+	if left <= 0 {
+		return 0, false
+	}
+	if budget := left - e.cfg.LoadTimeout; budget > 0 {
+		return max(budget, minRenewWait), true
+	}
+	return max(left/2, minRenewWait), true
+}
+
+// Close stops the background polling and waits for a Load in flight to end.
+// Afterwards every operation and Refresh fail with ErrClosed. A call that is
+// waiting for a key or a usage slot fails with ErrClosed when its wait ends:
+// it returns no plaintext and spends no further slot. Every call of Close
+// waits for the same shutdown. Close does not close the store, the key
+// provider or the supplier of Consume.
+func (e *Engine) Close() error {
+	e.closeOnce.Do(func() {
+		e.closed.Store(true)
+		e.cancel()
+		e.polling.Wait()
+		// A Refresh of a caller that is in flight ends before Close returns.
+		e.refreshing <- struct{}{}
+		<-e.refreshing
+	})
+	return nil
 }
 
 // Refresh loads the state of all key sets from the store once and applies
@@ -198,25 +363,49 @@ func newEngine(ctx context.Context, cfg EngineConfig, now func() time.Time) (*En
 // Refresh returns nil when every key set was confirmed, ErrStoreUnavailable
 // otherwise, and the context's error when ctx ended. Each key set is handled
 // on its own: those that were confirmed are updated and extended also when
-// Refresh returns an error for another. Calls are serialized; a call that
-// waits for another one returns when its ctx ends.
+// Refresh returns an error for another. Calls are serialized, also with the
+// background polling; a call that waits for another one returns when its
+// ctx ends.
 func (e *Engine) Refresh(ctx context.Context) error {
+	renewed, err := e.refresh(ctx)
+	// A lease changed, maybe of only some key sets: a poller plans its wait
+	// again. A call that renewed no lease — the store failed, or the call
+	// ended first — leaves the poller's plan alone, so that it cannot put
+	// off the next poll.
+	if renewed {
+		select {
+		case e.wake <- struct{}{}:
+		default:
+		}
+	}
+	return err
+}
+
+// refresh is Refresh; it also reports whether it renewed the lease of at
+// least one key set.
+func (e *Engine) refresh(ctx context.Context) (renewed bool, err error) {
 	select {
 	case e.refreshing <- struct{}{}:
 	case <-ctx.Done():
-		return contextError(ctx)
+		return false, contextError(ctx)
 	}
 	defer func() { <-e.refreshing }()
+	if e.closed.Load() {
+		return false, ErrClosed
+	}
 	if err := contextError(ctx); err != nil {
-		return err
+		return false, err
 	}
 	start := e.now()
 	states, ok := e.load(ctx)
 	if err := contextError(ctx); err != nil {
-		return err
+		return false, err
+	}
+	if e.closed.Load() {
+		return false, ErrClosed
 	}
 	if !ok {
-		return fmt.Errorf("%w: load failed", ErrStoreUnavailable)
+		return false, fmt.Errorf("%w: load failed", ErrStoreUnavailable)
 	}
 	// A key set that appears twice is not confirmed: which one is right is
 	// unknown.
@@ -235,9 +424,9 @@ func (e *Engine) Refresh(ctx context.Context) error {
 		}
 	}
 	if confirmed != len(e.sets) {
-		return fmt.Errorf("%w: %d of %d key sets confirmed", ErrStoreUnavailable, confirmed, len(e.sets))
+		return confirmed > 0, fmt.Errorf("%w: %d of %d key sets confirmed", ErrStoreUnavailable, confirmed, len(e.sets))
 	}
-	return nil
+	return true, nil
 }
 
 // load calls the store once. It reports false when the store failed,
@@ -250,6 +439,11 @@ func (e *Engine) load(ctx context.Context) (states []KeySetState, ok bool) {
 	}()
 	ctx, cancel := context.WithTimeout(ctx, e.cfg.LoadTimeout)
 	defer cancel()
+	if e.ctx != nil {
+		// Close ends a Load in flight.
+		stop := context.AfterFunc(e.ctx, cancel)
+		defer stop()
+	}
 	states, err := e.cfg.Store.Load(ctx, append([]string(nil), e.cfg.KeyNames...))
 	if err != nil || ctx.Err() != nil {
 		return nil, false
@@ -439,7 +633,7 @@ func (e *Engine) Status(keyName string) (KeySetStatus, bool) {
 // For binds scope to the Engine and returns a Cipher that offers the same
 // four operations without a Scope argument. It fails with
 // reseal.ErrInvalidScope when the ID or KeyName is malformed or the Engine
-// does not serve the key set.
+// does not serve the key set, and with ErrClosed after Close.
 func (e *Engine) For(scope reseal.Scope) (*Cipher, error) {
 	if _, err := e.lookup(scope); err != nil {
 		return nil, err
@@ -536,6 +730,9 @@ func (e *Engine) Reencrypt(ctx context.Context, scope reseal.Scope, ciphertext [
 }
 
 func (e *Engine) lookup(scope reseal.Scope) (*keySet, error) {
+	if e.closed.Load() {
+		return nil, ErrClosed
+	}
 	if !sealed.ValidName(scope.ID) {
 		return nil, fmt.Errorf("%w: ID must be 1 to %d bytes of valid UTF-8", reseal.ErrInvalidScope, sealed.MaxNameSize)
 	}
@@ -581,6 +778,9 @@ func (e *Engine) seal(ctx context.Context, scope reseal.Scope, set *keySet, plai
 
 // check is writable under the read lock, plus the state of ctx.
 func (e *Engine) check(ctx context.Context, set *keySet, want *setState) (*setState, reseal.KeyMetadata, error) {
+	if e.closed.Load() {
+		return nil, reseal.KeyMetadata{}, ErrClosed
+	}
 	if err := contextError(ctx); err != nil {
 		return nil, reseal.KeyMetadata{}, err
 	}
@@ -596,6 +796,10 @@ func (e *Engine) sealOnce(ctx context.Context, scope reseal.Scope, set *keySet, 
 	}
 	aead, err := e.aead(ctx, meta.KeyID)
 	if err != nil {
+		// Resolve may have waited, and Close may have ended it.
+		if e.closed.Load() {
+			return nil, ErrClosed
+		}
 		// A failure of a key that was replaced meanwhile says nothing about
 		// the new one: start over.
 		if contextError(ctx) == nil && e.replaced(set, state) {
@@ -608,6 +812,9 @@ func (e *Engine) sealOnce(ctx context.Context, scope reseal.Scope, set *keySet, 
 		return nil, err
 	}
 	if err := e.cfg.Consume(ctx, reseal.UsageRequest{KeyID: meta.KeyID, MaxEncryptions: meta.MaxEncryptions}); err != nil {
+		if e.closed.Load() {
+			return nil, ErrClosed
+		}
 		if cerr := contextError(ctx); cerr != nil {
 			return nil, cerr
 		}
@@ -620,11 +827,17 @@ func (e *Engine) sealOnce(ctx context.Context, scope reseal.Scope, set *keySet, 
 	// Consume may have waited: the slot is spent. Under the read lock the
 	// state cannot be replaced, so the last check and the seal belong to
 	// the same state.
+	if e.closed.Load() {
+		return nil, ErrClosed
+	}
 	if err := contextError(ctx); err != nil {
 		return nil, err
 	}
 	set.mu.RLock()
 	defer set.mu.RUnlock()
+	if e.closed.Load() {
+		return nil, ErrClosed
+	}
 	if _, _, err := set.writable(e.now(), state); err != nil {
 		return nil, err
 	}
@@ -644,6 +857,9 @@ func (e *Engine) open(ctx context.Context, scope reseal.Scope, set *keySet, ciph
 		return nil, classified(err)
 	}
 	readable := func() (reseal.KeyMetadata, error) {
+		if e.closed.Load() {
+			return reseal.KeyMetadata{}, ErrClosed
+		}
 		set.mu.RLock()
 		defer set.mu.RUnlock()
 		return set.readable(e.now(), generation)
@@ -654,10 +870,13 @@ func (e *Engine) open(ctx context.Context, scope reseal.Scope, set *keySet, ciph
 	}
 	aead, err := e.aead(ctx, meta.KeyID)
 	if err != nil {
+		if e.closed.Load() {
+			return nil, ErrClosed
+		}
 		return nil, err
 	}
-	// Resolve may have waited: the permission must still hold, for the
-	// same real key.
+	// Resolve may have waited: the Engine must still be open and the
+	// permission must still hold, for the same real key.
 	again, err := readable()
 	if err != nil {
 		return nil, err

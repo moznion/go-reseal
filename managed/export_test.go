@@ -33,5 +33,11 @@ func (u *UsageBudget) WaitIdle(keyID string) {
 
 // NewEngineWithClock builds an Engine that reads time from now.
 func NewEngineWithClock(ctx context.Context, cfg EngineConfig, now func() time.Time) (*Engine, error) {
-	return newEngine(ctx, cfg, now)
+	return newEngine(ctx, cfg, now, waitFor)
+}
+
+// NewEngineWithTimer builds an Engine that reads time from now and waits
+// between background refreshes with wait.
+func NewEngineWithTimer(ctx context.Context, cfg EngineConfig, now func() time.Time, wait func(context.Context, time.Duration) bool) (*Engine, error) {
+	return newEngine(ctx, cfg, now, wait)
 }
