@@ -145,7 +145,7 @@ func (b *testBudget) Calls() int {
 }
 
 func rw(name, keyID string, version uint32) reseal.KeyMetadata {
-	return reseal.KeyMetadata{KeyName: name, KeyID: keyID, Version: version, CanEncrypt: true, CanDecrypt: true, ExpiresAt: expiry}
+	return reseal.KeyMetadata{KeyName: name, KeyID: keyID, Version: version, CanEncrypt: true, CanDecrypt: true, ExpiresAt: expiry, MaxEncryptions: 1 << 32}
 }
 
 func ro(name, keyID string, version uint32) reseal.KeyMetadata {

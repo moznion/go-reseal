@@ -20,6 +20,8 @@ const (
 	writableExpired
 	writeWithoutRead  // invalid
 	writeWithoutLimit // invalid
+	writeWithoutMax   // invalid
+	writeAboveMax     // invalid
 	rowStates
 )
 
@@ -32,13 +34,17 @@ func (s rowState) row(keyID string, version uint32) (reseal.KeyMetadata, bool) {
 	case readOnly:
 		m.CanDecrypt = true
 	case writable:
-		m.CanEncrypt, m.CanDecrypt, m.ExpiresAt = true, true, expiry
+		m.CanEncrypt, m.CanDecrypt, m.ExpiresAt, m.MaxEncryptions = true, true, expiry, 1<<32
 	case writableExpired:
-		m.CanEncrypt, m.CanDecrypt, m.ExpiresAt = true, true, t0
+		m.CanEncrypt, m.CanDecrypt, m.ExpiresAt, m.MaxEncryptions = true, true, t0, 1
 	case writeWithoutRead:
-		m.CanEncrypt, m.ExpiresAt = true, expiry
+		m.CanEncrypt, m.ExpiresAt, m.MaxEncryptions = true, expiry, 1
 	case writeWithoutLimit:
-		m.CanEncrypt, m.CanDecrypt = true, true
+		m.CanEncrypt, m.CanDecrypt, m.MaxEncryptions = true, true, 1
+	case writeWithoutMax:
+		m.CanEncrypt, m.CanDecrypt, m.ExpiresAt = true, true, expiry
+	case writeAboveMax:
+		m.CanEncrypt, m.CanDecrypt, m.ExpiresAt, m.MaxEncryptions = true, true, expiry, 1<<32+1
 	}
 	return m, true
 }

@@ -46,6 +46,16 @@ type KeyMetadata struct {
 	// is set. From this instant on, Encrypt and Reencrypt fail with
 	// ErrEncryptionExpired; decryption is not affected.
 	ExpiresAt time.Time
+	// MaxEncryptions declares the total number of encryptions allowed for
+	// the real key KeyID over its whole life, summed over every process,
+	// alias and restart. It is required when CanEncrypt is set and must be
+	// 1 to 2^32, the limit of AES-GCM with random nonces. Rows that share a
+	// KeyID must declare the same value or leave it 0.
+	//
+	// NewStatic validates the declaration only. The Engine does not count:
+	// the supplier of StaticConfig.Consume keeps the slots it grants for the
+	// key within this number.
+	MaxEncryptions uint64
 }
 
 // KeyProvider supplies key material by real key ID.
@@ -71,7 +81,8 @@ type StaticConfig struct {
 	// The Engine calls it exactly once immediately before each seal and never
 	// gives a slot back, even when the operation fails afterwards. The
 	// supplier guarantees that the slots granted for one real key, summed
-	// over all processes, aliases and restarts, never exceed 2^32.
+	// over all processes, aliases and restarts, never exceed the
+	// MaxEncryptions declared for it.
 	Consume func(ctx context.Context, keyID string) error
 }
 
@@ -116,7 +127,9 @@ type Engine struct {
 // KeyName is malformed, a KeyID is empty, a Version is 0, a (KeyName,
 // Version) pair or a KeyID repeats within a key set, or a key set has more
 // than one CanEncrypt row. A CanEncrypt row additionally requires
-// CanDecrypt, a non-zero ExpiresAt and a non-nil Consume.
+// CanDecrypt, a non-zero ExpiresAt, a MaxEncryptions of at least 1 and a
+// non-nil Consume. MaxEncryptions above 2^32, or different non-zero values
+// for the same KeyID, are rejected on any row.
 //
 // A key set without a CanEncrypt row is read-only: Encrypt and Reencrypt fail
 // with ErrKeyUnavailable. An ExpiresAt in the past is accepted so that a
@@ -137,6 +150,7 @@ func newStatic(cfg StaticConfig, now func() time.Time) (*Engine, error) {
 		return nil, errorf(ErrInvalidConfig, "keys is nil")
 	}
 	sets := make(map[string]*keySet)
+	declared := make(map[string]uint64) // KeyID to its non-zero MaxEncryptions
 	for i, meta := range cfg.Metadata {
 		if !validName(meta.KeyName) {
 			return nil, errorf(ErrInvalidConfig, "metadata[%d]: key name must be 1 to %d bytes of valid UTF-8", i, maxNameSize)
@@ -158,12 +172,23 @@ func newStatic(cfg StaticConfig, now func() time.Time) (*Engine, error) {
 		if _, dup := set.keyIDs[meta.KeyID]; dup {
 			return nil, errorf(ErrInvalidConfig, "metadata[%d]: key ID is already used by another version of its key set", i)
 		}
+		if meta.MaxEncryptions > maxEncryptionsPerKey {
+			return nil, errorf(ErrInvalidConfig, "metadata[%d]: max encryptions exceeds 2^32", i)
+		}
+		if meta.MaxEncryptions != 0 {
+			if other, ok := declared[meta.KeyID]; ok && other != meta.MaxEncryptions {
+				return nil, errorf(ErrInvalidConfig, "metadata[%d]: max encryptions differs from another row of the same key ID", i)
+			}
+			declared[meta.KeyID] = meta.MaxEncryptions
+		}
 		if meta.CanEncrypt {
 			switch {
 			case !meta.CanDecrypt:
 				return nil, errorf(ErrInvalidConfig, "metadata[%d]: an encryption key must also be allowed to decrypt", i)
 			case meta.ExpiresAt.IsZero():
 				return nil, errorf(ErrInvalidConfig, "metadata[%d]: an encryption key requires an encryption deadline", i)
+			case meta.MaxEncryptions == 0:
+				return nil, errorf(ErrInvalidConfig, "metadata[%d]: an encryption key requires max encryptions", i)
 			case cfg.Consume == nil:
 				return nil, errorf(ErrInvalidConfig, "metadata[%d]: an encryption key requires consume", i)
 			case set.current != 0:

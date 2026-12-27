@@ -50,7 +50,8 @@ func Example() {
 		Metadata: []reseal.KeyMetadata{{
 			KeyName: "pii", KeyID: "pii-key-001", Version: 1,
 			CanEncrypt: true, CanDecrypt: true,
-			ExpiresAt: time.Now().Add(90 * 24 * time.Hour),
+			ExpiresAt:      time.Now().Add(90 * 24 * time.Hour),
+			MaxEncryptions: 1_000_000_000,
 		}},
 		Keys:    exampleKeys{"pii-key-001": {1, 2, 3}}, // test-only key
 		Consume: exampleBudget(1000, "pii-key-001"),    // test-only budget
@@ -100,7 +101,7 @@ func Example_rotation() {
 
 	// 1. Generation 1 is current.
 	before := build(
-		reseal.KeyMetadata{KeyName: "pii", KeyID: "pii-key-001", Version: 1, CanEncrypt: true, CanDecrypt: true, ExpiresAt: deadline},
+		reseal.KeyMetadata{KeyName: "pii", KeyID: "pii-key-001", Version: 1, CanEncrypt: true, CanDecrypt: true, ExpiresAt: deadline, MaxEncryptions: 1_000_000_000},
 	)
 	stored, _ := before.Encrypt(ctx, scope, []byte("alice@example.com"))
 	fmt.Println("written with generation", generation(stored))
@@ -110,7 +111,7 @@ func Example_rotation() {
 	//    generation 2 as current. Generation 1 stays decrypt-only.
 	after := build(
 		reseal.KeyMetadata{KeyName: "pii", KeyID: "pii-key-001", Version: 1, CanDecrypt: true},
-		reseal.KeyMetadata{KeyName: "pii", KeyID: "pii-key-002", Version: 2, CanEncrypt: true, CanDecrypt: true, ExpiresAt: deadline},
+		reseal.KeyMetadata{KeyName: "pii", KeyID: "pii-key-002", Version: 2, CanEncrypt: true, CanDecrypt: true, ExpiresAt: deadline, MaxEncryptions: 1_000_000_000},
 	)
 
 	// 3. Migrate: the application scans its store, and for each candidate
@@ -123,7 +124,7 @@ func Example_rotation() {
 	// 4. Only after every stored value, backup and replica no longer needs
 	//    generation 1 may the ledger drop it.
 	final := build(
-		reseal.KeyMetadata{KeyName: "pii", KeyID: "pii-key-002", Version: 2, CanEncrypt: true, CanDecrypt: true, ExpiresAt: deadline},
+		reseal.KeyMetadata{KeyName: "pii", KeyID: "pii-key-002", Version: 2, CanEncrypt: true, CanDecrypt: true, ExpiresAt: deadline, MaxEncryptions: 1_000_000_000},
 	)
 	plaintext, _ := final.Decrypt(ctx, scope, stored)
 	fmt.Printf("%s\n", plaintext)

@@ -39,7 +39,8 @@ engine, err := reseal.NewStatic(reseal.StaticConfig{
 	Metadata: []reseal.KeyMetadata{{
 		KeyName: "pii", KeyID: "pii-key-001", Version: 1,
 		CanEncrypt: true, CanDecrypt: true,
-		ExpiresAt: encryptionDeadline, // required for an encryption key
+		ExpiresAt:      encryptionDeadline, // required for an encryption key
+		MaxEncryptions: 1_000_000_000,      // required, at most 2^32
 	}},
 	Keys:    keys,    // your KeyProvider
 	Consume: consume, // your usage budget, see "Usage limit"
@@ -125,6 +126,12 @@ deadline.
 The standard scheme is AES-256-GCM with random nonces. One real key must not
 encrypt more than 2^32 values in total, over every process, key set alias,
 restart and migration batch that uses it.
+
+Declare the limit of each encryption key in `KeyMetadata.MaxEncryptions`
+(1 to 2^32). `NewStatic` rejects a missing value, a value above 2^32, and
+different values for the same `KeyID`. The declaration is validated only: the
+`Engine` does not count, and the number of slots that `Consume` grants for the
+key over its whole life must stay within it.
 
 The `Engine` calls `Consume(ctx, keyID)` exactly once immediately before each
 seal. If it returns an error, nothing is sealed (`ErrUsageDenied`). A granted

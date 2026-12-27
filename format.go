@@ -20,6 +20,10 @@ const (
 
 	maxNameSize = 65535
 
+	// maxEncryptionsPerKey is the limit of AES-GCM with random 96-bit nonces
+	// for one key (NIST SP 800-38D).
+	maxEncryptionsPerKey = 1 << 32
+
 	// aadPrefix is a protocol constant of format v1. Changing it makes every
 	// stored value unreadable.
 	aadPrefix = "reseal/v1"

@@ -38,11 +38,15 @@
 // # Usage limit
 //
 // AES-GCM with random nonces must not seal more than 2^32 messages under one
-// real key, summed over every process, alias and generation that uses it. The
-// Engine calls StaticConfig.Consume once, immediately before every seal, with
-// the real key ID. Whoever supplies Consume guarantees that the total number
-// of granted slots stays within the limit, including across restarts and
-// replicas. The package ships no implementation of Consume.
+// real key, summed over every process, alias and generation that uses it.
+// The ledger declares the limit of each encryption key in
+// KeyMetadata.MaxEncryptions, and NewStatic rejects a declaration above 2^32.
+//
+// The Engine does not count. It calls StaticConfig.Consume once, immediately
+// before every seal, with the real key ID. Whoever supplies Consume
+// guarantees that the total number of granted slots stays within the declared
+// limit, including across restarts and replicas. The package ships no
+// implementation of Consume.
 //
 // # Guarantees and non-goals
 //
