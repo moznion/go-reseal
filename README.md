@@ -1,0 +1,231 @@
+# go-colseal
+
+`colseal` encrypts byte strings per purpose — typically database columns — and
+keeps old values readable across key rotations. It converts one value at a
+time and is independent of where the value is stored: SQL, caches, queues or
+files. The core depends only on the Go standard library (Go 1.24 or later).
+
+```sh
+go get github.com/moznion/go-colseal
+```
+
+## Overview
+
+| Piece | Role |
+|---|---|
+| `Scope` | What a value is for (`ID`) and which key set protects it (`KeyName`). Both are authenticated. |
+| `KeyMetadata` | One ledger row: generation `Version` of key set `KeyName` is the real key `KeyID`. |
+| `KeyProvider` | Returns the 32-byte key for a `KeyID`. |
+| `StaticConfig.Consume` | Grants one usage slot of a real key before each encryption. |
+| `Engine` | Built by `NewStatic` from the above. Never changes afterwards. |
+| `Cipher` | An `Engine` bound to one `Scope` by `Engine.For`. |
+
+`Engine` and `Cipher` offer the same four operations and run the same code:
+
+| Operation | Behaviour | Usage slot |
+|---|---|---|
+| `Encrypt` | Seals with the current generation and a fresh random nonce. | 1 |
+| `Decrypt` | Authenticates with the key of the generation named in the header. Never falls back to another key or to plaintext. | 0 |
+| `NeedsRotation` | Reports whether the header names a readable generation other than the current one. Does not authenticate. | 0 |
+| `Reencrypt` | Authenticates, then seals again with the current generation, also when the input is already current. | 1 |
+
+A plaintext is at most 1 MiB. An empty plaintext is valid and decrypts to an
+empty, non-nil slice. All methods are safe for concurrent use, do not modify
+or retain their inputs, and return no partial result on failure.
+
+## Minimal configuration
+
+```go
+engine, err := colseal.NewStatic(colseal.StaticConfig{
+	Metadata: []colseal.KeyMetadata{{
+		KeyName: "pii", KeyID: "pii-key-001", Version: 1,
+		CanEncrypt: true, CanDecrypt: true,
+		ExpiresAt: encryptionDeadline, // required for an encryption key
+	}},
+	Keys:    keys,    // your KeyProvider
+	Consume: consume, // your usage budget, see "Usage limit"
+})
+if err != nil {
+	return err
+}
+
+email, err := engine.For(colseal.Scope{ID: "account.email.v1", KeyName: "pii"})
+if err != nil {
+	return err
+}
+ciphertext, err := email.Encrypt(ctx, []byte("alice@example.com"))
+plaintext, err := email.Decrypt(ctx, ciphertext)
+```
+
+Register each `Scope` in trusted application code and never take it from input
+data. `ID` is independent of table and column names, so renaming the storage
+location keeps values readable. To change `ID` or `KeyName`, decrypt with the
+old `Scope` and encrypt with the new one.
+
+A key set without a `CanEncrypt` row is read-only: `Decrypt` works, `Encrypt`
+and `Reencrypt` fail with `ErrKeyUnavailable`. A fully read-only configuration
+needs no `Consume`.
+
+Runnable versions of the snippets on this page are in
+[`example_test.go`](example_test.go).
+
+## Switching the key
+
+An `Engine` is immutable. A generation switch is a redeployment:
+
+1. Add the new generation as decrypt-only and deploy it to **every** reader.
+2. Stop the old writers and drain their in-flight work, transactions and
+   delayed writes.
+3. Rebuild the `Engine` and every `Cipher` with the new generation as the
+   `CanEncrypt` row and the old one as decrypt-only, then resume writes.
+   A `Cipher` created earlier keeps using the `Engine` it came from.
+4. Migrate stored values. The application scans its store and, for each value,
+   calls `NeedsRotation` and `Reencrypt`, then writes the result back with
+   its own conflict detection.
+
+```go
+need, err := c.NeedsRotation(ctx, stored)
+if err != nil {
+	return err
+}
+if need {
+	stored, err = c.Reencrypt(ctx, stored)
+}
+```
+
+`NeedsRotation` only reads the unauthenticated header; `false` does not prove
+that a value is genuine. `Reencrypt` always authenticates.
+
+### Before removing an old key
+
+Dropping a generation from the ledger makes every value of that generation
+unreadable (`ErrKeyUnavailable`). The library cannot see your stores, so
+confirm all of the following first:
+
+- Every store that holds values of the real key — all tables, columns, shards,
+  queues and files, under every key set that aliases the key — has stopped
+  writing the old generation and has no pending work.
+- Every non-NULL value was authenticated and re-encrypted; no value of the old
+  generation, unresolved conflict or unscanned range remains, replicas
+  included.
+- Backups and point-in-time recovery that still contain the old generation
+  have the old key kept in isolated storage, and restoring them, re-encrypting
+  and returning to service was tested.
+
+Destroying key material is a separate, irreversible decision.
+
+## Encryption deadline
+
+`ExpiresAt` is required on the `CanEncrypt` row. From that instant on,
+`Encrypt` and `Reencrypt` fail with `ErrEncryptionExpired`. `Decrypt` keeps
+working while `CanDecrypt` is set, also in a process started after the
+deadline.
+
+## Usage limit
+
+The standard scheme is AES-256-GCM with random nonces. One real key must not
+encrypt more than 2^32 values in total, over every process, key set alias,
+restart and migration batch that uses it.
+
+The `Engine` calls `Consume(ctx, keyID)` exactly once immediately before each
+seal. If it returns an error, nothing is sealed (`ErrUsageDenied`). A granted
+slot is never given back — not when the deadline or the context ends while
+`Consume` waits, and not when your SQL statement fails afterwards.
+
+The library ships no `Consume` implementation. The in-memory counters in the
+tests and examples exist for tests only. In production you guarantee:
+
+- A finite allotment per real key is recorded in a durable ledger **before**
+  the process starts, and is handed to exactly one process, once.
+- Leftover slots are discarded at exit. A restart with the same start-up
+  settings must not bring slots back; a crash must not cause redistribution.
+- Every writer of the same real key draws on the same allotment source.
+- Without such a guarantee — for example an environment variable holding a
+  remaining count, or a counter that can be recreated — the key is not used
+  for writing. Automatically restarted or horizontally scaled writers need an
+  external allocator.
+
+## Stored format v1
+
+| Bytes | Content |
+|---|---|
+| `[0:1]` | Format version, `0x01` |
+| `[1:2]` | Scheme ID, `0x01` = local AES-256-GCM |
+| `[2:6]` | Key generation, unsigned 32-bit big endian, `0` reserved |
+| `[6:]` | 12-byte nonce, ciphertext, 16-byte tag |
+
+A ciphertext is 34 bytes longer than its plaintext. Bytes `[2:6]` stay in
+place across schemes, so maintenance jobs may select rotation candidates by
+generation. Generation and scheme are visible to anyone who can read the
+store.
+
+The additional authenticated data is the ASCII string `sqletch/v1`, the byte
+length of `Scope.ID` (uint16 big endian), `Scope.ID`, the byte length of
+`Scope.KeyName` (uint16 big endian), `Scope.KeyName`, and the 6-byte header.
+`sqletch/v1` is a fixed protocol constant. The real key ID is not part of
+the AAD.
+
+## Errors
+
+Classify errors with `errors.Is`:
+
+| Error | Meaning |
+|---|---|
+| `ErrInvalidConfig` | `NewStatic` rejected the configuration. |
+| `ErrInvalidScope` | Malformed `ID` or `KeyName`, or a `KeyName` not in the ledger. |
+| `ErrInvalidFormat` | Unknown format version or scheme, or generation 0. |
+| `ErrInvalidLength` | Plaintext above 1 MiB, or an impossible ciphertext length. |
+| `ErrKeyUnavailable` | Read-only key set, unknown generation, decryption not allowed, or the `KeyProvider` failed. |
+| `ErrEncryptionExpired` | The encryption deadline of the current key was reached. |
+| `ErrAuthenticationFailed` | The value does not authenticate under this `Scope` and generation. |
+| `ErrUsageDenied` | `Consume` refused a slot. |
+| `context.Canceled`, `context.DeadlineExceeded` | The context ended. |
+
+Errors returned by your `KeyProvider` and `Consume` may contain secrets, so
+they are never wrapped or quoted. Log them inside those implementations if you
+need the cause.
+
+## What is and is not protected
+
+Protected: disclosure of the stored data alone, and using a ciphertext under a
+different `Scope`.
+
+Not protected: plaintext length, the generation, swapping records within one
+`Scope`, rolling a value back to an older ciphertext, and a compromised
+application or key store.
+
+## What the operator guarantees
+
+- The mapping (`KeyName`, `Version`) → `KeyID` is append-only: no key is
+  replaced, no retired version is reused. `NewStatic` validates one ledger but
+  cannot compare it with earlier deployments.
+- The same key material always has the same `KeyID`, also under another
+  `KeyName`.
+- `KeyProvider` returns the same key for the same ID and is safe for
+  concurrent use, as is `Consume`.
+- The usage limit described above.
+- Old ledgers, key IDs and recovery keys are kept together, and restoring
+  from them is tested.
+
+## Testing
+
+```sh
+go test -race ./...
+go test -run '^$' -fuzz FuzzDecoder -fuzztime 30s .
+npx @informalsystems/quint run spec/seal.qnt --main=sealMVP --invariant=safety
+mise exec -- npx @informalsystems/quint verify spec/seal.qnt --main=sealMVP --invariant=safety --max-steps=20
+```
+
+`quint verify` runs the Apalache model checker and needs Java; `mise.toml`
+pins Java and Node for it. The module `sealWithoutRecheck` omits the deadline
+check after `Consume` and is expected to produce a counterexample.
+
+`spec/seal.qnt` is a [Quint](https://quint-lang.org) model of the steps
+between the deadline checks, `Consume` and the seal, with several writers
+sharing one real key. It checks that seals never exceed granted slots, that
+slots never come back, and that nothing is sealed at or after the deadline.
+
+`testdata/v1_vectors.json` holds ciphertexts produced independently of this
+implementation (`testdata/gen_vectors.rb`). They are compatibility data: keep
+them, add new ones per release, and never regenerate them from this code. All
+keys in this repository are test-only.

@@ -1,0 +1,146 @@
+// -*- mode: Bluespec; -*-
+
+// Model of the seal path of one real key that several writers share.
+//
+// Each writer runs the steps of Engine.seal: check the deadline, resolve the
+// key, check again, consume one slot, check again, seal. Time advances and
+// writers give up (cancellation, crash) between any two steps.
+//
+// The module checks that the number of seals never exceeds the slots granted,
+// that granted slots never exceed the allotment and never come back, and that
+// no value is sealed at or after the deadline. With RECHECK = false the check
+// after Consume is skipped and the last property is violated, which shows
+// that the check is necessary.
+module seal {
+  const WRITERS: Set[str]
+  const ALLOTMENT: int
+  const DEADLINE: int
+  const RECHECK: bool
+
+  var now: int
+  var remaining: int
+  var granted: int
+  var seals: int
+  var lateSeals: int
+  var phase: str -> str
+
+  action init = all {
+    now' = 0,
+    remaining' = ALLOTMENT,
+    granted' = 0,
+    seals' = 0,
+    lateSeals' = 0,
+    phase' = WRITERS.mapBy(w => "idle"),
+  }
+
+  // Time passes.
+  action tick = all {
+    now <= DEADLINE,
+    now' = now + 1,
+    remaining' = remaining,
+    granted' = granted,
+    seals' = seals,
+    lateSeals' = lateSeals,
+    phase' = phase,
+  }
+
+  action move(w: str, source: str, target: str): bool = all {
+    phase.get(w) == source,
+    phase' = phase.set(w, target),
+    now' = now,
+    remaining' = remaining,
+    granted' = granted,
+    seals' = seals,
+    lateSeals' = lateSeals,
+  }
+
+  // First deadline check, then the key is resolved (may wait).
+  action start(w: str): bool = all {
+    now < DEADLINE,
+    move(w, "idle", "resolved"),
+  }
+
+  // Second deadline check, just before Consume is called.
+  action recheck(w: str): bool =
+    if (now < DEADLINE) move(w, "resolved", "consuming") else move(w, "resolved", "idle")
+
+  // Consume grants one slot atomically, or refuses.
+  action consume(w: str): bool = all {
+    phase.get(w) == "consuming",
+    if (remaining > 0) all {
+      remaining' = remaining - 1,
+      granted' = granted + 1,
+      phase' = phase.set(w, "consumed"),
+    } else all {
+      remaining' = remaining,
+      granted' = granted,
+      phase' = phase.set(w, "idle"),
+    },
+    now' = now,
+    seals' = seals,
+    lateSeals' = lateSeals,
+  }
+
+  // Third deadline check, then seal. The slot is spent either way.
+  action finish(w: str): bool = all {
+    phase.get(w) == "consumed",
+    if (not(RECHECK) or now < DEADLINE) all {
+      seals' = seals + 1,
+      lateSeals' = if (now < DEADLINE) lateSeals else lateSeals + 1,
+    } else all {
+      seals' = seals,
+      lateSeals' = lateSeals,
+    },
+    phase' = phase.set(w, "idle"),
+    now' = now,
+    remaining' = remaining,
+    granted' = granted,
+  }
+
+  // Cancellation or crash at any point. Nothing is given back.
+  action abandon(w: str): bool = all {
+    phase.get(w) != "idle",
+    phase' = phase.set(w, "idle"),
+    now' = now,
+    remaining' = remaining,
+    granted' = granted,
+    seals' = seals,
+    lateSeals' = lateSeals,
+  }
+
+  action writerStep = {
+    nondet w = WRITERS.oneOf()
+    any {
+      start(w),
+      recheck(w),
+      consume(w),
+      finish(w),
+      abandon(w),
+    }
+  }
+
+  action step = any {
+    tick,
+    writerStep,
+  }
+
+  val budgetHolds = and {
+    seals <= granted,
+    granted <= ALLOTMENT,
+    remaining >= 0,
+    granted + remaining == ALLOTMENT,
+  }
+
+  val noLateSeal = lateSeals == 0
+
+  val safety = budgetHolds and noLateSeal
+}
+
+module sealMVP {
+  import seal(WRITERS = Set("api", "worker", "batch"), ALLOTMENT = 2, DEADLINE = 3, RECHECK = true).*
+}
+
+// Deliberately broken variant: expected to violate noLateSeal.
+module sealWithoutRecheck {
+  import seal(WRITERS = Set("api", "worker", "batch"), ALLOTMENT = 2, DEADLINE = 3, RECHECK = false).*
+}

@@ -1,0 +1,56 @@
+// Package colseal encrypts byte strings per purpose (typically database
+// columns) and keeps old values readable across key rotations.
+//
+// The package is storage agnostic: it converts one value at a time and never
+// scans or updates a store. Callers persist ciphertexts, detect concurrent
+// updates, migrate all rows and approve key deployment and destruction.
+//
+// # Usage
+//
+// Build an [Engine] with [NewStatic] from a key ledger ([KeyMetadata]), a
+// [KeyProvider] and a usage budget callback. Bind a [Scope] with [Engine.For]
+// and call [Cipher.Encrypt] and [Cipher.Decrypt]. The Scope-taking methods of
+// Engine run exactly the same code as the bound [Cipher].
+//
+// # Stored format v1
+//
+// A ciphertext is a 6-byte header followed by a scheme-specific payload:
+//
+//	[0:1] format version, 0x01
+//	[1:2] scheme ID, 0x01 = local AES-256-GCM
+//	[2:6] key generation, unsigned 32-bit big endian, 0 is reserved
+//	[6:]  12-byte nonce, ciphertext, 16-byte tag
+//
+// The byte range [2:6] is stable across schemes so that maintenance jobs can
+// select rotation candidates by generation. The header is not authenticated
+// until the value is decrypted; use it only to select candidates.
+//
+// The additional authenticated data is the concatenation of the ASCII string
+// "sqletch/v1", the byte length of Scope.ID (uint16 big endian), Scope.ID, the
+// byte length of Scope.KeyName (uint16 big endian), Scope.KeyName and the
+// 6-byte header. A ciphertext therefore authenticates only under the Scope and
+// generation it was written with. The real key ID is not part of the AAD.
+//
+// A plaintext is at most 1 MiB; a v1 ciphertext is at most 1 MiB + 34 bytes.
+// Empty plaintexts are valid and decrypt to an empty, non-nil slice.
+//
+// # Usage limit
+//
+// AES-GCM with random nonces must not seal more than 2^32 messages under one
+// real key, summed over every process, alias and generation that uses it. The
+// Engine calls StaticConfig.Consume once, immediately before every seal, with
+// the real key ID. Whoever supplies Consume guarantees that the total number
+// of granted slots stays within the limit, including across restarts and
+// replicas. The package ships no implementation of Consume.
+//
+// # Guarantees and non-goals
+//
+// The package protects against disclosure of stored data alone and against
+// mixing up ciphertexts between Scopes. It does not hide lengths or
+// generations, and it does not detect swapping records within one Scope,
+// rollback to an older value, or a compromised application or key store.
+//
+// All methods are safe for concurrent use. Inputs are neither modified nor
+// retained, returned slices are owned by the caller, and no partial result is
+// returned on failure.
+package colseal
