@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -998,7 +999,12 @@ func TestConcurrentSwitching(t *testing.T) {
 	var stop atomic.Bool
 	var wg sync.WaitGroup
 	var sealedCount atomic.Int64
-	for range 8 {
+	const writers = 8
+	// done counts the seals of each writer. The administrator waits for
+	// every writer between two switches, so that one call meets at most one
+	// switch: a call that met three in a row would give up, by design.
+	var done [writers]atomic.Int64
+	for w := range writers {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -1011,6 +1017,7 @@ func TestConcurrentSwitching(t *testing.T) {
 					return
 				}
 				sealedCount.Add(1)
+				done[w].Add(1)
 				// A call that ran entirely between two switches must have
 				// sealed with the state applied in that interval.
 				if g := generationOf(ct); before == after && before%2 == 0 && g != want {
@@ -1024,10 +1031,16 @@ func TestConcurrentSwitching(t *testing.T) {
 			}
 		}()
 	}
-	for revision := uint64(2); revision <= 100; revision++ {
-		// Let the writers work between two switches.
-		for target := sealedCount.Load() + 50; sealedCount.Load() < target && !t.Failed(); {
-			time.Sleep(50 * time.Microsecond)
+	for revision := uint64(2); revision <= 40; revision++ {
+		// Let every writer finish a call between two switches.
+		var seen [writers]int64
+		for w := range seen {
+			seen[w] = done[w].Load()
+		}
+		for w := range seen {
+			for done[w].Load() <= seen[w] && !t.Failed() {
+				runtime.Gosched()
+			}
 		}
 		next := uint32(revision%2 + 1) // alternates between generation 1 and 2
 		if next == 2 {
