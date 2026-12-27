@@ -19,7 +19,8 @@ var (
 	ErrInvalidConfig = errors.New("managed: invalid configuration")
 	// ErrUsageUnavailable reports that no usage slot could be obtained: the
 	// allocator failed or is exhausted, it is backing off after a failure,
-	// or the key was retired.
+	// the request declares another limit than the key is bound to, or the
+	// key was retired.
 	ErrUsageUnavailable = errors.New("managed: no usage slot available")
 	// ErrClosed reports the use of a closed UsageBudget.
 	ErrClosed = errors.New("managed: closed")
@@ -124,7 +125,9 @@ func newUsageBudget(cfg UsageBudgetConfig, now func() time.Time) (*UsageBudget, 
 // The allocator validates req.MaxEncryptions against its durable record when
 // it grants the first block of the key. From then on the key is bound to that
 // limit in this process: a request that declares another limit is refused
-// and takes none of the slots in memory.
+// and takes none of the slots in memory. Before the first grant, a request
+// that the allocator refuses starts the back-off like any other failure, so
+// a caller with a wrong limit can delay the first grant of the key.
 //
 // It returns ErrUsageUnavailable when no slot can be granted, ErrClosed after
 // Close, and the context's error when ctx ends while waiting. The errors
