@@ -239,3 +239,7 @@ slots never come back, and that nothing is sealed at or after the deadline.
 implementation (`testdata/gen_vectors.rb`). They are compatibility data: keep
 them, add new ones per release, and never regenerate them from this code. All
 keys in this repository are test-only.
+
+## License
+
+[Apache-2.0](LICENSE).
