@@ -1,0 +1,238 @@
+package integration_test
+
+import (
+	"context"
+	"database/sql"
+	"database/sql/driver"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	_ "github.com/jackc/pgx/v5/stdlib"
+
+	"github.com/moznion/go-reseal"
+	"github.com/moznion/go-reseal/contrib/postgres"
+	"github.com/moznion/go-reseal/managed"
+)
+
+// Fails to compile when the two modules drift apart.
+var _ managed.UsageAllocator = (*postgres.Allocator)(nil)
+
+func newBudget(t *testing.T, a managed.UsageAllocator, block uint64) *managed.UsageBudget {
+	t.Helper()
+	b, err := managed.NewUsageBudget(managed.UsageBudgetConfig{
+		Allocator: a, BlockSize: block, AllocateTimeout: 10 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = b.Close() })
+	return b
+}
+
+// failing is a database whose connections fail with an error that carries a
+// marker, as a driver error can carry a host name or a password.
+type failing struct {
+	err   error
+	calls atomic.Int64
+}
+
+func (f *failing) Connect(context.Context) (driver.Conn, error) {
+	f.calls.Add(1)
+	return nil, f.err
+}
+func (f *failing) Driver() driver.Driver { return nil }
+
+// The Allocator reports the driver's error to its direct caller; the
+// UsageBudget and the Engine do not pass it on.
+func TestDriverErrorStopsAtTheBudget(t *testing.T) {
+	const marker = "SECRET-host-and-password"
+	cause := errors.New("dial tcp: " + marker)
+	connector := &failing{err: cause}
+	db := sql.OpenDB(connector)
+	defer func() { _ = db.Close() }()
+	a, err := postgres.NewAllocator(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Allocate(context.Background(), "k", 100, 10); !errors.Is(err, cause) {
+		t.Fatalf("the allocator's own error should keep the cause for the operator: %v", err)
+	}
+	// reached runs f and reports whether the driver was called meanwhile:
+	// an error produced without the driver would prove nothing here.
+	reached := func(f func()) bool {
+		before := connector.calls.Load()
+		f()
+		return connector.calls.Load() > before
+	}
+
+	b := newBudget(t, a, 10)
+	exposed := func(err error) bool {
+		return errors.Is(err, cause) || strings.Contains(fmt.Sprintf("%v %+v %#v", err, err, err), marker)
+	}
+	if !reached(func() {
+		err = b.Consume(context.Background(), reseal.UsageRequest{KeyID: "k", MaxEncryptions: 100})
+	}) {
+		t.Fatal("Consume did not reach the driver")
+	}
+	if !errors.Is(err, managed.ErrUsageUnavailable) || exposed(err) {
+		t.Fatalf("budget error: %#v", err)
+	}
+
+	// The Engine gets a budget of its own: the one above is backing off
+	// after its failure and would refuse without calling the driver.
+	engineBudget := newBudget(t, a, 10)
+
+	e, err := reseal.NewStatic(reseal.StaticConfig{
+		Metadata: []reseal.KeyMetadata{{
+			KeyName: "pii", KeyID: "k", Version: 1, CanEncrypt: true, CanDecrypt: true,
+			ExpiresAt: time.Now().Add(time.Hour), MaxEncryptions: 100,
+		}},
+		Keys: keys{"k": {1}}, Consume: engineBudget.Consume,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reached(func() {
+		_, err = e.Encrypt(context.Background(), reseal.Scope{ID: "account.email.v1", KeyName: "pii"}, []byte("v"))
+	}) {
+		t.Fatal("Encrypt did not reach the driver")
+	}
+	if !errors.Is(err, reseal.ErrUsageDenied) || exposed(err) {
+		t.Fatalf("engine error: %#v", err)
+	}
+}
+
+// keys is a test-only KeyProvider.
+type keys map[string][32]byte
+
+func (k keys) Resolve(_ context.Context, keyID string) ([32]byte, error) {
+	key, ok := k[keyID]
+	if !ok {
+		return [32]byte{}, errors.New("unknown key")
+	}
+	return key, nil
+}
+
+// openDB connects to the PostgreSQL named by RESEAL_TEST_POSTGRES_DSN and
+// creates the table in a schema of its own. Without the variable the test is
+// skipped, unless RESEAL_REQUIRE_POSTGRES is set (as in CI).
+func openDB(t *testing.T) *sql.DB {
+	t.Helper()
+	dsn := os.Getenv("RESEAL_TEST_POSTGRES_DSN")
+	if dsn == "" {
+		if os.Getenv("RESEAL_REQUIRE_POSTGRES") != "" {
+			t.Fatal("RESEAL_TEST_POSTGRES_DSN is not set")
+		}
+		t.Skip("RESEAL_TEST_POSTGRES_DSN is not set")
+	}
+	admin, err := sql.Open("pgx", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	schema := fmt.Sprintf("reseal_integration_%d", time.Now().UnixNano())
+	if _, err := admin.Exec("CREATE SCHEMA " + schema); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = admin.Exec("DROP SCHEMA " + schema + " CASCADE")
+		_ = admin.Close()
+	})
+	sep := "?"
+	if strings.Contains(dsn, "?") {
+		sep = "&"
+	}
+	db, err := sql.Open("pgx", dsn+sep+"search_path="+schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if _, err := db.Exec(postgres.Schema); err != nil {
+		t.Fatal(err)
+	}
+	return db
+}
+
+// Two processes, each with a budget of its own, encrypt with the same real
+// key through one table. Together they encrypt exactly as often as the key
+// allows, and an Engine whose ledger declares another limit never encrypts.
+func TestEnginesShareTheLimitThroughPostgres(t *testing.T) {
+	db := openDB(t)
+	db.SetMaxOpenConns(4)
+	const limit = 57
+	if _, err := db.Exec("INSERT INTO encryption_key_usage (key_id, max_encryptions) VALUES ('k', $1)", limit); err != nil {
+		t.Fatal(err)
+	}
+	a, err := postgres.NewAllocator(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine := func(declared uint64, block uint64) *reseal.Engine {
+		e, err := reseal.NewStatic(reseal.StaticConfig{
+			Metadata: []reseal.KeyMetadata{{
+				KeyName: "pii", KeyID: "k", Version: 1, CanEncrypt: true, CanDecrypt: true,
+				ExpiresAt: time.Now().Add(time.Hour), MaxEncryptions: declared,
+			}},
+			Keys: keys{"k": {1}}, Consume: newBudget(t, a, block).Consume,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return e
+	}
+	ctx := context.Background()
+	scope := reseal.Scope{ID: "account.email.v1", KeyName: "pii"}
+
+	if _, err := engine(56, 5).Encrypt(ctx, scope, []byte("v")); !errors.Is(err, reseal.ErrUsageDenied) {
+		t.Fatalf("an Engine with another limit: %v", err)
+	}
+	var recorded int64
+	if err := db.QueryRow("SELECT allocated FROM encryption_key_usage WHERE key_id = 'k'").Scan(&recorded); err != nil || recorded != 0 {
+		t.Fatalf("recorded %d, %v after a refused limit, want 0", recorded, err)
+	}
+
+	var mu sync.Mutex
+	sealed := 0
+	var wg sync.WaitGroup
+	for _, e := range []*reseal.Engine{engine(limit, 5), engine(limit, 8)} {
+		for range 4 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					ct, err := e.Encrypt(ctx, scope, []byte("v"))
+					if err != nil {
+						if !errors.Is(err, reseal.ErrUsageDenied) {
+							t.Errorf("unexpected error: %v", err)
+						}
+						return
+					}
+					if _, err := e.Decrypt(ctx, scope, ct); err != nil {
+						t.Errorf("decrypt: %v", err)
+						return
+					}
+					mu.Lock()
+					sealed++
+					mu.Unlock()
+				}
+			}()
+		}
+	}
+	wg.Wait()
+	if err := db.QueryRow("SELECT allocated FROM encryption_key_usage WHERE key_id = 'k'").Scan(&recorded); err != nil {
+		t.Fatal(err)
+	}
+	// Each budget may end with slots it could not use only if the other
+	// took the rest; with both running to exhaustion every slot is used.
+	if sealed > limit || recorded != limit {
+		t.Fatalf("sealed %d, recorded %d, limit %d", sealed, recorded, limit)
+	}
+	if sealed != limit {
+		t.Fatalf("sealed %d, want %d: no slot is left in memory when both run dry", sealed, limit)
+	}
+}

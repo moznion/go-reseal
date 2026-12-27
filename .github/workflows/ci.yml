@@ -54,6 +54,64 @@ jobs:
       - name: govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 
+  postgres:
+    name: contrib/postgres
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      # Without a database the tests would be skipped; in CI that is a failure.
+      RESEAL_REQUIRE_POSTGRES: "1"
+      RESEAL_TEST_POSTGRES_DSN: postgres://postgres:test@127.0.0.1:5432/postgres?sslmode=disable
+    defaults:
+      run:
+        working-directory: contrib/postgres
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache-dependency-path: contrib/postgres/go.sum
+      - name: Format check
+        run: |
+          gofmt -l . | tee /tmp/fmt.out
+          test ! -s /tmp/fmt.out
+      - name: Vet
+        run: go vet ./...
+      - name: staticcheck
+        run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 -checks all ./...
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+      - name: Tests against PostgreSQL with the race detector
+        run: go test -count=1 -race ./...
+      - name: go.mod is tidy
+        run: |
+          go mod tidy
+          git diff --exit-code -- go.mod go.sum
+      # The integration module uses the reseal module and contrib/postgres of
+      # this checkout together, so a change of managed.UsageAllocator that
+      # the PostgreSQL allocator does not follow fails here.
+      - name: Integration with the reseal module of this checkout
+        working-directory: contrib/postgres/integration
+        run: |
+          gofmt -l . | tee /tmp/fmt-integration.out
+          test ! -s /tmp/fmt-integration.out
+          go vet ./...
+          go test -count=1 -race ./...
+          go mod tidy
+          git diff --exit-code -- go.mod go.sum
+
   fuzz-smoke:
     name: fuzz (short)
     runs-on: ubuntu-latest
@@ -80,7 +138,7 @@ jobs:
   model:
     name: Quint model
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     env:
       QUINT: npx --yes @informalsystems/quint@0.35.1
     steps:
@@ -104,3 +162,24 @@ jobs:
       - name: The model without the re-check seals after the deadline
         run: |
           spec/expect-violation.sh sealWithoutRecheck noLateSeal 'lateSeals: [1-9]'
+      # spec/budget.qnt models managed.UsageBudget and its allocator.
+      - name: Typecheck the budget model
+        run: $QUINT typecheck spec/budget.qnt
+      - name: Simulate the budget model
+        run: $QUINT run spec/budget.qnt --main=budgetMVP --invariant=safety --max-steps=40 --max-samples=20000
+      - name: Verify the budget model
+        run: $QUINT verify spec/budget.qnt --main=budgetMVP --invariant=safety --max-steps=15
+      - name: The budget model with duplicate answers keeps the limit
+        run: $QUINT run spec/budget.qnt --main=budgetWithDuplicate --invariant=withinLimit --max-steps=40 --max-samples=20000
+      - name: The budget model with duplicate answers exceeds the record
+        env:
+          SPEC: spec/budget.qnt
+          MAX_STEPS: "15"
+        run: |
+          spec/expect-violation.sh budgetWithDuplicate withinRecord 'remaining: [1-9]'
+      - name: The budget model without limit binding lets another limit spend slots
+        env:
+          SPEC: spec/budget.qnt
+          MAX_STEPS: "15"
+        run: |
+          spec/expect-violation.sh budgetWithoutBinding limitsAgree 'misuse: true'

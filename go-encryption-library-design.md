@@ -324,11 +324,12 @@ CREATE TABLE encryption_key_versions (
 
 ```go
 type UsageAllocator interface {
-    Allocate(ctx context.Context, keyID string, size uint64) (uint64, error)
+    Allocate(ctx context.Context, keyID string, maxEncryptions, size uint64) (uint64, error)
 }
 ```
 
-- **全 UsageAllocator 実装** は要求数以下の正の確定済み割当数を返す。枯渇、未知の鍵、使用停止、ストア障害はエラーとして扱う。0 や要求超過の応答を消費可能な枠にしない。
+- **全 UsageAllocator 実装** は要求数以下の正の確定済み割当数を返す。枯渇、未知の鍵、使用停止、ストア障害はエラーとして扱う。0 や要求超過の応答を消費可能な枠にしない。maxEncryptions は台帳が宣言した上限で、割当を記録するのと同じ不可分な操作の中で、永続化した上限と比較する。一致しなければ何も記録せずにエラーを返す。
+- **UsageBudget** は、最初の割当で検証された上限を実鍵に結び付ける。別の上限を宣言した要求は、メモリ上に枠が残っていても拒否され、割当元にも送られない。割当元のエラーや panic の内容は呼び出し元に返さない。AllocateTimeout を過ぎて届いた割当は使わず、記録済みのまま破棄する。
 - **UsageBudget** は実鍵ごとにプロセス内で共有する。残量が正なら sync/atomic の CompareAndSwap で 1 減らす。事前に確保した枠の消費だけで済み、割当ストアへの同期 I/O は発生しない。鍵取得や失効確認など、別目的の通信はこの保証に含めない。
 - **Engine** は対象の鍵と使用資格を確認し、AEAD の Seal 1 回につき直前に 1 枠を消費する。複数列や再暗号化、再試行も Seal ごとに数える。省略、SQL NULL、復号では消費しない。SQL 失敗、キャンセル、ロールバックで消費済み枠を戻さない。
 - **RotationPolicy** は未割当残高と割当速度を監視する。頻繁な再起動や多数のワーカーで未使用のまま失う枠が増えるため、実際の暗号化速度だけに基づいて切替時期を決めない。
@@ -343,13 +344,17 @@ type UsageAllocator interface {
 
 #### PostgreSQL での割り当て例
 
-管理基盤が鍵の有効化前に実鍵ごとに 1 行を作る。利用者による行の再作成、カウンターの減算、上限の引き上げを許可しない。次の SQL は管理用であり、利用者の生成クエリには混ぜない。
+管理基盤が鍵の有効化前に実鍵ごとに 1 行を作る。max_encryptions には台帳が宣言する上限と同じ値を入れる。次の SQL は管理用であり、利用者の生成クエリには混ぜない。
+
+割当元はこのテーブルを直接 UPDATE する。テーブルの制約は記録を上限内に保つが、書き込み権限を持つロールによるカウンターの減算や行の再作成は防げない。そのため、割当元は使用記録を任せられるコンポーネント（鍵を保持するプロセスや割当専用のサービス）の中だけで動かし、ほかのロールにはこのテーブルへの書き込み権限を与えない。
+
+テーブル名はスキーマで修飾しない。同じ実鍵を使う全ライターの全接続が同じテーブルを参照するように、接続設定で search_path を 1 つのスキーマに固定する。再接続後も同じ設定が適用される方法で固定する。
 
 ```sql
 CREATE TABLE encryption_key_usage (
     key_id text PRIMARY KEY,
     allocated bigint NOT NULL DEFAULT 0,
-    max_encryptions bigint NOT NULL CHECK (max_encryptions > 0),
+    max_encryptions bigint NOT NULL CHECK (max_encryptions BETWEEN 1 AND 4294967296),
     enabled boolean NOT NULL DEFAULT true,
     CHECK (allocated BETWEEN 0 AND max_encryptions)
 );
@@ -358,6 +363,7 @@ WITH grant_size AS (
     SELECT key_id, LEAST($2::bigint, max_encryptions - allocated) AS n
     FROM encryption_key_usage
     WHERE key_id = $1 AND enabled AND $2::bigint > 0
+      AND max_encryptions = $3::bigint
       AND allocated < max_encryptions
     FOR UPDATE
 )
@@ -368,7 +374,7 @@ WHERE u.key_id = g.key_id
 RETURNING g.n;
 ```
 
-$1 は実鍵 ID、$2 は検証済みの要求数。Read Committed で対象行をロックし、最終ブロックは残余分だけを配分する。返却行がなければ枠を追加しない。enabled は新規割当の制御に限り、配分済みの枠の利用可否は §6.6 の Lease と失効状態で判定する。
+$1 は実鍵 ID、$2 は検証済みの要求数、$3 は台帳が宣言した上限。Read Committed で対象行をロックし、最終ブロックは残余分だけを配分する。宣言した上限が記録と異なる場合は行が返らない。返却行がなければ枠を追加しない。enabled は新規割当の制御に限り、配分済みの枠の利用可否は §6.6 の Lease と失効状態で判定する。
 
 **コミットが成功して初めて使用可能になる。** 業務トランザクションとは別の接続・短いトランザクションを使う。業務側がプールを使い切って補充待ちになる事態を避けるため、割当専用の小さな接続プールを推奨する。RETURNING の結果を得てもコミット未確認なら消費しない。
 
@@ -535,6 +541,7 @@ Core の検証には次の手法を使う。
 | 性質ベース試験 | AAD の符号化が単射であること、ヘッダーの往復 |
 | ミューテーション試験 | 期限の再確認、AAD、長さ検査などを 1 か所ずつ壊した実装をテストが検出すること |
 | 静的解析 | go vet、staticcheck、govulncheck |
+| Quint モデル（spec/budget.qnt） | UsageBudget と割当元の組で、応答の消失、再起動、退役を挟んでも、使用済みの枠とメモリ上の枠の合計 ≤ 記録済みの割当 ≤ 上限を保つこと。割当元と異なる上限を宣言した呼び出しが、ブロックを取得できず、メモリ上の枠も使えないこと。同じ応答を 2 回加算するモデルと、宣言上限を比較しないモデルが違反を検出することも確認する |
 | Quint モデル（spec/seal.qnt） | 同じ実鍵を使う複数ライターで、期限確認・Consume・Seal の間に時間経過と中断を挟んでも、Seal 回数 ≤ 付与済みの枠 ≤ 割当数を保ち、期限以降に Seal しないこと。Consume 後の期限再確認を外したモデルが違反を検出することも確認する |
 
 ### 後続モジュールの試験
