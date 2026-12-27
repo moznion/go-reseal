@@ -362,3 +362,73 @@ func TestManagedEngineOnPostgres(t *testing.T) {
 		t.Fatalf("%+v", got)
 	}
 }
+
+// The Engine's own polling follows a switch in PostgreSQL without a call of
+// Refresh, and Close ends it.
+func TestPollingOnPostgres(t *testing.T) {
+	db := openDB(t)
+	ctx := context.Background()
+	expires := time.Now().Add(time.Hour)
+	for _, q := range []string{
+		"INSERT INTO encryption_key_usage (key_id, max_encryptions) VALUES ('k1', 10), ('k2', 10)",
+		"INSERT INTO encryption_key_sets (key_name) VALUES ('pii')",
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.Exec("INSERT INTO encryption_key_versions (key_name, version, key_id, can_encrypt, expires_at, max_encryptions) VALUES ('pii', 1, 'k1', true, $1, 10), ('pii', 2, 'k2', false, $1, 10)", expires); err != nil {
+		t.Fatal(err)
+	}
+	store, err := postgres.NewKeyStore(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := postgres.NewAllocator(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, err := managed.NewEngine(ctx, managed.EngineConfig{
+		Store: store, Keys: keys{"k1": {1}, "k2": {2}}, Consume: newBudget(t, a, 2).Consume,
+		KeyNames: []string{"pii"}, LeaseDuration: time.Minute, LoadTimeout: 10 * time.Second,
+		PollInterval: 20 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		"UPDATE encryption_key_versions SET can_encrypt = false WHERE key_name = 'pii' AND version = 1",
+		"UPDATE encryption_key_versions SET can_encrypt = true WHERE key_name = 'pii' AND version = 2",
+	} {
+		if _, err := tx.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		if got, _ := e.Status("pii"); got.CurrentVersion == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the switch did not reach the Engine by polling")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	ct, err := e.Encrypt(ctx, reseal.Scope{ID: "account.email.v1", KeyName: "pii"}, []byte("v"))
+	if err != nil || ct[5] != 2 {
+		t.Fatalf("after the switch: %v", err)
+	}
+	if err := e.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Encrypt(ctx, reseal.Scope{ID: "account.email.v1", KeyName: "pii"}, []byte("v")); !errors.Is(err, managed.ErrClosed) {
+		t.Fatalf("after Close: %v", err)
+	}
+}
