@@ -214,8 +214,19 @@ engine, err := reseal.NewStatic(reseal.StaticConfig{
 - `Retire(keyID)` stops the use of a key in the process; a block that
   arrives afterwards is discarded.
 
-The package ships no allocator. An allocator must keep its record durable and
-never roll it back, and every writer of a real key must use the same one.
+An allocator must keep its record durable and never roll it back, and every
+writer of a real key must use the same one. `managed` itself ships none.
+
+The separate module `github.com/moznion/go-reseal/contrib/postgres` provides
+one on PostgreSQL through `database/sql`:
+
+```go
+allocator, err := postgres.NewAllocator(usageDB) // a small pool of its own
+```
+
+Create the table from `postgres.Schema` once, and one row per real key before
+the key is enabled for writing. Each allocation runs in a short transaction of
+its own and counts only after its commit succeeded.
 
 ## Stored format v1
 
