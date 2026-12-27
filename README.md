@@ -333,8 +333,12 @@ decision, err := policy.Evaluate(managed.RotationState{
 })
 ```
 
-- `RotationStop`: the deadline has come or every slot was handed out. The
-  Engines refuse on their own; switch at once.
+- `RotationStop`: the deadline has come or every slot was handed out;
+  switch at once. The two reasons differ in what writers still do:
+  - `RotationAgeReached`: every Engine refuses to encrypt.
+  - `RotationUsageReached`: the allocator hands out no more slots, but a
+    writer still encrypts with the slots it reserved before, while the key
+    and the lease are valid. `RotationStop` revokes none of them.
 - `RotationPrepare`: the deadline, or the exhaustion of the slots at
   `PeakRate`, is within `PrepareWithin`. At 1000 per second a key of 10^9
   lasts about 11.6 days, far less than 90 days.

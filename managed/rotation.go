@@ -70,8 +70,14 @@ const (
 	// RotationPrepare: bring the next generation into use now; the current
 	// one can still be written with.
 	RotationPrepare
-	// RotationStop: the current generation must not be written with any
-	// more. The Engines refuse on their own; switch at once.
+	// RotationStop: the current generation has nothing left to give out;
+	// switch at once. What still happens to a write depends on the reason.
+	// At the deadline (RotationAgeReached) every Engine refuses to encrypt.
+	// At exhaustion (RotationUsageReached) the allocator hands out no more
+	// slots, but a writer still encrypts with the slots it reserved before,
+	// as long as the key and the lease are valid. The decision revokes
+	// nothing: slots already handed out stay usable until they are spent,
+	// the writer restarts or the deadline comes.
 	RotationStop
 )
 
@@ -93,7 +99,8 @@ type RotationReason int
 const (
 	// RotationAgeReached: the deadline of the real key has come.
 	RotationAgeReached RotationReason = iota + 1
-	// RotationUsageReached: every usage slot of the real key was handed out.
+	// RotationUsageReached: every usage slot of the real key was handed
+	// out. Writers may still hold slots they have not spent.
 	RotationUsageReached
 	// RotationAgeNear: the deadline is within PrepareWithin.
 	RotationAgeNear
@@ -126,8 +133,9 @@ type RotationDecision struct {
 	ExpiresAt time.Time
 	// RemainingSlots is how many usage slots can still be handed out.
 	RemainingSlots uint64
-	// ExhaustedIn is how long the remaining slots last at PeakRate. It is
-	// the longest duration when PeakRate is 0.
+	// ExhaustedIn is how long the remaining slots last at PeakRate. It is 0
+	// when no slot remains, whatever the rate, and the longest duration
+	// when slots remain and PeakRate is 0: the time is then unknown.
 	ExhaustedIn time.Duration
 	// MigrationDue reports more generations in production than the target:
 	// old values should be re-encrypted. It does not change Action.
@@ -153,9 +161,10 @@ func (p RotationPolicy) Validate() error {
 
 // Evaluate judges the current real key of a key set.
 //
-// The key must not be written with any more (RotationStop) from the instant
-// of its deadline on and once every usage slot was handed out. Its
-// replacement is due (RotationPrepare) when the deadline is within
+// The key has nothing left to give out (RotationStop) from the instant of
+// its deadline on and once every usage slot was handed out. From the
+// deadline on the Engines refuse to encrypt; after the last slot was handed
+// out, writers still spend the slots they hold. Its replacement is due (RotationPrepare) when the deadline is within
 // PrepareWithin, or when the remaining slots would be handed out within
 // PrepareWithin at PeakRate. The forecast only says when to start; it never
 // replaces the limits the Engines enforce.
@@ -187,13 +196,14 @@ func (p RotationPolicy) Evaluate(s RotationState) (RotationDecision, error) {
 		// A deadline is a wall-clock instant, as in the ledger.
 		ExpiresAt:      s.ActivatedAt.Round(0).Add(p.MaxAge),
 		RemainingSlots: p.MaxEncryptions - s.Allocated,
-		ExhaustedIn:    longest,
 		MigrationDue:   s.Generations > p.TargetGenerations,
 	}
-	if s.PeakRate > 0 {
-		// Rounded down, so that the forecast is never later than the rate
-		// says. A result beyond the longest duration stays the longest.
-		if seconds := float64(d.RemainingSlots) / s.PeakRate; seconds < longest.Seconds() {
+	if d.RemainingSlots > 0 {
+		// Unknown without a rate. With one, rounded down, so that the
+		// forecast is never later than the rate says; a result beyond the
+		// longest duration stays the longest.
+		d.ExhaustedIn = longest
+		if seconds := float64(d.RemainingSlots) / s.PeakRate; s.PeakRate > 0 && seconds < longest.Seconds() {
 			d.ExhaustedIn = time.Duration(seconds * float64(time.Second))
 		}
 	}
