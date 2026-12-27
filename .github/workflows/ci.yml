@@ -192,6 +192,7 @@ jobs:
           spec/expect-violation.sh leaseWithoutRecheck sealsUseTheAppliedState 'sealed(Stale|Revoked): true'
           spec/expect-violation.sh leaseFromAnswer leaseIsBounded 'leaseUntil: [0-9]+'
           spec/expect-violation.sh leaseAppliesOlder revisionNeverGoesBack 'wentBack: true'
+          spec/expect-violation.sh leaseForgetsRefusal contradictionsStop 'sealedInConflict: true'
       - name: The budget model without limit binding lets another limit spend slots
         env:
           SPEC: spec/budget.qnt

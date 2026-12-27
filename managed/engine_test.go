@@ -709,6 +709,187 @@ func TestConflictingStateStopsEncryption(t *testing.T) {
 	}
 }
 
+// The real key behind a generation never changes. A higher Revision that
+// maps a known generation to another key is refused: the applied state
+// stays, encryption stops, the lease is not renewed, and no older answer
+// clears the conflict. A corrected, still higher Revision recovers.
+func TestRemappedGenerationIsRefused(t *testing.T) {
+	for name, remapped := range map[string]managed.KeySetState{
+		"current generation":  state("pii", 2, row("pii", "k2", 1, true)),
+		"readable generation": state("pii", 2, row("pii", "k3", 1, false), row("pii", "k2", 2, true)),
+	} {
+		f := newEngine(t, newStore(piiV1()), "pii")
+		old := mustEncrypt(t, f.e, email, "old")
+		before, _ := f.e.Status("pii")
+		used := f.slots.Used("k1") + f.slots.Used("k2")
+
+		f.clock.Advance(time.Second)
+		f.store.put(remapped)
+		wantIs(t, f.e.Refresh(ctx), managed.ErrStoreUnavailable)
+		after, _ := f.e.Status("pii")
+		if after.Revision != 1 || after.CurrentVersion != 1 || !after.Conflict || !after.LeaseUntil.Equal(before.LeaseUntil) {
+			t.Fatalf("%s: %+v", name, after)
+		}
+		_, err := f.e.Encrypt(ctx, email, nil)
+		wantIs(t, err, reseal.ErrKeyUnavailable)
+		mustDecrypt(t, f.e, email, old, "old")
+		if rotate, err := f.e.NeedsRotation(ctx, email, old); err != nil || rotate {
+			t.Fatalf("%s: %v, %v", name, rotate, err)
+		}
+
+		// Neither the state that was applied, nor the refused one again,
+		// nor another state at the refused Revision resumes encryption.
+		for _, st := range []managed.KeySetState{piiV1(), remapped, piiV2(2)} {
+			f.store.put(st)
+			wantIs(t, f.e.Refresh(ctx), managed.ErrStoreUnavailable)
+			if got, _ := f.e.Status("pii"); got != after {
+				t.Fatalf("%s: revision %d changed the state to %+v", name, st.Revision, got)
+			}
+		}
+		// A higher Revision that is still remapped is refused as well.
+		worse := remapped
+		worse.Revision = 3
+		f.store.put(worse)
+		wantIs(t, f.e.Refresh(ctx), managed.ErrStoreUnavailable)
+		f.store.put(piiV2(3))
+		wantIs(t, f.e.Refresh(ctx), managed.ErrStoreUnavailable)
+		if f.slots.Used("k1")+f.slots.Used("k2") != used {
+			t.Fatalf("%s: a refused state consumed a slot", name)
+		}
+
+		f.store.put(piiV2(4))
+		refresh(t, f.e)
+		if got, _ := f.e.Status("pii"); got.Revision != 4 || got.Conflict {
+			t.Fatalf("%s: %+v after the correction", name, got)
+		}
+		if generationOf(mustEncrypt(t, f.e, email, "v")) != 2 {
+			t.Fatalf("%s: did not switch", name)
+		}
+		mustDecrypt(t, f.e, email, old, "old")
+	}
+}
+
+// The rule covers every generation the Engine knows, not only the current
+// one: remapping a generation that is only readable would make its values
+// unreadable.
+func TestRemappedReadableGenerationIsRefused(t *testing.T) {
+	f := newEngine(t, newStore(piiV1()), "pii")
+	old := mustEncrypt(t, f.e, email, "old")
+	f.store.put(piiV2(2))
+	refresh(t, f.e)
+
+	f.store.put(state("pii", 3, row("pii", "k3", 1, false), row("pii", "k2", 2, true)))
+	wantIs(t, f.e.Refresh(ctx), managed.ErrStoreUnavailable)
+	if got, _ := f.e.Status("pii"); got.Revision != 2 || !got.Conflict {
+		t.Fatalf("%+v", got)
+	}
+	_, err := f.e.Encrypt(ctx, email, nil)
+	wantIs(t, err, reseal.ErrKeyUnavailable)
+	mustDecrypt(t, f.e, email, old, "old")
+
+	// Dropping a generation and adding new ones is not a remap.
+	f.store.put(state("pii", 4, row("pii", "k2", 2, false), row("pii", "k3", 3, true)))
+	refresh(t, f.e)
+	if generationOf(mustEncrypt(t, f.e, email, "v")) != 3 {
+		t.Fatal("did not switch")
+	}
+}
+
+// A slow Load can use up the whole lease. The state still replaces an older
+// one — a revocation must not wait — but the key set is not confirmed.
+func TestLeaseAlreadyOverWhenApplied(t *testing.T) {
+	short := func(revision uint64, write bool) managed.KeySetState {
+		st := state("pii", revision, row("pii", "k1", 1, write))
+		st.Lease = time.Second
+		return st
+	}
+	for name, tc := range map[string]struct {
+		took time.Duration
+		ok   bool
+	}{
+		"just in time":    {time.Second - time.Nanosecond, true},
+		"exactly the end": {time.Second, false},
+		"too slow":        {2 * time.Second, false},
+	} {
+		f := newEngine(t, newStore(piiV1()), "pii")
+		f.store.put(short(2, true))
+		f.store.set(func(s *fakeStore) { s.during = func() { f.clock.Advance(tc.took) } })
+		err := f.e.Refresh(ctx)
+		if tc.ok != (err == nil) || (!tc.ok && !errors.Is(err, managed.ErrStoreUnavailable)) {
+			t.Fatalf("%s: %v", name, err)
+		}
+		// Applied in every case: there is no way back to revision 1.
+		if got, _ := f.e.Status("pii"); got.Revision != 2 {
+			t.Fatalf("%s: %+v", name, got)
+		}
+		_, err = f.e.Encrypt(ctx, email, nil)
+		if tc.ok != (err == nil) || (!tc.ok && !errors.Is(err, managed.ErrLeaseExpired)) {
+			t.Fatalf("%s: encrypt: %v", name, err)
+		}
+	}
+
+	// At start: an Engine without a usable lease is not built.
+	for name, tc := range map[string]struct {
+		took time.Duration
+		ok   bool
+	}{"just in time": {time.Second - time.Nanosecond, true}, "exactly the end": {time.Second, false}} {
+		clock := newClock()
+		store := newStore(short(1, true))
+		store.during = func() { clock.Advance(tc.took) }
+		e, err := managed.NewEngineWithClock(ctx, managed.EngineConfig{
+			Store: store, Keys: engineKeys, Consume: newCounter(nil).Consume, KeyNames: []string{"pii"},
+			LeaseDuration: lease, LoadTimeout: loadTimeout,
+		}, clock.Now)
+		if tc.ok != (err == nil) || tc.ok != (e != nil) || (!tc.ok && !errors.Is(err, managed.ErrStoreUnavailable)) {
+			t.Fatalf("at start, %s: %v", name, err)
+		}
+	}
+}
+
+// A Refresh that waits for another one gives up when its context ends,
+// without calling the store.
+func TestQueuedRefreshIsCancellable(t *testing.T) {
+	f := newEngine(t, newStore(piiV1()), "pii")
+	entered, release := make(chan struct{}), make(chan struct{})
+	f.store.set(func(s *fakeStore) {
+		s.during = func() {
+			close(entered)
+			<-release
+		}
+	})
+	first := make(chan error, 1)
+	go func() { first <- f.e.Refresh(ctx) }()
+	<-entered
+
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	wantIs(t, f.e.Refresh(canceled), context.Canceled)
+	short, cancelShort := context.WithTimeout(ctx, 5*time.Millisecond)
+	defer cancelShort()
+	wantIs(t, f.e.Refresh(short), context.DeadlineExceeded)
+	// A waiting call that is canceled later returns then.
+	later, cancelLater := context.WithCancel(ctx)
+	waiting := make(chan error, 1)
+	go func() { waiting <- f.e.Refresh(later) }()
+	select {
+	case err := <-waiting:
+		t.Fatalf("the queued call returned %v before it was canceled", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	cancelLater()
+	wantIs(t, <-waiting, context.Canceled)
+
+	if f.store.Calls() != 2 {
+		t.Fatalf("%d store calls, want the initial one and the one in flight", f.store.Calls())
+	}
+	f.store.set(func(s *fakeStore) { s.during = nil })
+	close(release)
+	if err := <-first; err != nil {
+		t.Fatal(err)
+	}
+	refresh(t, f.e)
+}
+
 // With several key sets, those the store confirms are updated and the
 // others keep their state and their lease.
 func TestPartialAnswer(t *testing.T) {
@@ -810,6 +991,84 @@ func TestSwitchWhileWaitingForASlot(t *testing.T) {
 		t.Fatalf("used k1 %d, k2 %d, want 1 and 1", f.slots.Used("k1"), f.slots.Used("k2"))
 	}
 	mustDecrypt(t, f.e, email, ct, "v")
+}
+
+// A switch while the old key fails: the failure of a key that is no longer
+// the current one does not fail the call. Encrypt starts over with the new
+// state, whether the old key had no slot left or could not be resolved.
+func TestSwitchWhileTheOldKeyFails(t *testing.T) {
+	t.Run("no slot left", func(t *testing.T) {
+		f := newEngine(t, newStore(piiV1()), "pii")
+		f.slots.mu.Lock()
+		f.slots.left["k1"] = 0
+		var once sync.Once
+		f.slots.before = func(reseal.UsageRequest) {
+			once.Do(func() {
+				f.store.put(piiV2(2))
+				refresh(t, f.e)
+			})
+		}
+		f.slots.mu.Unlock()
+		ct := mustEncrypt(t, f.e, email, "v")
+		if generationOf(ct) != 2 || f.slots.Used("k1") != 0 || f.slots.Used("k2") != 1 {
+			t.Fatalf("generation %d, used k1 %d, k2 %d", generationOf(ct), f.slots.Used("k1"), f.slots.Used("k2"))
+		}
+		// Without a switch the refusal is reported.
+		g := newEngine(t, newStore(piiV1()), "pii")
+		g.slots.mu.Lock()
+		g.slots.left["k1"] = 0
+		g.slots.mu.Unlock()
+		_, err := g.e.Encrypt(ctx, email, nil)
+		wantIs(t, err, reseal.ErrUsageDenied)
+	})
+	t.Run("key not resolved", func(t *testing.T) {
+		store := newStore(piiV1())
+		slots := newCounter(map[string]int{"k1": 10, "k2": 10})
+		provider := &failingKeys{keys: engineKeys, fail: map[string]bool{"k1": true}}
+		e, err := managed.NewEngine(ctx, managed.EngineConfig{
+			Store: store, Keys: provider, Consume: slots.Consume, KeyNames: []string{"pii"},
+			LeaseDuration: lease, LoadTimeout: loadTimeout,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = e.Encrypt(ctx, email, nil)
+		wantIs(t, err, reseal.ErrKeyUnavailable)
+		var once sync.Once
+		provider.during = func() {
+			once.Do(func() {
+				store.put(piiV2(2))
+				refresh(t, e)
+			})
+		}
+		ct := mustEncrypt(t, e, email, "v")
+		if generationOf(ct) != 2 || slots.Used("k1") != 0 || slots.Used("k2") != 1 {
+			t.Fatalf("generation %d, used k1 %d, k2 %d", generationOf(ct), slots.Used("k1"), slots.Used("k2"))
+		}
+		// An ended context wins over the retry.
+		canceled, cancel := context.WithCancel(ctx)
+		provider.fail["k2"] = true
+		provider.during = cancel
+		_, err = e.Encrypt(canceled, email, nil)
+		wantIs(t, err, context.Canceled)
+	})
+}
+
+// failingKeys is a KeyProvider that fails for chosen keys.
+type failingKeys struct {
+	keys
+	fail   map[string]bool
+	during func()
+}
+
+func (k *failingKeys) Resolve(ctx context.Context, keyID string) ([32]byte, error) {
+	if k.during != nil {
+		k.during()
+	}
+	if k.fail[keyID] {
+		return [32]byte{}, errors.New("test: key store down")
+	}
+	return k.keys.Resolve(ctx, keyID)
 }
 
 // When the state the slot was taken for is revoked or expires meanwhile,
