@@ -1,0 +1,184 @@
+// Package mysql provides a MySQL-backed usage allocator for reseal's managed
+// package. It is a separate module so that the reseal core stays free of
+// database dependencies; it uses database/sql only and works with any MySQL
+// driver.
+//
+// # Usage allocator
+//
+// [Allocator] implements managed.UsageAllocator on the table defined by
+// [Schema]. The table is the durable record of how many usage slots of each
+// real key were handed out. Every writer of a real key must use the same
+// table, and the database must not lose committed allocations or be rolled
+// back to an older state; after a fail-over or a restore that cannot
+// guarantee this, stop encrypting with the affected keys and switch to new
+// ones.
+//
+// The table must be an InnoDB table on a server that enforces CHECK
+// constraints (MySQL 8.0.16 or later). Connect the Allocator to the source
+// server, never to a replica.
+//
+// # One table for all writers
+//
+// The statements name the table without a database. Every connection of
+// every writer must therefore use the same default database: name it in the
+// connection settings (the DSN), so that it also holds after a reconnect.
+// Writers that use different databases draw on separate records, and the
+// same real key is then used beyond its limit.
+//
+// # Trust boundary
+//
+// The Allocator runs UPDATE on the table directly, so its database account
+// can also lower allocated within the table's constraints. The table has no
+// protection against its own writers. Run the Allocator only in a component
+// that is trusted with the usage record — the process that holds the keys, or
+// an allocation service — and give no other account write access to the
+// table. A pool of its own does not separate privileges; it only keeps a
+// business workload that exhausts its pool from blocking refills, which is
+// why a small dedicated pool is still recommended.
+//
+// # Errors
+//
+// Errors other than the classes below wrap the driver's error, which can
+// contain connection or SQL details. They are meant for the operator's logs
+// of the trusted component. managed.UsageBudget does not pass them on; a
+// caller that uses the Allocator directly must treat them as sensitive.
+//
+// The Allocator does not repeat a failed transaction. A lock wait that timed
+// out, a connection that broke and a commit whose outcome is unknown are all
+// reported as errors; managed.UsageBudget asks again with a new request
+// after its back-off.
+package mysql
+
+import (
+	"context"
+	"database/sql"
+	_ "embed"
+	"errors"
+	"fmt"
+	"math"
+)
+
+// Schema is the DDL of the table the Allocator uses, one statement. Run it
+// once when the database is set up; the Allocator never creates or alters
+// the table.
+//
+//go:embed schema.sql
+var Schema string
+
+// Error classes of this package, for use with [errors.Is].
+var (
+	// ErrInvalidArgument reports a nil database, a key ID that is empty or
+	// longer than 255 bytes, a declared limit outside 1 to 2^32 or a size
+	// outside 1 to 2^63-1.
+	ErrInvalidArgument = errors.New("reseal/mysql: invalid argument")
+	// ErrNotGranted reports that the database granted nothing: the key has
+	// no row, is disabled, has reached its limit, or is recorded with a
+	// limit other than the declared one.
+	ErrNotGranted = errors.New("reseal/mysql: no usage slot granted")
+)
+
+const (
+	// maxLimit is the highest limit a real key can have: 2^32 encryptions.
+	maxLimit = 1 << 32
+	// maxKeyID is the length of the key_id column in bytes.
+	maxKeyID = 255
+)
+
+// lockRow locks the row of the key by its primary key and reads the record.
+// The grant is computed from what this statement read, and holds because
+// the lock is kept until the commit.
+const lockRow = `
+SELECT allocated, max_encryptions, enabled
+FROM encryption_key_usage
+WHERE key_id = ?
+FOR UPDATE`
+
+// record adds the grant. Its conditions repeat what was read under the
+// lock, so that a statement that would break the record changes no row.
+const record = `
+UPDATE encryption_key_usage
+SET allocated = allocated + ?
+WHERE key_id = ? AND enabled = 1
+  AND max_encryptions = ?
+  AND max_encryptions - allocated >= ?`
+
+// Allocator records usage slots in MySQL. It is safe for concurrent use.
+type Allocator struct {
+	db *sql.DB
+}
+
+// NewAllocator returns an Allocator that uses db. Every connection of db must
+// use the default database that holds the one table all writers share; see
+// the package documentation.
+func NewAllocator(db *sql.DB) (*Allocator, error) {
+	if db == nil {
+		return nil, fmt.Errorf("%w: db is nil", ErrInvalidArgument)
+	}
+	return &Allocator{db: db}, nil
+}
+
+// Allocate records up to size more slots for keyID and returns the number
+// recorded, which is at least 1 and at most size. It grants only when
+// maxEncryptions, the limit the caller's ledger declares, equals the limit
+// recorded for the key.
+//
+// It runs one short Read Committed transaction of its own on one connection
+// and returns a number only after the commit succeeded. On any error —
+// including a commit whose outcome is unknown — the caller must not use
+// slots from this call; the database may have recorded them, and they are
+// then lost.
+//
+// It returns ErrNotGranted when the key is unknown, disabled or exhausted, or
+// when the limits differ. Other errors wrap the driver's error and can
+// contain connection or SQL details.
+func (a *Allocator) Allocate(ctx context.Context, keyID string, maxEncryptions, size uint64) (uint64, error) {
+	if keyID == "" || len(keyID) > maxKeyID {
+		return 0, fmt.Errorf("%w: key ID must be 1 to %d bytes", ErrInvalidArgument, maxKeyID)
+	}
+	if maxEncryptions < 1 || maxEncryptions > maxLimit {
+		return 0, fmt.Errorf("%w: declared limit must be 1 to 2^32", ErrInvalidArgument)
+	}
+	if size < 1 || size > math.MaxInt64 {
+		return 0, fmt.Errorf("%w: size must be 1 to 2^63-1", ErrInvalidArgument)
+	}
+	// Bytes, not text: the driver must not convert the ID to a character
+	// set on its way to the binary column.
+	id := []byte(keyID)
+
+	tx, err := a.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return 0, fmt.Errorf("reseal/mysql: begin: %w", err)
+	}
+	// After a successful Commit this is a no-op.
+	defer func() { _ = tx.Rollback() }()
+
+	var allocated, limit, enabled int64
+	switch err := tx.QueryRowContext(ctx, lockRow, id).Scan(&allocated, &limit, &enabled); {
+	case errors.Is(err, sql.ErrNoRows):
+		return 0, fmt.Errorf("%w: key is unknown", ErrNotGranted)
+	case err != nil:
+		return 0, fmt.Errorf("reseal/mysql: lock: %w", err)
+	}
+	if limit < 1 || limit > maxLimit || allocated < 0 || allocated > limit || (enabled != 0 && enabled != 1) {
+		return 0, errors.New("reseal/mysql: the usage record of the key is out of range")
+	}
+	if enabled != 1 || uint64(limit) != maxEncryptions || allocated == limit {
+		return 0, fmt.Errorf("%w: key is disabled or exhausted, or its limit differs", ErrNotGranted)
+	}
+	granted := min(size, uint64(limit-allocated))
+
+	res, err := tx.ExecContext(ctx, record, int64(granted), id, limit, int64(granted))
+	if err != nil {
+		return 0, fmt.Errorf("reseal/mysql: record: %w", err)
+	}
+	switch n, err := res.RowsAffected(); {
+	case err != nil:
+		return 0, fmt.Errorf("reseal/mysql: record: %w", err)
+	case n != 1:
+		return 0, fmt.Errorf("reseal/mysql: recording changed %d rows, want 1", n)
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("reseal/mysql: commit: %w", err)
+	}
+	return granted, nil
+}

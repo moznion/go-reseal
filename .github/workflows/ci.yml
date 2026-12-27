@@ -111,6 +111,63 @@ jobs:
           go mod tidy
           git diff --exit-code -- go.mod go.sum
 
+  mysql:
+    name: contrib/mysql
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -uroot -ptest"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      # Without a database the tests would be skipped; in CI that is a failure.
+      RESEAL_REQUIRE_MYSQL: "1"
+      RESEAL_TEST_MYSQL_DSN: root:test@tcp(127.0.0.1:3306)/
+    defaults:
+      run:
+        working-directory: contrib/mysql
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache-dependency-path: contrib/mysql/go.sum
+      - name: Format check
+        run: |
+          gofmt -l . | tee /tmp/fmt.out
+          test ! -s /tmp/fmt.out
+      - name: Vet
+        run: go vet ./...
+      - name: staticcheck
+        run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 -checks all ./...
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+      - name: Tests against MySQL with the race detector
+        run: go test -count=1 -race ./...
+      - name: go.mod is tidy
+        run: |
+          go mod tidy
+          git diff --exit-code -- go.mod go.sum
+      # The integration module runs reseal Engines on the MySQL allocator of
+      # this checkout.
+      - name: Integration with the reseal module of this checkout
+        working-directory: contrib/mysql/integration
+        run: |
+          gofmt -l . | tee /tmp/fmt-integration.out
+          test ! -s /tmp/fmt-integration.out
+          go vet ./...
+          go test -count=1 -race ./...
+          go mod tidy
+          git diff --exit-code -- go.mod go.sum
+
   fuzz-smoke:
     name: fuzz (short)
     runs-on: ubuntu-latest
