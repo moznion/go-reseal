@@ -154,13 +154,19 @@ func TestProcessesShareOneFile(t *testing.T) {
 	var mu sync.Mutex
 	total := uint64(0)
 	var wg sync.WaitGroup
-	for p := range 3 {
+	// Every Allocator exists before the first one allocates. Creating
+	// one reads the file, and under the load of the others that read
+	// can outlast the busy timeout.
+	allocators := make([]*sqlite.Allocator, 3)
+	for p := range allocators {
 		db := open(t, path, "rw")
 		db.SetMaxOpenConns(4)
 		if p == 0 {
 			addKey(t, db, "k", limit)
 		}
-		a := newAllocator(t, db, path)
+		allocators[p] = newAllocator(t, db, path)
+	}
+	for p, a := range allocators {
 		for w := range 4 {
 			wg.Add(1)
 			go func() {
