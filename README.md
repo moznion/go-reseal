@@ -579,7 +579,7 @@ both processes, that a value is sealed with the real key whose slot was
 taken, also when the key set switches to the other real key while a
 writer waits, and the rules of the lease. The TLC model checker explores
 every reachable state of a small size (`--backend=tlc`), and a simulation
-covers a larger one. Three variants that drop one rule each must violate a
+covers a larger one. Four variants that drop one rule each must violate a
 property.
 
 `quint verify` runs the Apalache model checker and needs Java; `mise.toml`

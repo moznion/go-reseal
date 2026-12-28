@@ -34,13 +34,15 @@
 //     more values are sealed with a real key than slots of it were taken,
 //   - no value is sealed under a state other than the applied one, under a
 //     state that does not allow encryption, or LEASE or more after the
-//     store was read for the applied state.
+//     refresh that confirmed the applied state began to read the store.
 //
 // With RECHECK = false the writer seals without its last check; with
 // KEEP_SLOT = true a writer that starts over keeps the slot it took for
 // the previous real key; with ATOMIC = false the allocator adds a block to
 // the record it read when the request was sent, so that two processes
-// overwrite each other. Each variant violates one of the properties above.
+// overwrite each other; with FROM_START = false a lease runs from the
+// answer of the store and not from the start of the refresh. Each variant
+// violates one of the properties above.
 module managed {
   const LEASE: int
   const MAX_TIME: int
@@ -50,6 +52,7 @@ module managed {
   const RECHECK: bool
   const KEEP_SLOT: bool
   const ATOMIC: bool
+  const FROM_START: bool
 
   pure val PROCS = Set(1, 2)
   pure val KEYS = Set(1, 2)
@@ -63,7 +66,7 @@ module managed {
   // The Engine of each process.
   var applied: int -> int       // applied Revision; 0 before the first refresh
   var leaseUntil: int -> int
-  var confirmedAt: int -> int   // when the store was read for the applied state
+  var confirmedAt: int -> int   // when the refresh that confirmed the applied state began
   var refreshing: int -> bool
   var refreshStart: int -> int  // 0 while no refresh is in flight
   // The writer of each process.
@@ -202,8 +205,10 @@ module managed {
       refreshing' = refreshing.set(p, false),
       refreshStart' = refreshStart.set(p, 0),
       applied' = if (accept) applied.set(p, revision) else applied,
-      leaseUntil' = if (accept) leaseUntil.set(p, refreshStart.get(p) + LEASE) else leaseUntil,
-      confirmedAt' = if (accept) confirmedAt.set(p, now) else confirmedAt,
+      leaseUntil' = if (accept) leaseUntil.set(p, (if (FROM_START) refreshStart.get(p) else now) + LEASE) else leaseUntil,
+      // The reference for sealedLate is kept apart from leaseUntil: the
+      // store may have changed at any time after the refresh began.
+      confirmedAt' = if (accept) confirmedAt.set(p, refreshStart.get(p)) else confirmedAt,
       now' = now,
       allocated' = allocated,
       keepStore, keepWriter, keepBudget, keepCounts, keepFlags,
@@ -454,8 +459,8 @@ module managed {
   val sealsHaveSlots = not(sealedWithOtherSlot)
 
   // No value is sealed under a state other than the applied one, under one
-  // that does not allow encryption, or LEASE or more after the store was
-  // read for the applied state.
+  // that does not allow encryption, or LEASE or more after the refresh
+  // that confirmed the applied state began to read the store.
   val sealsUseTheAppliedState = not(sealedStale) and not(sealedRevoked) and not(sealedLate)
 
   // Not a property of the system: the checker must find a run that
@@ -474,30 +479,37 @@ module managed {
 // The size a model checker explores in full: every state that two
 // processes, two Revisions, two real keys and a limit of two can reach.
 module managedMVP {
-  import managed(LEASE = 1, MAX_TIME = 2, MAX_REVISION = 2, LIMIT = 2, BLOCK = 1, RECHECK = true, KEEP_SLOT = false, ATOMIC = true).*
+  import managed(LEASE = 1, MAX_TIME = 2, MAX_REVISION = 2, LIMIT = 2, BLOCK = 1, RECHECK = true, KEEP_SLOT = false, ATOMIC = true, FROM_START = true).*
 }
 
 // A larger size for random simulation: longer leases, a roll-back to the
 // first real key, and blocks that do not divide the limit.
 module managedLarge {
-  import managed(LEASE = 2, MAX_TIME = 4, MAX_REVISION = 3, LIMIT = 3, BLOCK = 2, RECHECK = true, KEEP_SLOT = false, ATOMIC = true).*
+  import managed(LEASE = 2, MAX_TIME = 4, MAX_REVISION = 3, LIMIT = 3, BLOCK = 2, RECHECK = true, KEEP_SLOT = false, ATOMIC = true, FROM_START = true).*
 }
 
 // Deliberately broken variant: the writer does not check again before it
 // seals. Expected to violate sealsUseTheAppliedState.
 module managedWithoutRecheck {
-  import managed(LEASE = 1, MAX_TIME = 2, MAX_REVISION = 2, LIMIT = 2, BLOCK = 1, RECHECK = false, KEEP_SLOT = false, ATOMIC = true).*
+  import managed(LEASE = 1, MAX_TIME = 2, MAX_REVISION = 2, LIMIT = 2, BLOCK = 1, RECHECK = false, KEEP_SLOT = false, ATOMIC = true, FROM_START = true).*
 }
 
 // Deliberately broken variant: a writer that starts over with another real
 // key keeps the slot it took for the previous one. Expected to violate
 // sealsHaveSlots.
 module managedKeepsSlot {
-  import managed(LEASE = 1, MAX_TIME = 2, MAX_REVISION = 2, LIMIT = 2, BLOCK = 1, RECHECK = true, KEEP_SLOT = true, ATOMIC = true).*
+  import managed(LEASE = 1, MAX_TIME = 2, MAX_REVISION = 2, LIMIT = 2, BLOCK = 1, RECHECK = true, KEEP_SLOT = true, ATOMIC = true, FROM_START = true).*
 }
 
 // Deliberately broken variant: the allocator adds a block to the record it
 // read when the request was sent. Expected to violate withinRecord.
 module managedLostUpdate {
-  import managed(LEASE = 1, MAX_TIME = 2, MAX_REVISION = 2, LIMIT = 2, BLOCK = 1, RECHECK = true, KEEP_SLOT = false, ATOMIC = false).*
+  import managed(LEASE = 1, MAX_TIME = 2, MAX_REVISION = 2, LIMIT = 2, BLOCK = 1, RECHECK = true, KEEP_SLOT = false, ATOMIC = false, FROM_START = true).*
+}
+
+// Deliberately broken variant: a lease runs from the answer of the store.
+// Expected to violate sealsUseTheAppliedState: a value is sealed LEASE or
+// more after the refresh began.
+module managedLeaseFromAnswer {
+  import managed(LEASE = 1, MAX_TIME = 2, MAX_REVISION = 2, LIMIT = 2, BLOCK = 1, RECHECK = true, KEEP_SLOT = false, ATOMIC = true, FROM_START = false).*
 }

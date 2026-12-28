@@ -323,5 +323,6 @@ jobs:
         run: |
           spec/expect-violation.sh managedWithoutRecheck sealsUseTheAppliedState 'sealed(Stale|Revoked|Late) = TRUE'
           spec/expect-violation.sh managedKeepsSlot sealsHaveSlots 'sealedWithOtherSlot = TRUE'
+          spec/expect-violation.sh managedLeaseFromAnswer sealsUseTheAppliedState 'sealedLate = TRUE'
           spec/expect-violation.sh managedLostUpdate withinRecord 'managed_allocated = '
           spec/expect-violation.sh managedMVP neverSealsWithTheSecondKey 'sealedSecond = TRUE'
