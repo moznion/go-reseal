@@ -1,0 +1,167 @@
+package postgres
+
+import (
+	"context"
+	"database/sql"
+	_ "embed"
+	"errors"
+	"fmt"
+	"strings"
+	"unicode/utf8"
+)
+
+// WrappedKeySchema is the DDL of the table a WrappedKeyStore uses, with the
+// triggers that keep its rows from being changed or deleted. Run it once. A program that keeps its wrapped keys elsewhere
+// does not need it.
+//
+//go:embed wrapped_keys_schema.sql
+var WrappedKeySchema string
+
+// Errors of a WrappedKeyStore, for use with [errors.Is].
+var (
+	// ErrNoWrappedKey reports that no wrapped key is stored for the real
+	// key ID.
+	ErrNoWrappedKey = errors.New("reseal/postgres: no wrapped key")
+	// ErrWrappedKeyExists reports that a wrapped key is stored for the
+	// real key ID already. Add never replaces it.
+	ErrWrappedKeyExists = errors.New("reseal/postgres: the real key ID has a wrapped key")
+	// ErrWrappedKeyChanged reports that the newest wrapped key is not the
+	// one Replace was told to replace, or that none is stored.
+	ErrWrappedKeyChanged = errors.New("reseal/postgres: the stored wrapped key is another one")
+)
+
+// WrappedKeyStore keeps wrapped real keys in PostgreSQL: for each real key
+// ID the form of the key that a key management service encrypted, as
+// contrib/awskms produces it. A wrapped key is the only copy of its real
+// key, so the store only adds rows: wrapping a key again adds its new
+// wrapped key and keeps every earlier one, and no statement changes or
+// deletes a row. It does not interpret the bytes and is safe for concurrent
+// use.
+//
+// The store is one place to keep wrapped keys, not the required one: a
+// provider of real keys takes any function with the signature of Load.
+//
+// A wrapped key is not secret without the service that unwraps it, and the
+// service checks which real key ID it belongs to. Load may therefore read
+// from a replica; a replica that is behind does not have a new key yet.
+//
+// Add and Replace run in a transaction of their own and report success
+// only after its commit. They are as durable as that commit: a database
+// that acknowledges a commit before it is on disk can lose a wrapped key
+// that was reported as stored.
+type WrappedKeyStore struct {
+	db *sql.DB
+}
+
+// NewWrappedKeyStore returns a store that uses the table of
+// [WrappedKeySchema] through db.
+func NewWrappedKeyStore(db *sql.DB) (*WrappedKeyStore, error) {
+	if db == nil {
+		return nil, fmt.Errorf("%w: nil database", ErrInvalidArgument)
+	}
+	return &WrappedKeyStore{db: db}, nil
+}
+
+// Load returns the newest wrapped key of a real key ID. It fails with
+// [ErrNoWrappedKey] when none is stored and with [ErrInvalidArgument] for
+// an ID the table cannot hold; other errors wrap the driver's error.
+func (s *WrappedKeyStore) Load(ctx context.Context, keyID string) ([]byte, error) {
+	if err := checkWrappedKeyID(keyID); err != nil {
+		return nil, err
+	}
+	var wrapped []byte
+	err := s.db.QueryRowContext(ctx, "SELECT wrapped_key FROM encryption_wrapped_keys WHERE key_id = $1 ORDER BY wrapping DESC LIMIT 1", keyID).Scan(&wrapped)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNoWrappedKey
+	}
+	if err != nil {
+		return nil, fmt.Errorf("reseal/postgres: load a wrapped key: %w", err)
+	}
+	return wrapped, nil
+}
+
+// Add stores the wrapped key of a real key ID that has none. It fails with
+// [ErrWrappedKeyExists] when one is stored, whatever its bytes, and leaves
+// that one as it is.
+func (s *WrappedKeyStore) Add(ctx context.Context, keyID string, wrapped []byte) error {
+	if err := checkWrappedKeyID(keyID); err != nil {
+		return err
+	}
+	if err := checkWrappedKey(wrapped); err != nil {
+		return err
+	}
+	return s.insert(ctx, "add a wrapped key", ErrWrappedKeyExists, "INSERT INTO encryption_wrapped_keys (key_id, wrapping, wrapped_key) SELECT $1, 1, $2 WHERE NOT EXISTS (SELECT 1 FROM encryption_wrapped_keys WHERE key_id = $1) ON CONFLICT DO NOTHING", keyID, wrapped)
+}
+
+// Replace adds replacement as the newest wrapped key of the real key ID:
+// the same real key, wrapped again. old is the wrapped key Load returns
+// now; Replace fails with [ErrWrappedKeyChanged] when it is not, and adds
+// nothing then. When two administrators replace at the same time, one of
+// them fails, with that error or with the driver's.
+//
+// The store cannot tell whether both wrap the same real key. Pass only
+// what the key management service returned for old. old stays in the
+// table: when replacement turns out not to unwrap, the administrator adds
+// old again as the newest one with plain SQL.
+func (s *WrappedKeyStore) Replace(ctx context.Context, keyID string, old, replacement []byte) error {
+	if err := checkWrappedKeyID(keyID); err != nil {
+		return err
+	}
+	if err := checkWrappedKey(old); err != nil {
+		return err
+	}
+	if err := checkWrappedKey(replacement); err != nil {
+		return err
+	}
+	if string(old) == string(replacement) {
+		return fmt.Errorf("%w: the replacement is the wrapped key it replaces", ErrInvalidArgument)
+	}
+	return s.insert(ctx, "replace a wrapped key", ErrWrappedKeyChanged, "INSERT INTO encryption_wrapped_keys (key_id, wrapping, wrapped_key) SELECT l.key_id, l.wrapping + 1, $3 FROM encryption_wrapped_keys AS l WHERE l.key_id = $1 AND l.wrapped_key = $2 AND NOT EXISTS (SELECT 1 FROM encryption_wrapped_keys AS n WHERE n.key_id = l.key_id AND n.wrapping > l.wrapping) ON CONFLICT DO NOTHING", keyID, old, replacement)
+}
+
+// insert runs one INSERT in a transaction of its own and reports success
+// only after the commit: a wrapped key that was reported as stored is not
+// left in a transaction that can still be rolled back. When the statement
+// adds no row, nothing is committed and insert returns none.
+func (s *WrappedKeyStore) insert(ctx context.Context, what string, none error, query string, args ...any) error {
+	// One connection for the whole transaction. PostgreSQL has no level
+	// that reads uncommitted rows, so the connection needs no check.
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("reseal/postgres: %s: %w", what, err)
+	}
+	defer func() { _ = conn.Close() }()
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("reseal/postgres: %s: %w", what, err)
+	}
+	// After a commit this does nothing.
+	defer func() { _ = tx.Rollback() }()
+	result, err := tx.ExecContext(ctx, query, args...)
+	if err != nil {
+		return fmt.Errorf("reseal/postgres: %s: %w", what, err)
+	}
+	if n, err := result.RowsAffected(); err != nil {
+		return fmt.Errorf("reseal/postgres: %s: %w", what, err)
+	} else if n != 1 {
+		return none
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("reseal/postgres: %s: %w", what, err)
+	}
+	return nil
+}
+
+func checkWrappedKeyID(keyID string) error {
+	if keyID == "" || !utf8.ValidString(keyID) || strings.ContainsRune(keyID, 0) {
+		return fmt.Errorf("%w: a real key ID must be non-empty UTF-8 without NUL", ErrInvalidArgument)
+	}
+	return nil
+}
+
+func checkWrappedKey(wrapped []byte) error {
+	if len(wrapped) == 0 {
+		return fmt.Errorf("%w: a wrapped key must have 1 byte or more", ErrInvalidArgument)
+	}
+	return nil
+}
