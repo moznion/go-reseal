@@ -1401,3 +1401,73 @@ func TestEngineWithUsageBudget(t *testing.T) {
 			budget.Remaining("k1"), budget.Remaining("k2"), a.Allocated("k1"), a.Allocated("k2"))
 	}
 }
+
+// A real key has one limit. Key sets that declare different limits for the
+// same real key are not confirmed, at the start and later, also when the
+// other key set is one the store left out of its answer.
+func TestOneLimitPerRealKey(t *testing.T) {
+	audit := reseal.Scope{ID: "log.actor.v1", KeyName: "audit"}
+	shared := func(revision uint64, limit uint64) managed.KeySetState {
+		r := row("audit", "k1", 1, true)
+		r.MaxEncryptions = limit
+		return state("audit", revision, r)
+	}
+	pii := func(revision uint64, limit uint64) managed.KeySetState {
+		r := row("pii", "k1", 1, true)
+		r.MaxEncryptions = limit
+		return state("pii", revision, r)
+	}
+
+	_, err := managed.NewEngine(ctx, managed.EngineConfig{
+		Store: newStore(piiV1(), shared(1, 500)), Keys: engineKeys, Consume: newCounter(nil).Consume,
+		KeyNames: []string{"pii", "audit"}, LeaseDuration: lease, LoadTimeout: loadTimeout,
+	})
+	wantIs(t, err, managed.ErrStoreUnavailable)
+
+	// A row without a limit declares nothing.
+	f := newEngine(t, newStore(piiV1(), state("audit", 1, retired("audit", "k1", 1), row("audit", "audit1", 2, true))), "pii", "audit")
+	mustEncrypt(t, f.e, email, "v")
+	mustEncrypt(t, f.e, audit, "v")
+
+	f = newEngine(t, newStore(piiV1(), shared(1, 1000)), "pii", "audit")
+	mustEncrypt(t, f.e, email, "v")
+	mustEncrypt(t, f.e, audit, "v")
+	before, _ := f.e.Status("pii")
+
+	// One key set changes the limit: neither is confirmed, and nothing is
+	// applied or extended.
+	f.clock.Advance(lease / 2)
+	f.store.put(shared(2, 500))
+	wantIs(t, f.e.Refresh(ctx), managed.ErrStoreUnavailable)
+	for _, name := range []string{"pii", "audit"} {
+		got, _ := f.e.Status(name)
+		if got.Revision != 1 || !got.LeaseUntil.Equal(before.LeaseUntil) || got.Conflict {
+			t.Fatalf("%s: %+v", name, got)
+		}
+	}
+
+	// The other key set is left out of the answer: its applied state
+	// still disputes the limit.
+	f.store.set(func(s *fakeStore) { s.omit = map[string]bool{"pii": true} })
+	wantIs(t, f.e.Refresh(ctx), managed.ErrStoreUnavailable)
+	if got, _ := f.e.Status("audit"); got.Revision != 1 {
+		t.Fatalf("audit: %+v", got)
+	}
+	f.store.set(func(s *fakeStore) { s.omit = nil })
+
+	// Without a confirmation the leases run out.
+	f.clock.Advance(lease / 2)
+	_, err = f.e.Encrypt(ctx, email, []byte("v"))
+	wantIs(t, err, managed.ErrLeaseExpired)
+	_, err = f.e.Encrypt(ctx, audit, []byte("v"))
+	wantIs(t, err, managed.ErrLeaseExpired)
+
+	// Both declare the new limit: confirmed again.
+	f.store.put(pii(2, 500))
+	refresh(t, f.e)
+	for _, name := range []string{"pii", "audit"} {
+		if got, _ := f.e.Status(name); got.Revision != 2 {
+			t.Fatalf("%s: %+v", name, got)
+		}
+	}
+}

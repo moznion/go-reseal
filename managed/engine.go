@@ -35,13 +35,17 @@ type KeySetState struct {
 	// change of the rows below — a switch of the current generation, a
 	// change of a permission, a revocation, a roll-back — and never lets it
 	// go back, also across restarts and restores. The first Revision is at
-	// least 1.
+	// least 1. A Revision leaves room for those that follow: after the
+	// highest value a uint64 holds, the state of the key set cannot
+	// change any more.
 	Revision uint64
 	// Versions are the generations of the key set, under the rules of
 	// reseal.NewStatic: at most one row sets CanEncrypt and is the current
 	// generation; a set without one is read-only. A later Revision contains
 	// every generation of the earlier ones, each with the same KeyID; a
-	// retired generation stays as a row without permissions.
+	// retired generation stays as a row without permissions. A real key
+	// has one limit: rows of the same KeyID in different key sets declare
+	// the same MaxEncryptions, unless it is 0.
 	Versions []reseal.KeyMetadata
 	// Lease, when positive, shortens the lease of this state below
 	// EngineConfig.LeaseDuration. It never lengthens it.
@@ -105,8 +109,9 @@ type KeyNotifier interface {
 	// because changes made before that moment were not announced. It
 	// returns when ctx has ended or when it lost its subscription; the
 	// Engine then calls it again, after a wait that grows from 100 ms to
-	// at most the poll interval while it keeps failing before it has
-	// subscribed. The Engine does not read the returned error.
+	// at most the poll interval. The wait starts from 100 ms again after
+	// a Listen that subscribed and held for a poll interval. The Engine
+	// does not read the returned error.
 	//
 	// changed never blocks and may be called from any goroutine, also
 	// after Listen has returned.
@@ -142,6 +147,8 @@ type KeyNotifier interface {
 // together, and notifications that arrive during it lead to one Refresh.
 // A notification never puts a Refresh off: the delay ends at the latest
 // when the wait that was planned before the notification would have ended.
+// After a failed Refresh, notifications do not bring the next one forward:
+// it starts when the back-off ends.
 //
 // All methods are safe for concurrent use.
 type Engine struct {
@@ -272,13 +279,16 @@ func (e *Engine) notify() {
 }
 
 // listen keeps the Notifier subscribed until Close. A Listen that returns
-// is called again after a back-off; the back-off starts over once a Listen
-// has reported a notification, which it does when it has subscribed.
+// is called again after a back-off. The back-off starts over once a Listen
+// has reported a notification, which it does when it has subscribed, and
+// has then held for a poll interval: a subscription that is lost again and
+// again right after it began would otherwise cause a Load each time.
 func (e *Engine) listen() {
 	defer e.polling.Done()
 	failures := 0
 	for {
-		if e.listenOnce() {
+		start := e.now()
+		if e.listenOnce() && e.now().Sub(start) >= e.cfg.PollInterval {
 			failures = 0
 		}
 		// Checked on its own: a wait that ends together with Close may
@@ -346,7 +356,14 @@ func (e *Engine) poll() {
 			// it off: the delay ends with the planned wait at the
 			// latest. Notifications that arrive during the delay are
 			// answered by the Refresh that follows it.
-			if delay := min(notifyDelay(), deadline.Sub(e.now())); delay > 0 && !e.wait(e.ctx, delay) {
+			delay := min(notifyDelay(), deadline.Sub(e.now()))
+			if failures > 0 {
+				// The store is failing: a notification does not cut the
+				// back-off short, or a stream of them would keep up the
+				// load that the back-off is there to take away.
+				delay = deadline.Sub(e.now())
+			}
+			if delay > 0 && !e.wait(e.ctx, delay) {
 				return
 			}
 			select {
@@ -463,6 +480,9 @@ func (e *Engine) Close() error {
 //   - the same Revision with the same content extends the lease;
 //   - a Revision below the highest one seen, an invalid state and a missing
 //     key set change nothing and extend nothing;
+//   - neither does a state with a real key for which the key sets declare
+//     different limits, in this answer or in the state of a key set the
+//     answer left out;
 //   - a state that contradicts the applied one — the same Revision with
 //     other content, or a higher Revision in which a generation the Engine
 //     knows is missing or names another real key — is not applied and stops
@@ -530,13 +550,25 @@ func (e *Engine) refresh(ctx context.Context) (renewed bool, err error) {
 	for _, st := range states {
 		seen[st.KeyName]++
 	}
-	confirmed := 0
+	answered := make(map[*keySet]*setState, len(states))
 	for i := range states {
 		set := e.sets[states[i].KeyName]
 		if set == nil || seen[states[i].KeyName] != 1 {
 			continue
 		}
-		if set.apply(&states[i], start, e.now, e.cfg.LeaseDuration) {
+		if next, ok := validate(&states[i]); ok {
+			answered[set] = next
+		}
+	}
+	disputed := e.disputedKeys(answered)
+	confirmed := 0
+	for set, next := range answered {
+		// A state that names a real key whose limit is in dispute is not
+		// confirmed: which limit is right is unknown.
+		if next.names(disputed) {
+			continue
+		}
+		if set.apply(next, start, e.now, e.cfg.LeaseDuration) {
 			confirmed++
 		}
 	}
@@ -544,6 +576,49 @@ func (e *Engine) refresh(ctx context.Context) (renewed bool, err error) {
 		return confirmed > 0, fmt.Errorf("%w: %d of %d key sets confirmed", ErrStoreUnavailable, confirmed, len(e.sets))
 	}
 	return true, nil
+}
+
+// disputedKeys returns the real keys for which the key sets declare more
+// than one limit, as reseal.NewStatic refuses them in one ledger. It reads
+// the answered state of a key set, or the applied one where the store
+// answered nothing valid. Rows without a limit declare nothing.
+func (e *Engine) disputedKeys(answered map[*keySet]*setState) map[string]struct{} {
+	declared := make(map[string]uint64)
+	var disputed map[string]struct{}
+	for _, set := range e.sets {
+		st := answered[set]
+		if st == nil {
+			set.mu.RLock()
+			st = set.state
+			set.mu.RUnlock()
+		}
+		if st == nil {
+			continue
+		}
+		for _, meta := range st.versions {
+			if meta.MaxEncryptions == 0 {
+				continue
+			}
+			if other, ok := declared[meta.KeyID]; ok && other != meta.MaxEncryptions {
+				if disputed == nil {
+					disputed = make(map[string]struct{})
+				}
+				disputed[meta.KeyID] = struct{}{}
+			}
+			declared[meta.KeyID] = meta.MaxEncryptions
+		}
+	}
+	return disputed
+}
+
+// names reports whether st has a generation of one of the real keys.
+func (st *setState) names(keyIDs map[string]struct{}) bool {
+	for _, meta := range st.versions {
+		if _, ok := keyIDs[meta.KeyID]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 // load calls the store once. It reports false when the store failed,
@@ -568,14 +643,11 @@ func (e *Engine) load(ctx context.Context) (states []KeySetState, ok bool) {
 	return states, true
 }
 
-// apply handles one state read by a Load that started at start. It reports
-// whether the state confirmed the key set. It reads now once it holds the
-// lock, so that time spent waiting for the lock counts against the lease.
-func (s *keySet) apply(in *KeySetState, start time.Time, now func() time.Time, leaseDuration time.Duration) bool {
-	next, ok := validate(in)
-	if !ok {
-		return false
-	}
+// apply handles one validated state read by a Load that started at start.
+// It reports whether the state confirmed the key set. It reads now once it
+// holds the lock, so that time spent waiting for the lock counts against
+// the lease.
+func (s *keySet) apply(next *setState, start time.Time, now func() time.Time, leaseDuration time.Duration) bool {
 	lease := leaseDuration
 	if next.lease > 0 && next.lease < lease {
 		lease = next.lease

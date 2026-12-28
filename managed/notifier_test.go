@@ -183,14 +183,26 @@ func TestNotificationGrantsNothing(t *testing.T) {
 	timer.next(t)
 	before, _ := f.e.Status("pii")
 	f.store.set(func(s *fakeStore) { s.fail = errors.New("down") })
+	var planned time.Duration
 	for i := range 20 {
 		n.notify(t)
-		if d := timer.next(t); !isNotifyDelay(d) {
+		// The first notification finds no failure and is answered after
+		// the short delay. The later ones arrive during the back-off of
+		// a failed Refresh and do not cut it short: the poller waits for
+		// all of what it had planned.
+		switch d := timer.next(t); {
+		case i == 0 && !isNotifyDelay(d):
 			t.Fatalf("round %d: delay of %v", i, d)
+		case i > 0 && d != planned:
+			t.Fatalf("round %d: wait of %v after a notification, the back-off was %v", i, d, planned)
 		}
 		f.clock.Advance(lease / 20)
-		if d := timer.tick(t); d > poll {
-			t.Fatalf("round %d: wait of %v after a failed refresh", i, d)
+		planned = timer.tick(t)
+		if planned > poll {
+			t.Fatalf("round %d: wait of %v after a failed refresh", i, planned)
+		}
+		if got := f.store.Calls(); got != i+2 {
+			t.Fatalf("round %d: %d store calls", i, got)
 		}
 		got, _ := f.e.Status("pii")
 		if got.Revision != before.Revision || !got.LeaseUntil.Equal(before.LeaseUntil) {
@@ -281,6 +293,7 @@ func TestPollingContinuesWithoutNotifications(t *testing.T) {
 // delivered a notification.
 func TestListenIsCalledAgain(t *testing.T) {
 	n := newNotifier()
+	clock := newClock()
 	n.behave = func(ctx context.Context, call int, changed func()) error {
 		switch call {
 		case 1, 2, 3:
@@ -289,7 +302,8 @@ func TestListenIsCalledAgain(t *testing.T) {
 			panic("boom")
 		case 5:
 			changed() // subscribed
-			return errors.New("connection lost")
+			clock.Advance(poll)
+			return errors.New("connection lost after a poll interval")
 		case 6:
 			return errors.New("no connection")
 		}
@@ -300,7 +314,6 @@ func TestListenIsCalledAgain(t *testing.T) {
 		mu    sync.Mutex
 		waits []time.Duration
 	)
-	clock := newClock()
 	store := newStore(piiV1())
 	wait := func(ctx context.Context, d time.Duration) bool {
 		if d >= poll*9/10 {
@@ -322,10 +335,11 @@ func TestListenIsCalledAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = e.Close() }()
-	// Seven waits: six of the listener, and the poller's delay after the
-	// notification of the fifth call.
+	// Six waits of the listener. The poller does not wait after the
+	// notification of the fifth call: the poll interval that passed
+	// during that call made its Refresh due.
 	deadline := time.Now().Add(10 * time.Second)
-	for n.listens() < 7 || len(waitsOf(&mu, &waits)) < 7 {
+	for n.listens() < 7 || len(waitsOf(&mu, &waits)) < 6 || store.Calls() < 2 {
 		if time.Now().After(deadline) {
 			t.Fatalf("%d calls of Listen, waits %v", n.listens(), waitsOf(&mu, &waits))
 		}
@@ -333,18 +347,17 @@ func TestListenIsCalledAgain(t *testing.T) {
 	}
 	time.Sleep(20 * time.Millisecond)
 	got := waitsOf(&mu, &waits)
-	if len(got) != 7 {
+	if len(got) != 6 {
 		t.Fatalf("waits %v", got)
 	}
 	if store.Calls() != 2 {
 		t.Fatalf("%d store calls, want the initial one and one for the notification", store.Calls())
 	}
 	// The listener waits between half and all of 100, 200, 400 and 800 ms,
-	// then from the start again, because the fifth call had subscribed:
-	// 100 and 200 ms. The poller's delay of 50 to 100 ms falls somewhere
-	// among the last three.
-	slices.Sort(got[4:])
-	for i, limit := range []time.Duration{100, 200, 400, 800, 100, 100, 200} {
+	// then from the start again, because the fifth call had subscribed
+	// and held for a poll interval:
+	// 100 and 200 ms.
+	for i, limit := range []time.Duration{100, 200, 400, 800, 100, 200} {
 		limit *= time.Millisecond
 		if got[i] < limit/2 || got[i] > limit {
 			t.Errorf("wait %d of %v, want %v to %v (all: %v)", i, got[i], limit/2, limit, got)
@@ -356,6 +369,57 @@ func waitsOf(mu *sync.Mutex, waits *[]time.Duration) []time.Duration {
 	mu.Lock()
 	defer mu.Unlock()
 	return append([]time.Duration(nil), *waits...)
+}
+
+// A subscription that is lost right after it began, again and again, does
+// not start the back-off over: every Listen notifies once, so the Engine
+// would otherwise call its store about ten times a second.
+func TestFlappingListenBacksOff(t *testing.T) {
+	const flaps = 8
+	n := newNotifier()
+	n.behave = func(ctx context.Context, call int, changed func()) error {
+		if call <= flaps {
+			changed()
+			return errors.New("connection lost")
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	var (
+		mu    sync.Mutex
+		waits []time.Duration
+	)
+	wait := func(ctx context.Context, d time.Duration) bool {
+		if d >= poll*9/10 {
+			<-ctx.Done()
+			return false
+		}
+		mu.Lock()
+		waits = append(waits, d)
+		mu.Unlock()
+		return ctx.Err() == nil
+	}
+	e, err := managed.NewEngineWithTimer(ctx, managed.EngineConfig{
+		Store: newStore(piiV1()), Keys: engineKeys, Consume: newCounter(nil).Consume, KeyNames: []string{"pii"},
+		LeaseDuration: lease, LoadTimeout: loadTimeout, PollInterval: poll, Notifier: n,
+	}, newClock().Now, wait)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = e.Close() }()
+	deadline := time.Now().Add(10 * time.Second)
+	for n.listens() <= flaps {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d calls of Listen, waits %v", n.listens(), waitsOf(&mu, &waits))
+		}
+		time.Sleep(time.Millisecond)
+	}
+	// The poller's delays are at most 100 ms. The listener's waits grow:
+	// the eighth is between 6.4 and 12.8 s.
+	got := waitsOf(&mu, &waits)
+	if longest := slices.Max(got); longest < 6400*time.Millisecond {
+		t.Fatalf("the longest wait is %v: %v", longest, got)
+	}
 }
 
 // The wait before the next Listen never exceeds the poll interval.
