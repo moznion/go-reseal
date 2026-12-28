@@ -384,9 +384,9 @@ store, with these differences:
 
 - `expires_at` is an integer: microseconds since 1970-01-01 00:00:00 UTC.
 - The triggers do not depend on `foreign_keys` or `recursive_triggers` of
-  the administrator's connection. A key set is inserted once, and an
-  `INSERT OR REPLACE` that would give a generation another real key is
-  refused.
+  the administrator's connection. A key set is inserted once, and a
+  statement with `OR REPLACE` that would give a generation another real key
+  or delete the current generation is refused.
 - When instances with files of their own use the same real key, keep the
   key sets and the usage record in a shared database instead.
 

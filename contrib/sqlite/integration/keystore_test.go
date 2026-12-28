@@ -318,6 +318,8 @@ func TestSchemaRefuses(t *testing.T) {
 			"generation ignored with another key":      "INSERT OR IGNORE INTO encryption_key_versions (key_name, version, key_id) VALUES ('pii', 1, 'k9')",
 			"generation of an unknown key set":         "INSERT INTO encryption_key_versions (key_name, version, key_id) VALUES ('nope', 1, 'k1')",
 			"generation moved by update or replace":    "UPDATE OR REPLACE encryption_key_versions SET version = 2 WHERE key_name = 'pii' AND version = 1",
+			"current generation replaced by a new one": "INSERT OR REPLACE INTO encryption_key_versions (key_name, version, key_id, can_encrypt, expires_at, max_encryptions) VALUES ('pii', 8, 'k8', 1, 1, 10)",
+			"current generation replaced by an update": "UPDATE OR REPLACE encryption_key_versions SET can_encrypt = 1, expires_at = 1, max_encryptions = 10 WHERE key_name = 'pii' AND version <> (SELECT version FROM encryption_key_versions WHERE key_name = 'pii' AND can_encrypt = 1)",
 			"deleted generation":                       "DELETE FROM encryption_key_versions WHERE key_name = 'pii' AND version = 1",
 			"deleted key set":                          "DELETE FROM encryption_key_sets WHERE key_name = 'empty'",
 			"revision going back by update or replace": "UPDATE OR REPLACE encryption_key_sets SET revision = 1 WHERE key_name = 'pii'",
@@ -582,4 +584,88 @@ type noKeys struct{}
 
 func (noKeys) Resolve(context.Context, string) ([32]byte, error) {
 	return [32]byte{}, errors.New("unused")
+}
+
+// A statement with OR REPLACE deletes the rows it conflicts with. No such
+// statement removes the current generation, whatever the settings of the
+// connection.
+func TestReplaceDoesNotDeleteTheCurrentGeneration(t *testing.T) {
+	const addCurrent = "INTO encryption_key_versions (key_name, version, key_id, can_encrypt, expires_at, max_encryptions) VALUES ('pii', 9, 'k9', 1, 1, 10)"
+	for _, pragma := range []string{"PRAGMA recursive_triggers = OFF", "PRAGMA recursive_triggers = ON"} {
+		db := openKeyDB(t)
+		db.SetMaxOpenConns(1)
+		s := newKeyStore(t, db)
+		exec(t, db, pragma)
+		exec(t, db, "INSERT INTO encryption_key_sets (key_name) VALUES ('pii')")
+		exec(t, db, "INSERT INTO encryption_key_versions (key_name, version, key_id, can_encrypt, expires_at, max_encryptions) VALUES ('pii', 1, 'k1', 1, 1, 10)")
+		exec(t, db, "INSERT INTO encryption_key_versions (key_name, version, key_id) VALUES ('pii', 2, 'k2')")
+		before := one(t, s, "pii")
+		for _, stmt := range []string{
+			"INSERT OR REPLACE " + addCurrent,
+			"REPLACE " + addCurrent,
+			"INSERT " + addCurrent,
+			"UPDATE OR REPLACE encryption_key_versions SET can_encrypt = 1, expires_at = 1, max_encryptions = 10 WHERE key_name = 'pii' AND version = 2",
+			"UPDATE encryption_key_versions SET can_encrypt = 1, expires_at = 1, max_encryptions = 10 WHERE key_name = 'pii' AND version = 2",
+		} {
+			if _, err := db.Exec(stmt); err == nil {
+				t.Errorf("%s: the database accepted %s", pragma, stmt)
+			}
+			if got := one(t, s, "pii"); !sameStates([]managed.KeySetState{got}, []managed.KeySetState{before}) {
+				t.Fatalf("%s: after %s: %+v, was %+v", pragma, stmt, got, before)
+			}
+		}
+		// The current generation itself can be written again, with the
+		// same real key. With recursive_triggers the DELETE trigger
+		// refuses the replacement.
+		_, err := db.Exec("INSERT OR REPLACE INTO encryption_key_versions (key_name, version, key_id, can_encrypt, expires_at, max_encryptions) VALUES ('pii', 1, 'k1', 1, 1, 12)")
+		got := one(t, s, "pii")
+		if strings.HasSuffix(pragma, "OFF") {
+			if err != nil || len(got.Versions) != 2 || !got.Versions[0].CanEncrypt || got.Versions[0].MaxEncryptions != 12 || got.Revision <= before.Revision {
+				t.Fatalf("%s: the current generation written again: %v, %+v", pragma, err, got)
+			}
+		} else if err == nil || !sameStates([]managed.KeySetState{got}, []managed.KeySetState{before}) {
+			t.Fatalf("%s: the current generation written again: %v, %+v", pragma, err, got)
+		}
+
+		// The switch itself still works: the old generation first.
+		tx, err := db.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, stmt := range []string{
+			"UPDATE encryption_key_versions SET can_encrypt = 0 WHERE key_name = 'pii' AND version = 1",
+			"UPDATE encryption_key_versions SET can_encrypt = 1, expires_at = 1, max_encryptions = 10 WHERE key_name = 'pii' AND version = 2",
+		} {
+			if _, err := tx.Exec(stmt); err != nil {
+				t.Fatalf("%s: %s: %v", pragma, stmt, err)
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		// A change of the current generation that keeps it the current one.
+		exec(t, db, "UPDATE encryption_key_versions SET max_encryptions = 11 WHERE key_name = 'pii' AND version = 2")
+		got = one(t, s, "pii")
+		if len(got.Versions) != 2 || got.Versions[0].CanEncrypt || !got.Versions[1].CanEncrypt || got.Versions[1].MaxEncryptions != 11 {
+			t.Fatalf("%s: after the switch: %+v", pragma, got)
+		}
+	}
+}
+
+// Temporary tables with the names of the key set tables do not stand in
+// for them.
+func TestTemporaryTablesDoNotShadowTheKeySets(t *testing.T) {
+	db := openKeyDB(t)
+	db.SetMaxOpenConns(1)
+	s := newKeyStore(t, db)
+	exec(t, db, "INSERT INTO encryption_key_sets (key_name) VALUES ('pii')")
+	exec(t, db, "INSERT INTO encryption_key_versions (key_name, version, key_id) VALUES ('pii', 1, 'k1')")
+	before := one(t, s, "pii")
+	exec(t, db, "CREATE TEMP TABLE encryption_key_sets (key_name TEXT, revision INTEGER, lease_seconds INTEGER)")
+	exec(t, db, "CREATE TEMP TABLE encryption_key_versions (key_name TEXT, version INTEGER, key_id TEXT, can_encrypt INTEGER, can_decrypt INTEGER, expires_at INTEGER, max_encryptions INTEGER)")
+	exec(t, db, "INSERT INTO temp.encryption_key_sets VALUES ('pii', 99, NULL), ('other', 1, NULL)")
+	exec(t, db, "INSERT INTO temp.encryption_key_versions VALUES ('pii', 7, 'k7', 0, 1, NULL, NULL)")
+	if got := load(t, s, "pii", "other"); !sameStates(got, []managed.KeySetState{before}) {
+		t.Fatalf("got %+v, want %+v", got, before)
+	}
 }

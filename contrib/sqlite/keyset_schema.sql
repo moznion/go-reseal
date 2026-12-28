@@ -13,9 +13,12 @@
 --     deleted. To retire a generation, clear its permissions.
 --
 -- They do not depend on the settings of the administrator's connection:
--- neither on foreign_keys nor on recursive_triggers. A row is therefore
--- inserted once; an INSERT OR REPLACE that would put another row in the
--- place of a key set, or give a generation another real key, is refused.
+-- neither on foreign_keys nor on recursive_triggers. A statement with OR
+-- REPLACE deletes the rows it conflicts with, and without
+-- recursive_triggers no DELETE trigger sees that. The triggers therefore
+-- refuse, before the row is written, every INSERT and UPDATE that would
+-- conflict with another row: a key set that exists, another real key for a
+-- generation, and a second current generation.
 --
 -- To change a key set only if nobody else changed it, start the transaction
 -- with
@@ -91,12 +94,20 @@ BEGIN
     WHERE EXISTS (SELECT 1 FROM encryption_key_versions
                   WHERE key_name = NEW.key_name
                     AND ((version = NEW.version AND key_id <> NEW.key_id) OR (key_id = NEW.key_id AND version <> NEW.version)));
+    SELECT RAISE(ABORT, 'reseal: the key set has another current generation; clear its can_encrypt first')
+    WHERE NEW.can_encrypt = 1
+      AND EXISTS (SELECT 1 FROM encryption_key_versions
+                  WHERE key_name = NEW.key_name AND can_encrypt = 1 AND version <> NEW.version);
 END
 -- statement
 CREATE TRIGGER encryption_key_versions_guard_update BEFORE UPDATE ON encryption_key_versions
 BEGIN
     SELECT RAISE(ABORT, 'reseal: the key set, the number and the real key of a generation cannot change')
     WHERE NEW.key_name <> OLD.key_name OR NEW.version <> OLD.version OR NEW.key_id <> OLD.key_id;
+    SELECT RAISE(ABORT, 'reseal: the key set has another current generation; clear its can_encrypt first')
+    WHERE NEW.can_encrypt = 1
+      AND EXISTS (SELECT 1 FROM encryption_key_versions
+                  WHERE key_name = NEW.key_name AND can_encrypt = 1 AND version <> NEW.version);
 END
 -- statement
 CREATE TRIGGER encryption_key_versions_guard_delete BEFORE DELETE ON encryption_key_versions

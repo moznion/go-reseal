@@ -35,12 +35,13 @@ func statements(file string) []string {
 // loadKeySets reads the named key sets with their generations in one
 // statement, and so in one snapshot; %s is the list of placeholders. A key
 // set without generations yields one row with NULL in the generation's
-// columns.
+// columns. The tables are named in main, so that temporary tables of the
+// same names on the connection do not stand in for them.
 const loadKeySets = `
 SELECT s.key_name, s.revision, s.lease_seconds,
        v.version, v.key_id, v.can_encrypt, v.can_decrypt, v.expires_at, v.max_encryptions
-FROM encryption_key_sets AS s
-LEFT JOIN encryption_key_versions AS v ON v.key_name = s.key_name
+FROM main.encryption_key_sets AS s
+LEFT JOIN main.encryption_key_versions AS v ON v.key_name = s.key_name
 WHERE s.key_name IN (%s)
 ORDER BY s.key_name, v.version`
 
