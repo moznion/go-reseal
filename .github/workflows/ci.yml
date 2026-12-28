@@ -246,6 +246,9 @@ jobs:
         env:
           RESEAL_TEST_KMS_ENDPOINT: http://127.0.0.1:4566
         run: |
+          # Without pipefail the step would end with the status of tee,
+          # and a failing test would pass.
+          set -o pipefail
           go test -count=1 -race -v ./... | tee "$RUNNER_TEMP/awskms.out"
           # A test that was skipped must not pass for a test that ran.
           grep -q -e '--- PASS: TestKMSEndpoint ' "$RUNNER_TEMP/awskms.out"

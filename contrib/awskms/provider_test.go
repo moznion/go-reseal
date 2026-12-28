@@ -970,6 +970,30 @@ func TestPurgeCoversARequestInFlight(t *testing.T) {
 	}
 }
 
+// A failure that ended before a purge does not hold back the Resolve after
+// it: that one asks KMS, at the same instant.
+func TestPurgeEndsTheFailureHold(t *testing.T) {
+	x := newFixture(t, nil, "k1")
+	ctx := context.Background()
+	x.kms.fail = errors.New("ThrottlingException")
+	key, err := x.p.Resolve(ctx, "k1")
+	unavailable(t, "the failing request", key, err)
+	x.kms.set(func() { x.kms.fail = nil })
+	// The clock stands still: the hold is in effect.
+	key, err = x.p.Resolve(ctx, "k1")
+	unavailable(t, "during the hold", key, err)
+	if x.kms.calls() != 1 {
+		t.Fatalf("%d requests during the hold", x.kms.calls())
+	}
+	x.p.Purge()
+	if key, err := x.p.Resolve(ctx, "k1"); err != nil || key != x.key("k1") {
+		t.Fatalf("after the purge: %v", err)
+	}
+	if x.kms.calls() != 2 {
+		t.Fatalf("%d requests, want the failed one and one after the purge", x.kms.calls())
+	}
+}
+
 // A Resolve that begins after a purge does not take the result of a request
 // from before it, key or failure: it waits until that request is over and
 // asks KMS itself. What it obtains stays in the cache.

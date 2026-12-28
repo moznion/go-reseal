@@ -421,8 +421,9 @@ func (p *Provider) within(now time.Time, e *entry) bool {
 	return now.Before(e.until) && p.wall(now).Before(e.untilWall)
 }
 
-// Purge erases the keys in the Provider's cache; a Resolve that begins after
-// Purge returned asks KMS again. A request that is in flight is not stopped:
+// Purge erases the keys in the Provider's cache and ends the hold of an
+// earlier failure; a Resolve that begins after Purge returned asks KMS
+// again. A request that is in flight is not stopped:
 // the callers that were already waiting for it still receive its key, but
 // the cache does not keep it, and a Resolve that begins after the purge
 // waits until that request is over and then makes its own. Keys that
@@ -437,6 +438,9 @@ func (p *Provider) Purge() {
 	for _, e := range p.entries {
 		clear(e.key[:])
 		e.hasKey = false
+		// Nor does a failure from before the purge hold back the
+		// request after it.
+		e.failedAt = time.Time{}
 	}
 }
 
