@@ -669,3 +669,50 @@ func TestTemporaryTablesDoNotShadowTheKeySets(t *testing.T) {
 		t.Fatalf("got %+v, want %+v", got, before)
 	}
 }
+
+// The tables have no rowid. With one, a statement with OR REPLACE that
+// names the rowid of another row deletes that row, of whatever key set,
+// without a DELETE trigger and without a new revision.
+func TestNoRowIDToConflictOn(t *testing.T) {
+	for _, pragma := range []string{"PRAGMA recursive_triggers = OFF", "PRAGMA recursive_triggers = ON"} {
+		db := openKeyDB(t)
+		db.SetMaxOpenConns(1)
+		s := newKeyStore(t, db)
+		exec(t, db, pragma)
+		exec(t, db, "INSERT INTO encryption_key_sets (key_name) VALUES ('pii'), ('other')")
+		exec(t, db, "INSERT INTO encryption_key_versions (key_name, version, key_id) VALUES ('pii', 1, 'k1')")
+		before := load(t, s, "pii", "other")
+		if len(before) != 2 || len(before[1].Versions) != 1 {
+			t.Fatalf("%s: %+v", pragma, before)
+		}
+		for _, table := range []string{"encryption_key_sets", "encryption_key_versions"} {
+			var id int64
+			for _, column := range []string{"rowid", "oid", "_rowid_"} {
+				if err := db.QueryRow("SELECT " + column + " FROM " + table + " LIMIT 1").Scan(&id); err == nil {
+					t.Errorf("%s: %s has a %s", pragma, table, column)
+				}
+			}
+		}
+		for _, stmt := range []string{
+			"INSERT OR REPLACE INTO encryption_key_versions (rowid, key_name, version, key_id) VALUES (1, 'other', 2, 'k2')",
+			"INSERT OR REPLACE INTO encryption_key_versions (oid, key_name, version, key_id) VALUES (1, 'other', 2, 'k2')",
+			"UPDATE OR REPLACE encryption_key_versions SET rowid = 1 WHERE key_name = 'pii'",
+			"INSERT OR REPLACE INTO encryption_key_sets (rowid, key_name) VALUES (1, 'third')",
+			"INSERT OR REPLACE INTO encryption_key_sets (rowid, key_name) VALUES (2, 'third')",
+			"UPDATE OR REPLACE encryption_key_sets SET rowid = 1",
+		} {
+			if _, err := db.Exec(stmt); err == nil {
+				t.Errorf("%s: the database accepted %s", pragma, stmt)
+			}
+			if after := load(t, s, "pii", "other", "third"); !sameStates(after, before) {
+				t.Fatalf("%s: after %s:\n%+v\n%+v", pragma, stmt, after, before)
+			}
+		}
+		// Rows of other key sets do not get in each other's way.
+		exec(t, db, "INSERT INTO encryption_key_versions (key_name, version, key_id) VALUES ('other', 1, 'k1')")
+		after := load(t, s, "pii", "other")
+		if len(after) != 2 || len(after[0].Versions) != 1 || len(after[1].Versions) != 1 || after[1].Revision != before[1].Revision {
+			t.Fatalf("%s: %+v", pragma, after)
+		}
+	}
+}

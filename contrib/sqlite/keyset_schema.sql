@@ -18,7 +18,9 @@
 -- recursive_triggers no DELETE trigger sees that. The triggers therefore
 -- refuse, before the row is written, every INSERT and UPDATE that would
 -- conflict with another row: a key set that exists, another real key for a
--- generation, and a second current generation.
+-- generation, and a second current generation. The tables have no rowid,
+-- so that no statement can name one to conflict with a row of another key
+-- set.
 --
 -- To change a key set only if nobody else changed it, start the transaction
 -- with
@@ -41,7 +43,7 @@ CREATE TABLE encryption_key_sets (
     -- Shortens the lease of the writers below their own setting. NULL: no
     -- shorter lease.
     lease_seconds INTEGER CHECK (lease_seconds >= 1)
-) STRICT
+) STRICT, WITHOUT ROWID
 -- statement
 CREATE TABLE encryption_key_versions (
     key_name TEXT NOT NULL COLLATE BINARY REFERENCES encryption_key_sets (key_name),
@@ -58,7 +60,7 @@ CREATE TABLE encryption_key_versions (
     PRIMARY KEY (key_name, version),
     UNIQUE (key_name, key_id),
     CHECK (can_encrypt = 0 OR (can_decrypt = 1 AND expires_at IS NOT NULL AND max_encryptions IS NOT NULL))
-) STRICT
+) STRICT, WITHOUT ROWID
 -- statement
 CREATE UNIQUE INDEX encryption_key_versions_current
     ON encryption_key_versions (key_name) WHERE can_encrypt = 1
