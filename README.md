@@ -361,7 +361,9 @@ defer engine.Close()
   a switch does not wait for the next poll. A notification never puts a
   poll off: the refresh starts when the planned poll was due at the latest.
   While the store fails, notifications do not bring the next refresh
-  forward: it starts when the back-off ends. A notification only makes the
+  forward: it starts when the back-off ends, or earlier when a `Refresh`
+  of the program succeeded meanwhile and a lease would otherwise end
+  first. A notification only makes the
   Engine ask the store: it applies no state and extends no lease, and when
   notifications are lost or stop, polling and the leases work as without
   them. A `Notifier` requires a `PollInterval`.

@@ -1471,3 +1471,84 @@ func TestOneLimitPerRealKey(t *testing.T) {
 		}
 	}
 }
+
+// The limits are compared between the states that stay in effect. An answer
+// that is not applied, because it is outdated or contradicts, leaves the
+// applied state of its key set in place, and that state decides: an answer
+// for another key set that agrees with the refused answer, but not with the
+// applied state, is not applied either.
+func TestLimitsAreComparedBetweenTheStatesInEffect(t *testing.T) {
+	audit := reseal.Scope{ID: "log.actor.v1", KeyName: "audit"}
+	of := func(name string, revision, limit uint64, keyIDs ...string) managed.KeySetState {
+		rows := make([]reseal.KeyMetadata, len(keyIDs))
+		for i, keyID := range keyIDs {
+			rows[i] = row(name, keyID, uint32(i+1), i == len(keyIDs)-1)
+			rows[i].MaxEncryptions = limit
+		}
+		return state(name, revision, rows...)
+	}
+	for name, tc := range map[string]struct {
+		pii managed.KeySetState // the answer for pii; audit answers revision 3 with the limit 500
+		// what the Engine holds for pii afterwards
+		conflict bool
+	}{
+		"an outdated answer":       {pii: of("pii", 1, 500, "k1")},
+		"a contradicting answer":   {pii: of("pii", 3, 500, "other"), conflict: true},
+		"an answer with a dispute": {pii: of("pii", 3, 700, "k1")},
+	} {
+		f := newEngine(t, newStore(of("pii", 2, 1000, "k1"), of("audit", 2, 1000, "k1")), "pii", "audit")
+		var limits []uint64
+		f.slots.mu.Lock()
+		f.slots.before = func(req reseal.UsageRequest) { limits = append(limits, req.MaxEncryptions) }
+		f.slots.mu.Unlock()
+		mustEncrypt(t, f.e, email, "v")
+		mustEncrypt(t, f.e, audit, "v")
+		before, _ := f.e.Status("pii")
+		f.clock.Advance(lease / 2)
+		f.store.put(tc.pii)
+		f.store.put(of("audit", 3, 500, "k1"))
+		wantIs(t, f.e.Refresh(ctx), managed.ErrStoreUnavailable)
+		for _, set := range []string{"pii", "audit"} {
+			got, _ := f.e.Status(set)
+			if got.Revision != 2 || !got.LeaseUntil.Equal(before.LeaseUntil) || got.Conflict != (tc.conflict && set == "pii") {
+				t.Fatalf("%s, %s: %+v, was %+v", name, set, got, before)
+			}
+		}
+		// Neither limit of the answer is in effect: the applied one is
+		// what both key sets declare to the usage budget.
+		for _, scope := range []reseal.Scope{email, audit} {
+			if tc.conflict && scope == email {
+				continue // a conflict stops the key set
+			}
+			mustEncrypt(t, f.e, scope, "v")
+		}
+		for _, limit := range limits {
+			if limit != 1000 {
+				t.Fatalf("%s: slots were requested with the limits %v", name, limits)
+			}
+		}
+		// Without a confirmation the leases run out.
+		f.clock.Advance(lease / 2)
+		for _, scope := range []reseal.Scope{email, audit} {
+			if _, err := f.e.Encrypt(ctx, scope, []byte("v")); err == nil {
+				t.Fatalf("%s: %s is still written after its lease", name, scope.KeyName)
+			}
+		}
+	}
+
+	// A chain: the answer for a third key set agrees with an answer that
+	// is left out. With that one gone it disputes the applied state, and
+	// is left out as well.
+	third := reseal.Scope{ID: "doc.body.v1", KeyName: "docs"}
+	f := newEngine(t, newStore(of("pii", 2, 1000, "k1"), of("audit", 2, 1000, "k1", "k2"), of("docs", 2, 1000, "k2")), "pii", "audit", "docs")
+	mustEncrypt(t, f.e, third, "v")
+	f.store.put(of("pii", 1, 500, "k1"))         // outdated: pii keeps 1000 for k1
+	f.store.put(of("audit", 3, 500, "k1", "k2")) // disputes pii on k1: left out
+	f.store.put(of("docs", 3, 500, "k2"))        // agrees with the answer for audit only
+	wantIs(t, f.e.Refresh(ctx), managed.ErrStoreUnavailable)
+	for _, set := range []string{"pii", "audit", "docs"} {
+		if got, _ := f.e.Status(set); got.Revision != 2 {
+			t.Fatalf("chain, %s: %+v", set, got)
+		}
+	}
+}

@@ -345,7 +345,7 @@ func (e *Engine) poll() {
 		// The Refresh that is planned now starts no later than this,
 		// whatever arrives meanwhile.
 		deadline := e.now().Add(d)
-		switch e.waitOrWake(d) {
+		switch e.waitOrWake(d, true) {
 		case waitClosed:
 			return
 		case waitWoken:
@@ -363,8 +363,24 @@ func (e *Engine) poll() {
 				// load that the back-off is there to take away.
 				delay = deadline.Sub(e.now())
 			}
-			if delay > 0 && !e.wait(e.ctx, delay) {
-				return
+			// The Refresh starts at this time. A caller's Refresh that
+			// changes the leases meanwhile can bring it forward, so
+			// that it still starts in time for the lease that ends
+			// first; notifications that arrive meanwhile change nothing.
+			at := e.now().Add(delay)
+			for at.After(e.now()) {
+				woken := e.waitOrWake(at.Sub(e.now()), false)
+				if woken == waitClosed {
+					return
+				}
+				if woken != waitWoken {
+					break
+				}
+				if limit, ok := e.renewWithin(); ok {
+					if renew := e.now().Add(limit - rand.N(limit/10+1)); renew.Before(at) {
+						at = renew
+					}
+				}
 			}
 			select {
 			case <-e.notified:
@@ -387,14 +403,20 @@ const (
 )
 
 // waitOrWake waits for d, until a caller's Refresh wakes the poller, until
-// a notification, or until Close.
-func (e *Engine) waitOrWake(d time.Duration) int {
+// a notification when the caller listens for notifications, or until Close.
+func (e *Engine) waitOrWake(d time.Duration, notifications bool) int {
 	ctx, cancel := context.WithCancel(e.ctx)
 	woken, notified, stop, done := false, false, make(chan struct{}), make(chan struct{})
+	changes := e.notified
+	if !notifications {
+		// A nil channel is never ready: a notification stays where it
+		// is, for the Refresh that follows.
+		changes = nil
+	}
 	go func() {
 		defer close(done)
 		select {
-		case <-e.notified:
+		case <-changes:
 			notified = true
 			cancel()
 		case <-e.wake:
@@ -480,9 +502,10 @@ func (e *Engine) Close() error {
 //   - the same Revision with the same content extends the lease;
 //   - a Revision below the highest one seen, an invalid state and a missing
 //     key set change nothing and extend nothing;
-//   - neither does a state with a real key for which the key sets declare
-//     different limits, in this answer or in the state of a key set the
-//     answer left out;
+//   - neither does a state that would leave the key sets with different
+//     limits for one real key: against another state of this answer, or
+//     against the state that stays applied for a key set whose answer is
+//     missing, outdated or refused;
 //   - a state that contradicts the applied one — the same Revision with
 //     other content, or a higher Revision in which a generation the Engine
 //     knows is missing or names another real key — is not applied and stops
@@ -560,12 +583,12 @@ func (e *Engine) refresh(ctx context.Context) (renewed bool, err error) {
 			answered[set] = next
 		}
 	}
-	disputed := e.disputedKeys(answered)
+	disputed := e.disputedSets(answered)
 	confirmed := 0
 	for set, next := range answered {
-		// A state that names a real key whose limit is in dispute is not
-		// confirmed: which limit is right is unknown.
-		if next.names(disputed) {
+		// A state that would bring two limits for one real key into
+		// effect is not confirmed: which limit is right is unknown.
+		if disputed[set] {
 			continue
 		}
 		if set.apply(next, start, e.now, e.cfg.LeaseDuration) {
@@ -578,10 +601,59 @@ func (e *Engine) refresh(ctx context.Context) (renewed bool, err error) {
 	return true, nil
 }
 
+// disputedSets returns the key sets whose answered state must not take
+// effect, because the key sets would then declare more than one limit for a
+// real key.
+//
+// What counts is the state each key set would hold after this Refresh: the
+// answered state where it would be applied or extended, and the applied
+// state everywhere else, also for an answer that is outdated or
+// contradicts. Leaving an answer out brings the applied state of its key
+// set back into the comparison, where it can dispute another answer; the
+// comparison is therefore repeated until no answer is left out anymore. A
+// key set whose state was part of a dispute in any round is not confirmed.
+//
+// Refresh calls are serialized, so the applied states do not change
+// meanwhile.
+func (e *Engine) disputedSets(answered map[*keySet]*setState) map[*keySet]bool {
+	effective := make(map[*keySet]*setState, len(answered))
+	for set, next := range answered {
+		set.mu.RLock()
+		verdict := set.judge(next)
+		set.mu.RUnlock()
+		if verdict == answerReplaces || verdict == answerSame {
+			effective[set] = next
+		}
+	}
+	var disputed map[*keySet]bool
+	for {
+		keys := e.disputedKeys(effective)
+		if len(keys) == 0 {
+			return disputed
+		}
+		more := false
+		for set, next := range effective {
+			if next.names(keys) {
+				if disputed == nil {
+					disputed = make(map[*keySet]bool)
+				}
+				disputed[set] = true
+				delete(effective, set)
+				more = true
+			}
+		}
+		if !more {
+			// Only applied states dispute each other. Refresh never
+			// leaves them so.
+			return disputed
+		}
+	}
+}
+
 // disputedKeys returns the real keys for which the key sets declare more
 // than one limit, as reseal.NewStatic refuses them in one ledger. It reads
-// the answered state of a key set, or the applied one where the store
-// answered nothing valid. Rows without a limit declare nothing.
+// the given state of a key set, or the applied one where none is given.
+// Rows without a limit declare nothing.
 func (e *Engine) disputedKeys(answered map[*keySet]*setState) map[string]struct{} {
 	declared := make(map[string]uint64)
 	var disputed map[string]struct{}
@@ -643,6 +715,38 @@ func (e *Engine) load(ctx context.Context) (states []KeySetState, ok bool) {
 	return states, true
 }
 
+// What an answered state is to a key set.
+const (
+	// answerOutdated: below the highest Revision seen. That is also the
+	// applied Revision once a higher one was refused: an older answer
+	// must not clear that conflict.
+	answerOutdated = iota
+	// answerReplaces: a higher Revision without a contradiction.
+	answerReplaces
+	// answerSame: the applied state again.
+	answerSame
+	// answerContradicts: a higher Revision that breaks the history of the
+	// applied state, or the highest Revision with other content than the
+	// applied state or after it was refused.
+	answerContradicts
+)
+
+// judge says what next is to the key set. The caller holds mu.
+func (s *keySet) judge(next *setState) int {
+	switch {
+	case next.revision < s.highest:
+		return answerOutdated
+	case next.revision > s.highest:
+		if s.state != nil && next.contradicts(s.state) {
+			return answerContradicts
+		}
+		return answerReplaces
+	case s.conflict || !next.equal(s.state):
+		return answerContradicts
+	}
+	return answerSame
+}
+
 // apply handles one validated state read by a Load that started at start.
 // It reports whether the state confirmed the key set. It reads now once it
 // holds the lock, so that time spent waiting for the lock counts against
@@ -654,26 +758,19 @@ func (s *keySet) apply(next *setState, start time.Time, now func() time.Time, le
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	switch {
-	case next.revision < s.highest:
-		// Also the applied Revision, once a higher one was refused: an
-		// older answer must not clear that conflict.
+	switch s.judge(next) {
+	case answerOutdated:
 		return false
-	case next.revision > s.highest:
-		s.highest = next.revision
-		if s.state != nil && next.contradicts(s.state) {
-			s.conflict = true
-			return false
-		}
-		// From here on nothing is sealed under the previous state: seals
-		// hold the read side of mu from their last check on.
-		s.state = next
-		s.conflict = false
-	case s.conflict || !next.equal(s.state):
-		// The highest Revision again, with other content than the applied
-		// state or after it was refused.
+	case answerContradicts:
+		s.highest = max(s.highest, next.revision)
 		s.conflict = true
 		return false
+	case answerReplaces:
+		// From here on nothing is sealed under the previous state: seals
+		// hold the read side of mu from their last check on.
+		s.highest = next.revision
+		s.state = next
+		s.conflict = false
 	}
 	s.leaseUntil = start.Add(lease)
 	// A slow Load can use up the whole lease. The state is in place, but
