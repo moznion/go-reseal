@@ -575,6 +575,48 @@ decision, err := policy.Evaluate(managed.RotationState{
   policy allows, is an error: treat the key as not usable until the records
   and the policy agree.
 
+## Wrapped real keys in the database
+
+When a key management service wraps the real keys, as with
+`contrib/awskms`, the wrapped keys must be stored somewhere. Where is the
+user's choice. `contrib/postgres`, `contrib/mysql` and `contrib/sqlite`
+each provide one ready place, a `WrappedKeyStore` on the table of
+`WrappedKeySchema`:
+
+```go
+store, err := postgres.NewWrappedKeyStore(db)
+
+err = store.Add(ctx, "pii-key-001", wrapped)             // the administrator, once per real key
+err = store.Replace(ctx, "pii-key-001", wrapped, again)  // after wrapping the same key again
+wrapped, err = store.Load(ctx, "pii-key-001")            // every process: the newest one
+```
+
+- `Load` has the signature a provider of real keys reads wrapped keys with,
+  so `store.Load` is passed as it is. Any other function with that
+  signature replaces it: the store is not required.
+- A wrapped key is the only copy of its real key, so the table only
+  grows. `Add` stores the first wrapped key of a real key ID, and
+  `Replace` adds the same key wrapped again as the newest one, given the
+  wrapped key that is the newest now. Every earlier wrapped key stays, and
+  the table refuses every UPDATE and DELETE.
+- The store does not interpret the bytes and needs no key management
+  service. A wrapped key is useless without the service that unwraps it,
+  so it may live in the same database as the data and be read from a
+  replica.
+- `Add` and `Replace` run in a transaction of their own and report success
+  only after its commit, whatever the autocommit setting of the connection.
+  `Load` returns committed wrapped keys only: the stores for SQLite and
+  MySQL refuse a connection that reads uncommitted rows
+  (`PRAGMA read_uncommitted`, `READ UNCOMMITTED`). A provider that cached a
+  real key whose wrapped key was then rolled back would write values that
+  nothing can read later.
+- Back the table up before the first value is encrypted with a new real
+  key, and keep the backups as long as the data. A database that is
+  restored to a state from before an `Add` no longer has that wrapped key,
+  and the values of its real key cannot be read again.
+- When a replacement does not unwrap, the earlier wrapped key is still in
+  the table: insert it again as the next `wrapping` of its real key.
+
 ## Stored format v1
 
 | Bytes | Content |
@@ -630,6 +672,57 @@ different `Scope`.
 Not protected: plaintext length, the generation, swapping records within one
 `Scope`, rolling a value back to an older ciphertext, and a compromised
 application or key store.
+
+### Binding a value to its record
+
+With a `Scope.ID` that names only the purpose, whoever can write the
+storage can copy the stored value of one record to another record of the
+same purpose, and it decrypts there. To prevent that, put the record's
+identifier into the `Scope.ID`:
+
+```go
+scope := reseal.Scope{ID: "account.email.v1/" + userID, KeyName: "pii"}
+stored, err := engine.Encrypt(ctx, scope, email)
+```
+
+The value then decrypts only under the same identifier. Use an identifier
+that never changes and that the purpose's name cannot be confused with; an
+ID is at most 65535 bytes. An older stored value of the same record still
+decrypts: to detect a roll-back, add a counter of the record that the
+storage cannot set back.
+
+### When a real key is disclosed
+
+One real key encrypts every value of its generation, and an old generation
+stays readable in backups, replicas and logs after the stored values were
+encrypted again. When a real key is disclosed: switch to a new generation,
+encrypt every value again with `Reencrypt`, clear `CanDecrypt` of the old
+generation, and treat every copy of the old stored values as disclosed.
+
+### Keys in memory
+
+A process holds its real keys in memory, and Go cannot erase them
+reliably: the garbage collector and the cipher keep copies. Whoever reads
+the memory of the process, a core dump or its swap space reads the keys.
+Disable core dumps and swap for processes that hold real keys.
+
+On processors without AES instructions (AES-NI, ARMv8 Crypto Extensions),
+Go's AES does not run in constant time, and an attacker who measures the
+timing on the same machine can learn about the key. Run on processors that
+have them.
+
+### What stops when a dependency fails
+
+| What fails | What stops |
+|---|---|
+| The source of usage slots (`Consume`) | Encryption, once the slots a process holds are used up. Decryption continues. |
+| The `KeyProvider` | Every operation that needs a key the provider does not return. |
+| The metadata store of a `managed.Engine`, for longer than the lease | Encryption and decryption of the key sets whose lease ran out. |
+
+The lease stops decryption too, so that a revocation takes effect in a
+process that cannot reach the store. Choose the lease with both in mind:
+how long a revoked key may still be used, and how long an outage of the
+store the application must survive.
 
 ## What the operator guarantees
 

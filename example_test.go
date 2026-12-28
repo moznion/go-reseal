@@ -211,3 +211,42 @@ func Example_migrationFailure() {
 	// authentication failed: true
 	// writes: 0, stored value still reads: alice@example.com
 }
+
+// A Scope.ID that contains the identifier of the record binds a stored
+// value to that record: copied to another record, it does not decrypt.
+func Example_recordBinding() {
+	ctx := context.Background()
+	engine, err := reseal.NewStatic(reseal.StaticConfig{
+		Metadata: []reseal.KeyMetadata{{
+			KeyName: "pii", KeyID: "pii-key-001", Version: 1,
+			CanEncrypt: true, CanDecrypt: true,
+			ExpiresAt:      time.Now().Add(90 * 24 * time.Hour),
+			MaxEncryptions: 1_000_000_000,
+		}},
+		Keys:    exampleKeys{"pii-key-001": {1, 2, 3}}, // test-only key
+		Consume: exampleBudget(1000, "pii-key-001"),    // test-only budget
+	})
+	if err != nil {
+		panic(err)
+	}
+	emailOf := func(userID string) reseal.Scope {
+		return reseal.Scope{ID: "account.email.v1/" + userID, KeyName: "pii"}
+	}
+
+	stored, err := engine.Encrypt(ctx, emailOf("user-1"), []byte("alice@example.com"))
+	if err != nil {
+		panic(err)
+	}
+	plaintext, err := engine.Decrypt(ctx, emailOf("user-1"), stored)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Printf("%s\n", plaintext)
+
+	_, err = engine.Decrypt(ctx, emailOf("user-2"), stored)
+	fmt.Println(errors.Is(err, reseal.ErrAuthenticationFailed))
+
+	// Output:
+	// alice@example.com
+	// true
+}
