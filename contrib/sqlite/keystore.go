@@ -36,12 +36,10 @@ func statements(file string) []string {
 // loadKeySets reads the named key sets with their generations in one
 // statement, and so in one snapshot; %s is the list of placeholders. A key
 // set without generations yields one row with NULL in the generation's
-// columns. The first column is the connection's read_uncommitted setting.
-// The tables are named in main, so that temporary tables of the
+// columns. The tables are named in main, so that temporary tables of the
 // same names on the connection do not stand in for them.
 const loadKeySets = `
-SELECT (SELECT read_uncommitted FROM pragma_read_uncommitted),
-       s.key_name, s.revision, s.lease_seconds,
+SELECT s.key_name, s.revision, s.lease_seconds,
        v.version, v.key_id, v.can_encrypt, v.can_decrypt, v.expires_at, v.max_encryptions
 FROM main.encryption_key_sets AS s
 LEFT JOIN main.encryption_key_versions AS v ON v.key_name = s.key_name
@@ -71,8 +69,10 @@ func NewKeyStore(db *sql.DB) (*KeyStore, error) {
 	return &KeyStore{db: db}, nil
 }
 
-// Load returns the current state of the named key sets. Each call starts a
-// read of its own with one statement and ends it before it returns. A key
+// Load returns the current state of the named key sets. Each call takes one
+// connection of the pool, checks its read_uncommitted setting, and reads the
+// key sets on that connection with one statement, a read of its own that
+// ends before Load returns. A key
 // set that has no row, or whose rows hold values outside the ranges of
 // [KeySetSchema], is left out. Load fails with [ErrInvalidArgument] for a
 // name that is empty, not valid UTF-8 or contains a NUL character, and with
@@ -89,8 +89,27 @@ func (s *KeyStore) Load(ctx context.Context, keyNames []string) ([]managed.KeySe
 		}
 		args[i] = name
 	}
+	// The setting belongs to a connection, so it is read on the connection
+	// that then reads the key sets. It is read with the PRAGMA statement:
+	// a table-valued function of the same name can be hidden by a
+	// temporary table.
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("reseal/sqlite: load key sets: %w", err)
+	}
+	defer func() { _ = conn.Close() }()
+	var readUncommitted sql.NullInt64
+	if err := conn.QueryRowContext(ctx, "PRAGMA read_uncommitted").Scan(&readUncommitted); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrReadUncommitted
+		}
+		return nil, fmt.Errorf("reseal/sqlite: load key sets: %w", err)
+	}
+	if !readUncommitted.Valid || readUncommitted.Int64 != 0 {
+		return nil, ErrReadUncommitted
+	}
 	query := fmt.Sprintf(loadKeySets, strings.TrimSuffix(strings.Repeat("?, ", len(args)), ", "))
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := conn.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("reseal/sqlite: load key sets: %w", err)
 	}
@@ -102,12 +121,9 @@ func (s *KeyStore) Load(ctx context.Context, keyNames []string) ([]managed.KeySe
 	)
 	for rows.Next() {
 		var r keySetRow
-		if err := rows.Scan(&r.readUncommitted, &r.keyName, &r.revision, &r.lease,
+		if err := rows.Scan(&r.keyName, &r.revision, &r.lease,
 			&r.version, &r.keyID, &r.canEncrypt, &r.canDecrypt, &r.expiresAt, &r.maxEncryptions); err != nil {
 			return nil, fmt.Errorf("reseal/sqlite: load key sets: %w", err)
-		}
-		if !r.readUncommitted.Valid || r.readUncommitted.Int64 != 0 {
-			return nil, ErrReadUncommitted
 		}
 		name := r.keyName
 		st, ok := r.state(name)
@@ -145,16 +161,15 @@ func (s *KeyStore) Load(ctx context.Context, keyNames []string) ([]managed.KeySe
 
 // keySetRow is one row of loadKeySets.
 type keySetRow struct {
-	readUncommitted sql.NullInt64
-	keyName         string
-	revision        int64
-	lease           sql.NullInt64
-	version         sql.NullInt64
-	keyID           sql.NullString
-	canEncrypt      sql.NullInt64
-	canDecrypt      sql.NullInt64
-	expiresAt       sql.NullInt64 // microseconds since 1970 in UTC
-	maxEncryptions  sql.NullInt64
+	keyName        string
+	revision       int64
+	lease          sql.NullInt64
+	version        sql.NullInt64
+	keyID          sql.NullString
+	canEncrypt     sql.NullInt64
+	canDecrypt     sql.NullInt64
+	expiresAt      sql.NullInt64 // microseconds since 1970 in UTC
+	maxEncryptions sql.NullInt64
 }
 
 // maxLeaseSeconds is the longest lease that fits a time.Duration.

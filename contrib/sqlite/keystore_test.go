@@ -18,13 +18,21 @@ import (
 
 // --- a database that answers with prepared rows ---
 
-// fakeDB answers every query with rows, or fails with err.
+// fakeDB answers every query for key sets with rows, or fails with err. It
+// answers the question for the read_uncommitted setting with setting, 0
+// unless set, with no row when noSetting is set, or fails with settingErr.
 type fakeDB struct {
-	rows    [][]driver.Value
-	err     error
-	rowsErr error
-	queries atomic.Int64
-	last    atomic.Value // the last query's text and arguments
+	rows       [][]driver.Value
+	err        error
+	rowsErr    error
+	setting    driver.Value
+	unknown    bool // the setting is NULL
+	noSetting  bool
+	settingErr error
+	queries    atomic.Int64 // queries for key sets
+	settings   atomic.Int64 // questions for the setting
+	conns      atomic.Int64 // connections opened
+	last       atomic.Value // the last query's text and arguments
 }
 
 type query struct {
@@ -32,10 +40,17 @@ type query struct {
 	args []driver.Value
 }
 
-func (f *fakeDB) Connect(context.Context) (driver.Conn, error) { return &fakeConn{f}, nil }
-func (f *fakeDB) Driver() driver.Driver                        { return nil }
+func (f *fakeDB) Connect(context.Context) (driver.Conn, error) {
+	return &fakeConn{db: f, id: f.conns.Add(1)}, nil
+}
+func (f *fakeDB) Driver() driver.Driver { return nil }
 
-type fakeConn struct{ db *fakeDB }
+type fakeConn struct {
+	db *fakeDB
+	id int64
+	// asked is set once the setting was read on this connection.
+	asked bool
+}
 
 func (c *fakeConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("not supported") }
 func (c *fakeConn) Close() error                        { return nil }
@@ -43,6 +58,23 @@ func (c *fakeConn) Begin() (driver.Tx, error) {
 	return nil, errors.New("the store must not open a transaction")
 }
 func (c *fakeConn) QueryContext(_ context.Context, text string, args []driver.NamedValue) (driver.Rows, error) {
+	if text == "PRAGMA read_uncommitted" {
+		c.db.settings.Add(1)
+		c.asked = true
+		switch {
+		case c.db.settingErr != nil:
+			return nil, c.db.settingErr
+		case c.db.noSetting:
+			return &fakeRows{cols: 1}, nil
+		case c.db.setting == nil && !c.db.unknown:
+			return &fakeRows{cols: 1, rows: [][]driver.Value{{int64(0)}}}, nil
+		}
+		return &fakeRows{cols: 1, rows: [][]driver.Value{{c.db.setting}}}, nil
+	}
+	if !c.asked {
+		return nil, errors.New("the key sets were read on a connection whose setting was not read")
+	}
+	c.asked = false
 	c.db.queries.Add(1)
 	q := query{text: text}
 	for _, a := range args {
@@ -52,15 +84,16 @@ func (c *fakeConn) QueryContext(_ context.Context, text string, args []driver.Na
 	if c.db.err != nil {
 		return nil, c.db.err
 	}
-	return &fakeRows{rows: c.db.rows, err: c.db.rowsErr}, nil
+	return &fakeRows{cols: 9, rows: c.db.rows, err: c.db.rowsErr}, nil
 }
 
 type fakeRows struct {
+	cols int
 	rows [][]driver.Value
 	err  error
 }
 
-func (r *fakeRows) Columns() []string { return make([]string, 10) }
+func (r *fakeRows) Columns() []string { return make([]string, r.cols) }
 func (r *fakeRows) Close() error      { return nil }
 func (r *fakeRows) Next(dest []driver.Value) error {
 	if len(r.rows) == 0 {
@@ -74,10 +107,9 @@ func (r *fakeRows) Next(dest []driver.Value) error {
 	return nil
 }
 
-// row is one row of the store's query, from a connection with
-// read_uncommitted off.
+// row is one row of the store's query.
 func row(name string, revision int64, lease any, version any, keyID any, enc, dec any, expires any, limit any) []driver.Value {
-	return []driver.Value{int64(0), name, revision, lease, version, keyID, enc, dec, expires, limit}
+	return []driver.Value{name, revision, lease, version, keyID, enc, dec, expires, limit}
 }
 
 func good(name string, version int64) []driver.Value {
@@ -215,16 +247,61 @@ func TestDriverErrors(t *testing.T) {
 	}
 }
 
-// An answer from a connection that may read uncommitted changes confirms
-// nothing, wherever in the answer the setting shows.
+// A connection that may read uncommitted changes is not asked for the key
+// sets: whatever it answered would confirm nothing.
 func TestReadUncommittedIsRefused(t *testing.T) {
-	for name, setting := range map[string]driver.Value{"on": int64(1), "another value": int64(2), "unknown": nil} {
-		last := good("pii", 1)
-		last[0] = setting
-		fake := &fakeDB{rows: [][]driver.Value{good("a", 1), last}}
+	for name, fake := range map[string]*fakeDB{
+		"on":            {setting: int64(1)},
+		"another value": {setting: int64(2)},
+		"negative":      {setting: int64(-1)},
+		"unknown":       {unknown: true},
+		"no answer":     {noSetting: true},
+	} {
+		fake.rows = [][]driver.Value{good("a", 1), good("pii", 1)}
 		states, err := newKeyStore(t, sql.OpenDB(fake)).Load(context.Background(), []string{"a", "pii"})
 		if !errors.Is(err, sqlite.ErrReadUncommitted) || states != nil {
 			t.Errorf("%s: %v, %v", name, states, err)
 		}
+		if fake.settings.Load() != 1 || fake.queries.Load() != 0 {
+			t.Errorf("%s: %d questions for the setting, %d queries for key sets", name, fake.settings.Load(), fake.queries.Load())
+		}
+	}
+	// A setting that cannot be read is an error of the driver.
+	cause := errors.New("driver failure")
+	fake := &fakeDB{settingErr: cause, rows: [][]driver.Value{good("a", 1)}}
+	states, err := newKeyStore(t, sql.OpenDB(fake)).Load(context.Background(), []string{"a"})
+	if !errors.Is(err, cause) || errors.Is(err, sqlite.ErrReadUncommitted) || states != nil || fake.queries.Load() != 0 {
+		t.Errorf("unreadable setting: %v, %v, %d queries", states, err, fake.queries.Load())
+	}
+}
+
+// The setting is read on the connection that reads the key sets, before
+// every read: the fake refuses a query for key sets on a connection whose
+// setting was not read since its last query.
+func TestSettingIsReadOnTheSameConnection(t *testing.T) {
+	fake := &fakeDB{rows: [][]driver.Value{good("a", 1)}}
+	db := sql.OpenDB(fake)
+	s := newKeyStore(t, db)
+	const loads = 50
+	done := make(chan error, loads)
+	for range loads {
+		go func() {
+			states, err := s.Load(context.Background(), []string{"a"})
+			if err == nil && len(states) != 1 {
+				err = fmt.Errorf("%d states", len(states))
+			}
+			done <- err
+		}()
+	}
+	for range loads {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if fake.settings.Load() != loads || fake.queries.Load() != loads {
+		t.Fatalf("%d questions for the setting and %d queries for %d loads", fake.settings.Load(), fake.queries.Load(), loads)
+	}
+	if n := db.Stats().InUse; n != 0 {
+		t.Fatalf("%d connections were not returned to the pool", n)
 	}
 }

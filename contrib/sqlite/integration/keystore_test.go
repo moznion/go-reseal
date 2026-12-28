@@ -670,6 +670,37 @@ func TestTemporaryTablesDoNotShadowTheKeySets(t *testing.T) {
 	}
 }
 
+// A temporary table with the name of the table-valued function of the
+// read_uncommitted setting does not answer for the connection: the store
+// reads the setting itself and refuses the connection.
+func TestTemporaryTableDoesNotHideReadUncommitted(t *testing.T) {
+	db := openKeyDB(t)
+	db.SetMaxOpenConns(1) // the temporary table and the setting belong to this connection
+	s := newKeyStore(t, db)
+	exec(t, db, "INSERT INTO encryption_key_sets (key_name) VALUES ('pii')")
+	exec(t, db, "INSERT INTO encryption_key_versions (key_name, version, key_id) VALUES ('pii', 1, 'k1')")
+	before := one(t, s, "pii")
+	exec(t, db, "CREATE TEMP TABLE pragma_read_uncommitted (read_uncommitted INTEGER)")
+	exec(t, db, "INSERT INTO temp.pragma_read_uncommitted VALUES (0)")
+	// The temporary table alone changes nothing.
+	if got := one(t, s, "pii"); !sameStates([]managed.KeySetState{got}, []managed.KeySetState{before}) {
+		t.Fatalf("with the temporary table: %+v, want %+v", got, before)
+	}
+	exec(t, db, "PRAGMA read_uncommitted = 1")
+	// The table does answer a query for the setting with zero.
+	var shown int
+	if err := db.QueryRow("SELECT read_uncommitted FROM pragma_read_uncommitted").Scan(&shown); err != nil || shown != 0 {
+		t.Fatalf("the temporary table shows %d, %v", shown, err)
+	}
+	if states, err := s.Load(context.Background(), []string{"pii"}); !errors.Is(err, sqlite.ErrReadUncommitted) || states != nil {
+		t.Fatalf("with read_uncommitted on behind the temporary table: %v, %v", states, err)
+	}
+	exec(t, db, "PRAGMA read_uncommitted = 0")
+	if got := one(t, s, "pii"); !sameStates([]managed.KeySetState{got}, []managed.KeySetState{before}) {
+		t.Fatalf("with read_uncommitted off: %+v, want %+v", got, before)
+	}
+}
+
 // The tables have no rowid. With one, a statement with OR REPLACE that
 // names the rowid of another row deletes that row, of whatever key set,
 // without a DELETE trigger and without a new revision.
