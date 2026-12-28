@@ -517,6 +517,12 @@ wrapped, err = store.Load(ctx, "pii-key-001")            // every process: the n
   service. A wrapped key is useless without the service that unwraps it,
   so it may live in the same database as the data and be read from a
   replica.
+- Back the table up before the first value is encrypted with a new real
+  key, and keep the backups as long as the data. A database that is
+  restored to a state from before an `Add` no longer has that wrapped key,
+  and the values of its real key cannot be read again.
+- When a replacement does not unwrap, the earlier wrapped key is still in
+  the table: insert it again as the next `wrapping` of its real key.
 
 ## Stored format v1
 
