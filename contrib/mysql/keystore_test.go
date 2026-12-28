@@ -307,6 +307,9 @@ func TestSchemaRefuses(t *testing.T) {
 	refused(t, db, "replaced key set", "REPLACE INTO encryption_key_sets (key_name) VALUES ('pii')")
 	refused(t, db, "key set name of 256 bytes", addSet, strings.Repeat("n", 256))
 	refused(t, db, "replaced generation", "REPLACE INTO encryption_key_versions (key_name, version, key_id) VALUES ('pii', 1, 'k1')")
+	// REPLACE deletes the row it conflicts with: here the current generation.
+	refused(t, db, "current generation replaced by a new one", "REPLACE INTO encryption_key_versions (key_name, version, key_id, can_encrypt, expires_at, max_encryptions) VALUES ('pii', 8, 'k8', 1, '2031-01-01', 10)")
+	refused(t, db, "second current generation", "UPDATE encryption_key_versions SET can_encrypt = 1, expires_at = '2031-01-01', max_encryptions = 10 WHERE key_name = 'pii' AND version = 1")
 	refused(t, db, "flag of 2", "UPDATE encryption_key_versions SET can_decrypt = 2 WHERE key_name = 'pii' AND version = 1")
 
 	refused(t, db, "another real key for a generation", "UPDATE encryption_key_versions SET key_id = 'k9' WHERE key_name = 'pii' AND version = 1")
