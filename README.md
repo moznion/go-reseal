@@ -251,6 +251,24 @@ commit succeeded.
 - After a fail-over or a restore that may have lost committed allocations,
   stop encrypting with the affected real keys and switch to new ones.
 
+The module `github.com/moznion/go-reseal/contrib/mysql` provides the same
+on MySQL (InnoDB, MySQL 8.0.16 or later):
+
+```go
+allocator, err := mysql.NewAllocator(usageDB) // a small pool of its own
+```
+
+Create the table from `mysql.Schema` once, and one row per real key as
+above. The notes on the PostgreSQL allocator apply, with these differences:
+
+- Key IDs are stored as bytes in `VARBINARY(255)`: they are compared
+  exactly, and an ID longer than 255 bytes is refused.
+- Every connection of every writer must use the same default database. Name
+  it in the DSN so that it also holds after a reconnect, and connect to the
+  source server, never to a replica.
+- A lock wait that timed out is an error of the one request. The allocator
+  does not repeat it; `managed.UsageBudget` asks again after its back-off.
+
 For the processes of one host, the module
 `github.com/moznion/go-reseal/contrib/sqlite` provides an allocator on a
 SQLite file. It has no dependency and works with any SQLite driver:
