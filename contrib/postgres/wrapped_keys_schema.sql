@@ -4,6 +4,10 @@
 -- encrypted. The row is the only copy of the real key. Keep it, and its
 -- backups, for as long as a value encrypted with the key must be readable.
 --
+-- A process that resolves real keys only reads the table: give it SELECT
+-- and nothing else. The administrator inserts a row per real key and
+-- updates wrapped_key when the key is wrapped again.
+--
 -- The triggers keep a row from being deleted and from being moved to
 -- another real key ID; the wrapped key itself can be replaced by the same
 -- real key wrapped again. They guard against mistakes, not against the
