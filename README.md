@@ -484,8 +484,16 @@ keys, err := awskms.NewProvider(awskms.Config{
   within the cache period. A process does not use a key beyond it.
 - The wrapped key is the only copy of the real key. Keep it for as long as
   a value encrypted with it must be readable.
+- The real keys do not change when the KMS key does, so no value is
+  encrypted again. Rotation of a KMS key by KMS, automatic or on demand,
+  needs nothing: the KMS key keeps its ID and its earlier key material. To
+  move to another KMS key, start every process with the new one as
+  `KMSKeyID` and the old one in `PreviousKMSKeyIDs`, replace every wrapped
+  key by the result of `awskms.RewrapKey`, and then remove the old one
+  from the configuration.
 - A process needs `kms:Decrypt` on the KMS key; the administrator needs
-  `kms:GenerateDataKeyWithoutPlaintext`.
+  `kms:GenerateDataKeyWithoutPlaintext`, and for `RewrapKey`
+  `kms:ReEncryptFrom` on the old and `kms:ReEncryptTo` on the new KMS key.
 - Failures are reported as `awskms.ErrUnavailable` without the error of
   AWS, which `Config.OnError` receives.
 

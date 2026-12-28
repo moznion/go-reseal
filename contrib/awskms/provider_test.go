@@ -22,6 +22,7 @@ import (
 var (
 	_ awskms.Decrypter = (*kms.Client)(nil)
 	_ awskms.Generator = (*kms.Client)(nil)
+	_ awskms.Rewrapper = (*kms.Client)(nil)
 )
 
 const (
@@ -102,12 +103,33 @@ func (f *fakeKMS) Decrypt(ctx context.Context, in *kms.DecryptInput, _ ...func(*
 		return nil, errors.New("InvalidCiphertextException: " + detail)
 	}
 	if aws.ToString(in.KeyId) != w.kmsKey {
-		return nil, errors.New("IncorrectKeyException: " + detail)
+		return nil, &types.IncorrectKeyException{Message: aws.String(detail)}
 	}
 	if !reflect.DeepEqual(in.EncryptionContext, w.context) {
 		return nil, errors.New("InvalidCiphertextException: " + detail)
 	}
 	return &kms.DecryptOutput{Plaintext: bytes.Clone(w.key), KeyId: in.KeyId}, nil
+}
+
+func (f *fakeKMS) ReEncrypt(_ context.Context, in *kms.ReEncryptInput, _ ...func(*kms.Options)) (*kms.ReEncryptOutput, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.fail != nil {
+		return nil, f.fail
+	}
+	w, ok := f.keys[string(in.CiphertextBlob)]
+	if !ok || !reflect.DeepEqual(in.SourceEncryptionContext, w.context) {
+		return nil, errors.New("InvalidCiphertextException: " + detail)
+	}
+	if aws.ToString(in.SourceKeyId) != w.kmsKey {
+		return nil, &types.IncorrectKeyException{Message: aws.String(detail)}
+	}
+	if in.SourceEncryptionAlgorithm != types.EncryptionAlgorithmSpecSymmetricDefault || in.DestinationEncryptionAlgorithm != types.EncryptionAlgorithmSpecSymmetricDefault {
+		return nil, errors.New("ValidationException: algorithm")
+	}
+	blob := fmt.Sprintf("wrapped-%d", len(f.keys)+1)
+	f.keys[blob] = wrappedKey{key: w.key, kmsKey: aws.ToString(in.DestinationKeyId), context: in.DestinationEncryptionContext}
+	return &kms.ReEncryptOutput{CiphertextBlob: []byte(blob), KeyId: in.DestinationKeyId}, nil
 }
 
 func (f *fakeKMS) calls() int {
@@ -222,6 +244,9 @@ func TestProviderArguments(t *testing.T) {
 		"no client":          {KMSKeyID: kmsKey, Wrapped: wrapped},
 		"no KMS key":         {Client: &fakeKMS{}, Wrapped: wrapped},
 		"no wrapped":         {Client: &fakeKMS{}, KMSKeyID: kmsKey},
+		"empty previous":     {Client: &fakeKMS{}, KMSKeyID: kmsKey, Wrapped: wrapped, PreviousKMSKeyIDs: []string{""}},
+		"previous is new":    {Client: &fakeKMS{}, KMSKeyID: kmsKey, Wrapped: wrapped, PreviousKMSKeyIDs: []string{kmsKey}},
+		"previous twice":     {Client: &fakeKMS{}, KMSKeyID: kmsKey, Wrapped: wrapped, PreviousKMSKeyIDs: []string{"alias/old", "alias/old"}},
 		"reserved name":      {Client: &fakeKMS{}, KMSKeyID: kmsKey, Wrapped: wrapped, Context: map[string]string{awskms.ContextKeyID: "k1"}},
 		"empty name":         {Client: &fakeKMS{}, KMSKeyID: kmsKey, Wrapped: wrapped, Context: map[string]string{"": "x"}},
 		"invalid UTF-8 name": {Client: &fakeKMS{}, KMSKeyID: kmsKey, Wrapped: wrapped, Context: map[string]string{"a\xff": "x"}},
@@ -661,4 +686,156 @@ func (g emptyGenerator) GenerateDataKeyWithoutPlaintext(context.Context, *kms.Ge
 		return nil, nil
 	}
 	return &kms.GenerateDataKeyWithoutPlaintextOutput{}, nil
+}
+
+const newKMSKey = "arn:aws:kms:us-east-1:111122223333:key/test-only-new"
+
+func rewrap(t *testing.T, x *fixture, id, from, to string) {
+	t.Helper()
+	w, err := awskms.RewrapKey(context.Background(), awskms.RewrapConfig{
+		Client: x.kms, KMSKeyID: from, NewKMSKeyID: to, KeyID: id, Context: map[string]string{"env": "test"},
+	}, x.store[id])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(w, x.store[id]) {
+		t.Fatal("the wrapped key did not change")
+	}
+	x.mu.Lock()
+	x.store[id] = w
+	x.mu.Unlock()
+}
+
+func TestRewrapKeyArguments(t *testing.T) {
+	ctx := context.Background()
+	f := &fakeKMS{}
+	for name, tc := range map[string]struct {
+		cfg     awskms.RewrapConfig
+		wrapped []byte
+	}{
+		"no client":     {awskms.RewrapConfig{KMSKeyID: kmsKey, NewKMSKeyID: newKMSKey, KeyID: "k1"}, []byte("w")},
+		"no KMS key":    {awskms.RewrapConfig{Client: f, NewKMSKeyID: newKMSKey, KeyID: "k1"}, []byte("w")},
+		"no new key":    {awskms.RewrapConfig{Client: f, KMSKeyID: kmsKey, KeyID: "k1"}, []byte("w")},
+		"no key ID":     {awskms.RewrapConfig{Client: f, KMSKeyID: kmsKey, NewKMSKeyID: newKMSKey}, []byte("w")},
+		"invalid UTF-8": {awskms.RewrapConfig{Client: f, KMSKeyID: kmsKey, NewKMSKeyID: newKMSKey, KeyID: "k\xff"}, []byte("w")},
+		"reserved name": {awskms.RewrapConfig{Client: f, KMSKeyID: kmsKey, NewKMSKeyID: newKMSKey, KeyID: "k1", Context: map[string]string{awskms.ContextKeyID: "k2"}}, []byte("w")},
+		"no wrapped":    {awskms.RewrapConfig{Client: f, KMSKeyID: kmsKey, NewKMSKeyID: newKMSKey, KeyID: "k1"}, nil},
+	} {
+		if w, err := awskms.RewrapKey(ctx, tc.cfg, tc.wrapped); !errors.Is(err, awskms.ErrInvalidArgument) || w != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	x := newFixture(t, nil, "k1", "k2")
+	good := awskms.RewrapConfig{Client: x.kms, KMSKeyID: kmsKey, NewKMSKeyID: newKMSKey, KeyID: "k1", Context: map[string]string{"env": "test"}}
+	for name, change := range map[string]func(*awskms.RewrapConfig){
+		"another real key ID": func(c *awskms.RewrapConfig) { c.KeyID = "k2" },
+		"other pairs":         func(c *awskms.RewrapConfig) { c.Context = nil },
+		"another KMS key":     func(c *awskms.RewrapConfig) { c.KMSKeyID = "alias/another" },
+		"no output":           func(c *awskms.RewrapConfig) { c.Client = emptyRewrapper{nilOut: true} },
+		"no wrapped key":      func(c *awskms.RewrapConfig) { c.Client = emptyRewrapper{} },
+	} {
+		cfg := good
+		change(&cfg)
+		if w, err := awskms.RewrapKey(ctx, cfg, x.store["k1"]); err == nil || w != nil || errors.Is(err, awskms.ErrInvalidArgument) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	// The administrator sees the error of KMS.
+	x.kms.fail = errors.New("AccessDeniedException")
+	if _, err := awskms.RewrapKey(ctx, good, x.store["k1"]); !errors.Is(err, x.kms.fail) {
+		t.Fatalf("a failing KMS: %v", err)
+	}
+}
+
+type emptyRewrapper struct{ nilOut bool }
+
+func (r emptyRewrapper) ReEncrypt(context.Context, *kms.ReEncryptInput, ...func(*kms.Options)) (*kms.ReEncryptOutput, error) {
+	if r.nilOut {
+		return nil, nil
+	}
+	return &kms.ReEncryptOutput{}, nil
+}
+
+// Moving to another KMS key: processes that accept both KMS keys read every
+// wrapped key before, during and after the move, and the real keys stay
+// the same.
+func TestMoveToAnotherKMSKey(t *testing.T) {
+	ctx := context.Background()
+	x := newFixture(t, func(c *awskms.Config) {
+		c.KMSKeyID, c.PreviousKMSKeyIDs, c.CacheDuration = newKMSKey, []string{kmsKey}, -1
+	}, "k1", "k2")
+	k1, k2 := x.key("k1"), x.key("k2")
+	provider := func(kmsKeyID string) *awskms.Provider {
+		p, err := awskms.NewProvider(awskms.Config{Client: x.kms, KMSKeyID: kmsKeyID, Context: map[string]string{"env": "test"}, CacheDuration: -1,
+			Wrapped: func(_ context.Context, id string) ([]byte, error) {
+				x.mu.Lock()
+				defer x.mu.Unlock()
+				return x.store[id], nil
+			}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	// New processes each time: a failure holds a Provider for a second.
+	oldOnly, newOnly := func() *awskms.Provider { return provider(kmsKey) }, func() *awskms.Provider { return provider(newKMSKey) }
+	check := func(step string, p *awskms.Provider, id string, want [32]byte, requests int) {
+		t.Helper()
+		before := x.kms.calls()
+		key, err := p.Resolve(ctx, id)
+		if requests == 0 {
+			unavailable(t, step, key, err)
+			return
+		}
+		if err != nil || key != want {
+			t.Fatalf("%s: %s: %v", step, id, err)
+		}
+		if got := x.kms.calls() - before; got != requests {
+			t.Fatalf("%s: %s: %d requests, want %d", step, id, got, requests)
+		}
+	}
+	// Before: everything is wrapped by the old KMS key. A process that
+	// accepts both asks with the new one first.
+	check("before", x.p, "k1", k1, 2)
+	check("before", x.p, "k2", k2, 2)
+	check("before", oldOnly(), "k1", k1, 1)
+	check("before", newOnly(), "k1", k1, 0)
+
+	rewrap(t, x, "k1", kmsKey, newKMSKey)
+	check("during", x.p, "k1", k1, 1)
+	check("during", x.p, "k2", k2, 2)
+	check("during", newOnly(), "k1", k1, 1)
+	check("during", oldOnly(), "k1", k1, 0)
+
+	rewrap(t, x, "k2", kmsKey, newKMSKey)
+	check("after", x.p, "k2", k2, 1)
+	check("after", newOnly(), "k1", k1, 1)
+	check("after", newOnly(), "k2", k2, 1)
+
+	// Wrapping again under the same KMS key gives another wrapped key of
+	// the same real key.
+	rewrap(t, x, "k1", newKMSKey, newKMSKey)
+	check("same KMS key", newOnly(), "k1", k1, 1)
+}
+
+// Only "another KMS key wrapped this" leads to the next KMS key.
+func TestPreviousKMSKeysAreNotAskedAfterAnotherFailure(t *testing.T) {
+	x := newFixture(t, func(c *awskms.Config) {
+		c.KMSKeyID, c.PreviousKMSKeyIDs = newKMSKey, []string{kmsKey}
+	}, "k1")
+	x.kms.fail = errors.New("AccessDeniedException: " + detail)
+	key, err := x.p.Resolve(context.Background(), "k1")
+	unavailable(t, "access denied", key, err)
+	if x.kms.calls() != 1 {
+		t.Fatalf("%d requests after a failure that is not about the KMS key", x.kms.calls())
+	}
+	// No KMS key of the configuration wrapped the key.
+	y := newFixture(t, func(c *awskms.Config) {
+		c.KMSKeyID, c.PreviousKMSKeyIDs = newKMSKey, []string{"alias/a", "alias/b"}
+	}, "k1")
+	key, err = y.p.Resolve(context.Background(), "k1")
+	unavailable(t, "no KMS key fits", key, err)
+	if y.kms.calls() != 3 || len(y.causes) != 1 {
+		t.Fatalf("%d requests, %d causes", y.kms.calls(), len(y.causes))
+	}
 }

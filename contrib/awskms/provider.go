@@ -19,6 +19,16 @@
 // key in every request, so a wrapped key of another KMS key is refused
 // too. The encryption context is not secret: it appears in AWS CloudTrail.
 //
+// # Changing the KMS key
+//
+// The real keys do not change when the KMS key does, so no value is
+// encrypted again. Automatic and on-demand rotation of a KMS key keep its
+// ID and its earlier key material: wrapped keys stay readable and nothing
+// has to be done. To move to another KMS key, start every process with the
+// new one as Config.KMSKeyID and the old one in Config.PreviousKMSKeyIDs,
+// replace every wrapped key by the result of [RewrapKey], and remove the
+// old KMS key from the configuration after that.
+//
 // # Taking the keys away
 //
 // Disabling the KMS key, or removing the permission kms:Decrypt, stops
@@ -39,6 +49,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -90,6 +101,11 @@ type Config struct {
 	// of another KMS key; an alias that is pointed at another KMS key
 	// therefore makes the keys wrapped so far unavailable. Required.
 	KMSKeyID string
+	// PreviousKMSKeyIDs names KMS keys whose wrapped keys are accepted as
+	// well, while the wrapped keys are moved to KMSKeyID with RewrapKey.
+	// For a wrapped key that KMSKeyID did not wrap, the Provider asks
+	// with each of them in turn. Empty outside of such a move.
+	PreviousKMSKeyIDs []string
 	// Wrapped returns the wrapped key of a real key ID, as GenerateKey
 	// returned it. The Provider calls it before each request to KMS and
 	// does not keep the result. Required.
@@ -114,13 +130,13 @@ type Config struct {
 // Provider resolves real keys that AWS KMS wrapped. It implements
 // reseal.KeyProvider and is safe for concurrent use.
 type Provider struct {
-	client   Decrypter
-	kmsKeyID string
-	wrapped  func(ctx context.Context, keyID string) ([]byte, error)
-	context  map[string]string
-	cache    time.Duration
-	onError  func(string, error)
-	now      func() time.Time
+	client    Decrypter
+	kmsKeyIDs []string // KMSKeyID, then the previous ones
+	wrapped   func(ctx context.Context, keyID string) ([]byte, error)
+	context   map[string]string
+	cache     time.Duration
+	onError   func(string, error)
+	now       func() time.Time
 
 	mu      sync.Mutex
 	entries map[string]*entry
@@ -160,6 +176,13 @@ func NewProvider(cfg Config) (*Provider, error) {
 	if cfg.KMSKeyID == "" {
 		return nil, fmt.Errorf("%w: KMS key ID is empty", ErrInvalidArgument)
 	}
+	kmsKeyIDs := []string{cfg.KMSKeyID}
+	for _, previous := range cfg.PreviousKMSKeyIDs {
+		if previous == "" || slices.Contains(kmsKeyIDs, previous) {
+			return nil, fmt.Errorf("%w: a previous KMS key ID is empty or named twice", ErrInvalidArgument)
+		}
+		kmsKeyIDs = append(kmsKeyIDs, previous)
+	}
 	if cfg.Wrapped == nil {
 		return nil, fmt.Errorf("%w: wrapped is nil", ErrInvalidArgument)
 	}
@@ -175,7 +198,7 @@ func NewProvider(cfg Config) (*Provider, error) {
 		pairs[name] = value
 	}
 	return &Provider{
-		client: cfg.Client, kmsKeyID: cfg.KMSKeyID, wrapped: cfg.Wrapped,
+		client: cfg.Client, kmsKeyIDs: kmsKeyIDs, wrapped: cfg.Wrapped,
 		context: pairs, cache: cache, onError: cfg.OnError,
 		now: time.Now, entries: make(map[string]*entry),
 	}, nil
@@ -283,12 +306,21 @@ func (p *Provider) unwrap(ctx context.Context, keyID string) ([keySize]byte, err
 	if len(wrapped) == 0 {
 		return key, errors.New("read the wrapped key: it is empty")
 	}
-	out, err := p.client.Decrypt(ctx, &kms.DecryptInput{
-		CiphertextBlob:      wrapped,
-		KeyId:               aws.String(p.kmsKeyID),
-		EncryptionContext:   encryptionContext(keyID, p.context),
-		EncryptionAlgorithm: types.EncryptionAlgorithmSpecSymmetricDefault,
-	})
+	var out *kms.DecryptOutput
+	for i, kmsKeyID := range p.kmsKeyIDs {
+		out, err = p.client.Decrypt(ctx, &kms.DecryptInput{
+			CiphertextBlob:      wrapped,
+			KeyId:               aws.String(kmsKeyID),
+			EncryptionContext:   encryptionContext(keyID, p.context),
+			EncryptionAlgorithm: types.EncryptionAlgorithmSpecSymmetricDefault,
+		})
+		// Only "another KMS key wrapped this" leads to the next KMS
+		// key; any other failure is the answer.
+		var another *types.IncorrectKeyException
+		if err == nil || !errors.As(err, &another) || i == len(p.kmsKeyIDs)-1 {
+			break
+		}
+	}
 	if err != nil {
 		return key, fmt.Errorf("decrypt: %w", err)
 	}
