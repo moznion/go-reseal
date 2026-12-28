@@ -10,10 +10,11 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/moznion/go-reseal"
 	"github.com/moznion/go-reseal/contrib/postgres"
+	"github.com/moznion/go-reseal/contrib/postgres/pgxnotifier"
 	"github.com/moznion/go-reseal/managed"
 )
 
-var _ managed.KeyNotifier = (*postgres.Notifier)(nil)
+var _ managed.KeyNotifier = (*pgxnotifier.Notifier)(nil)
 
 // An Engine that polls every 30 minutes follows a switch within seconds
 // when the PostgreSQL notifier is set, also after the server has ended the
@@ -43,7 +44,7 @@ func TestNotifierOnPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	var connects, pid atomic.Uint32
-	notifier, err := postgres.NewNotifier(postgres.NotifierConfig{Connect: func(ctx context.Context) (*pgx.Conn, error) {
+	notifier, err := pgxnotifier.New(pgxnotifier.Config{Connect: func(ctx context.Context) (*pgx.Conn, error) {
 		conn, err := pgx.Connect(ctx, os.Getenv("RESEAL_TEST_POSTGRES_DSN"))
 		if err == nil {
 			pid.Store(conn.PgConn().PID())
