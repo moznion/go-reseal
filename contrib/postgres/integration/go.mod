@@ -10,6 +10,7 @@ require (
 	github.com/jackc/pgx/v5 v5.14.1
 	github.com/moznion/go-reseal v0.0.0
 	github.com/moznion/go-reseal/contrib/postgres v0.0.0
+	github.com/moznion/go-reseal/contrib/postgres/pgxnotifier v0.0.0
 )
 
 require (
@@ -23,4 +24,5 @@ require (
 replace (
 	github.com/moznion/go-reseal => ../../..
 	github.com/moznion/go-reseal/contrib/postgres => ..
+	github.com/moznion/go-reseal/contrib/postgres/pgxnotifier => ../pgxnotifier
 )

@@ -596,7 +596,7 @@ EngineConfig の Notifier に KeyNotifier を設定すると、鍵集合の変�
 
 PostgreSQL LISTEN / NOTIFY や Redis Pub/Sub を使う実装は、コアと managed の外に置く。
 
-contrib/postgres は通知を送るトリガーとチャネル名を提供し、そのサブパッケージ pgxnotifier の Notifier が PostgreSQL の LISTEN で通知を受ける。LISTEN には pgx/v5 の接続が必要なため、Notifier を別のパッケージに置く。contrib/postgres 自体は database/sql だけを使い、pgx をリンクしない。
+contrib/postgres は通知を送るトリガーとチャネル名を提供し、別モジュール contrib/postgres/pgxnotifier の Notifier が PostgreSQL の LISTEN で通知を受ける。LISTEN には pgx/v5 の接続が必要なため、Notifier を別のモジュールに置く。contrib/postgres 自体は database/sql だけを使い、pgx を require しない。
 
 - 鍵集合の表に、文単位のトリガーを追加する。鍵集合の行を追加または更新する文がコミットされると、チャネル `reseal_key_sets` に通知が送られる。世代の変更は鍵集合の Revision を増やすため、同じく通知される。ロールバックされた変更は通知されない。
 - 通知にペイロードはない。鍵集合名や実鍵 ID は通知に含まれない。
