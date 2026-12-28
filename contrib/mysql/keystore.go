@@ -42,15 +42,21 @@ var (
 	// statement on its own. Its next read could come from the snapshot of
 	// an earlier one, so its answer confirms nothing.
 	ErrNoAutocommit = errors.New("reseal/mysql: the connection does not autocommit")
+	// ErrReadUncommitted reports a connection whose isolation level is
+	// READ UNCOMMITTED. It can read a change the administrator has not
+	// committed and may still roll back, so its answer confirms nothing.
+	ErrReadUncommitted = errors.New("reseal/mysql: the connection reads uncommitted data")
 )
 
 // loadKeySets reads the named key sets with their generations in one
 // statement, and so in one snapshot; %s is the list of placeholders. A key
 // set without generations yields one row with NULL in the generation's
 // columns. The deadline is read as microseconds since 1970 in UTC, so that
-// neither the session's time zone nor the driver's settings change it.
+// neither the session's time zone nor the driver's settings change it. The
+// first three columns describe the server and the connection that answer.
 const loadKeySets = `
 SELECT (@@global.read_only OR @@global.super_read_only OR @@global.innodb_read_only), @@session.autocommit,
+       @@session.transaction_isolation,
        s.key_name, s.revision, s.lease_seconds,
        v.version, v.key_id, v.can_encrypt, v.can_decrypt,
        TIMESTAMPDIFF(MICROSECOND, '1970-01-01 00:00:00', v.expires_at), v.max_encryptions
@@ -68,7 +74,8 @@ type KeyStore struct {
 var _ managed.KeyMetadataStore = (*KeyStore)(nil)
 
 // NewKeyStore returns a KeyStore that reads through db. db must connect to
-// the source server with autocommit on, and every connection must use the
+// the source server with autocommit on and an isolation level of READ
+// COMMITTED or above, and every connection must use the
 // default database that holds the tables the administrator maintains; see
 // the package documentation.
 func NewKeyStore(db *sql.DB) (*KeyStore, error) {
@@ -82,7 +89,8 @@ func NewKeyStore(db *sql.DB) (*KeyStore, error) {
 // statement outside any transaction. A key set that has no row, or whose
 // rows hold values outside the ranges of [KeySetSchema], is left out. Load
 // fails with [ErrNotPrimary] when the server is read-only, with
-// [ErrNoAutocommit] when the connection does not autocommit, and with
+// [ErrNoAutocommit] when the connection does not autocommit, with
+// [ErrReadUncommitted] when its isolation level is READ UNCOMMITTED, and with
 // [ErrInvalidArgument] for a name the table cannot store; other errors wrap
 // the driver's error.
 func (s *KeyStore) Load(ctx context.Context, keyNames []string) ([]managed.KeySetState, error) {
@@ -110,7 +118,7 @@ func (s *KeyStore) Load(ctx context.Context, keyNames []string) ([]managed.KeySe
 	)
 	for rows.Next() {
 		var r keySetRow
-		if err := rows.Scan(&r.readOnly, &r.autocommit, &r.keyName, &r.revision, &r.lease,
+		if err := rows.Scan(&r.readOnly, &r.autocommit, &r.isolation, &r.keyName, &r.revision, &r.lease,
 			&r.version, &r.keyID, &r.canEncrypt, &r.canDecrypt, &r.expiresAt, &r.maxEncryptions); err != nil {
 			return nil, fmt.Errorf("reseal/mysql: load key sets: %w", err)
 		}
@@ -119,6 +127,13 @@ func (s *KeyStore) Load(ctx context.Context, keyNames []string) ([]managed.KeySe
 		}
 		if r.autocommit != 1 {
 			return nil, ErrNoAutocommit
+		}
+		// Only the levels that read committed data. A level this code
+		// does not know is refused as well.
+		switch string(r.isolation) {
+		case "READ-COMMITTED", "REPEATABLE-READ", "SERIALIZABLE":
+		default:
+			return nil, ErrReadUncommitted
 		}
 		name := string(r.keyName)
 		st, ok := r.state(name)
@@ -158,6 +173,7 @@ func (s *KeyStore) Load(ctx context.Context, keyNames []string) ([]managed.KeySe
 type keySetRow struct {
 	readOnly       int64
 	autocommit     int64
+	isolation      []byte
 	keyName        []byte
 	revision       int64
 	lease          sql.NullInt64

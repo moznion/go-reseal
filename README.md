@@ -378,7 +378,8 @@ store, with these differences:
   `innodb_read_only`. Run every replica with `read_only` on: a writable
   replica cannot be told from the source.
 - The store refuses a connection without autocommit, whose reads could come
-  from the snapshot of an earlier one.
+  from the snapshot of an earlier one, and a connection with the isolation
+  level `READ UNCOMMITTED`, which would read a switch that is not committed.
 - `TRUNCATE` fires no trigger. Give the administrator's account no `DROP`
   privilege on `encryption_key_versions`.
 

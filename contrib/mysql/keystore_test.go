@@ -596,6 +596,68 @@ func TestReadOnlyServerAndNoAutocommitOnMySQL(t *testing.T) {
 	}
 }
 
+// A connection with READ UNCOMMITTED would show the Engine a switch the
+// administrator has not committed. The store refuses it; the levels that
+// read committed data see the state before the switch, and the committed
+// one after the roll-back.
+func TestReadUncommittedIsRefusedOnMySQL(t *testing.T) {
+	db := openKeyDB(t)
+	exec(t, db, addSet, "pii")
+	exec(t, db, addVersion, "pii", 1, "k1", true, true, expiry, 10)
+	exec(t, db, addVersion, "pii", 2, "k2", false, true, expiry, 10)
+	committed := one(t, newKeyStore(t, db), "pii")
+
+	dirty := connect(t, map[string]string{"transaction_isolation": "'READ-UNCOMMITTED'"})
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, q := range []string{
+		"UPDATE encryption_key_versions SET can_encrypt = 0 WHERE key_name = 'pii' AND version = 1",
+		"UPDATE encryption_key_versions SET can_encrypt = 1 WHERE key_name = 'pii' AND version = 2",
+	} {
+		if _, err := tx.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The connection does see the open switch.
+	var revision uint64
+	if err := dirty.QueryRow("SELECT revision FROM encryption_key_sets WHERE key_name = 'pii'").Scan(&revision); err != nil || revision <= committed.Revision {
+		t.Fatalf("the connection read revision %d, %v; the committed one is %d", revision, err, committed.Revision)
+	}
+	if states, err := newKeyStore(t, dirty).Load(context.Background(), []string{"pii"}); !errors.Is(err, mysql.ErrReadUncommitted) || states != nil {
+		t.Fatalf("with READ UNCOMMITTED: %v, %v", states, err)
+	}
+	for _, level := range []string{"READ-COMMITTED", "REPEATABLE-READ", "SERIALIZABLE"} {
+		reader := connect(t, map[string]string{"transaction_isolation": "'" + level + "'", "innodb_lock_wait_timeout": "1"})
+		states, err := newKeyStore(t, reader).Load(context.Background(), []string{"pii"})
+		if level == "SERIALIZABLE" {
+			// Its read waits for the administrator's locks and gives
+			// up; it shows nothing uncommitted.
+			if err == nil && !sameStates(states, []managed.KeySetState{committed}) {
+				t.Fatalf("%s: %+v", level, states)
+			}
+			continue
+		}
+		if err != nil || !sameStates(states, []managed.KeySetState{committed}) {
+			t.Fatalf("%s during the open switch: %+v, %v", level, states, err)
+		}
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	for _, level := range []string{"READ-COMMITTED", "REPEATABLE-READ", "SERIALIZABLE"} {
+		reader := connect(t, map[string]string{"transaction_isolation": "'" + level + "'"})
+		if got := one(t, newKeyStore(t, reader), "pii"); !sameStates([]managed.KeySetState{got}, []managed.KeySetState{committed}) {
+			t.Fatalf("%s after the roll-back: %+v, want %+v", level, got, committed)
+		}
+	}
+	if states, err := newKeyStore(t, dirty).Load(context.Background(), []string{"pii"}); !errors.Is(err, mysql.ErrReadUncommitted) || states != nil {
+		t.Fatalf("with READ UNCOMMITTED after the roll-back: %v, %v", states, err)
+	}
+}
+
 // --- a database that answers with prepared rows ---
 
 // fakeDB answers every query with rows, or fails with err.
@@ -640,7 +702,7 @@ type fakeRows struct {
 	err  error
 }
 
-func (r *fakeRows) Columns() []string { return make([]string, 11) }
+func (r *fakeRows) Columns() []string { return make([]string, 12) }
 func (r *fakeRows) Close() error      { return nil }
 func (r *fakeRows) Next(dest []driver.Value) error {
 	if len(r.rows) == 0 {
@@ -655,12 +717,12 @@ func (r *fakeRows) Next(dest []driver.Value) error {
 }
 
 // row is one row of the store's query, from a writable server with
-// autocommit on.
+// autocommit on and the default isolation level.
 func row(name string, revision int64, lease any, version any, keyID any, enc, dec any, expires any, limit any) []driver.Value {
 	if id, ok := keyID.(string); ok {
 		keyID = []byte(id)
 	}
-	return []driver.Value{int64(0), int64(1), []byte(name), revision, lease, version, keyID, enc, dec, expires, limit}
+	return []driver.Value{int64(0), int64(1), []byte("REPEATABLE-READ"), []byte(name), revision, lease, version, keyID, enc, dec, expires, limit}
 }
 
 func good(name string, version int64) []driver.Value {
@@ -672,14 +734,19 @@ func good(name string, version int64) []driver.Value {
 func TestReadOnlyServerAndOpenSnapshotAreRefused(t *testing.T) {
 	for name, tc := range map[string]struct {
 		readOnly, autocommit int64
+		isolation            string
 		want                 error
 	}{
-		"read-only":     {1, 1, mysql.ErrNotPrimary},
-		"no autocommit": {0, 0, mysql.ErrNoAutocommit},
-		"both":          {1, 0, mysql.ErrNotPrimary},
+		"read-only":        {1, 1, "REPEATABLE-READ", mysql.ErrNotPrimary},
+		"no autocommit":    {0, 0, "REPEATABLE-READ", mysql.ErrNoAutocommit},
+		"both":             {1, 0, "REPEATABLE-READ", mysql.ErrNotPrimary},
+		"read uncommitted": {0, 1, "READ-UNCOMMITTED", mysql.ErrReadUncommitted},
+		"unknown level":    {0, 1, "SNAPSHOT", mysql.ErrReadUncommitted},
+		"no level":         {0, 1, "", mysql.ErrReadUncommitted},
+		"all three":        {1, 0, "READ-UNCOMMITTED", mysql.ErrNotPrimary},
 	} {
 		last := good("pii", 1)
-		last[0], last[1] = tc.readOnly, tc.autocommit
+		last[0], last[1], last[2] = tc.readOnly, tc.autocommit, []byte(tc.isolation)
 		fake := &fakeDB{rows: [][]driver.Value{good("a", 1), last}}
 		states, err := newKeyStore(t, sql.OpenDB(fake)).Load(context.Background(), []string{"a", "pii"})
 		if !errors.Is(err, tc.want) || states != nil {

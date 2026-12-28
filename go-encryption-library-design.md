@@ -515,6 +515,7 @@ contrib/mysql の KeyStore は、PostgreSQL と同じ 2 つの表を 1 つの SE
 | 暗号化期限がタイムゾーンで変わらない | DATETIME(6) に UTC で保存し、1970 年からのマイクロ秒として読む |
 | レプリカの応答で Lease を延長しない | SELECT 文が read_only、super_read_only、innodb_read_only を返し、いずれかが有効なら KeyStore がエラーを返す。レプリカは read_only を有効にして運用する |
 | 以前のスナップショットを再利用しない | SELECT 文が接続の autocommit を返し、無効なら KeyStore がエラーを返す |
+| 未コミットの変更を読まない | SELECT 文が接続の分離レベルを返し、READ COMMITTED、REPEATABLE READ、SERIALIZABLE 以外なら KeyStore がエラーを返す |
 | Revision が戻らない | 小さい Revision への UPDATE と鍵集合の DELETE をトリガーが拒否する。TRUNCATE はトリガーを起動しないため、管理者のアカウントに世代の表の DROP 権限を与えない |
 
 #### 起動・定期取得・切替

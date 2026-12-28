@@ -45,8 +45,10 @@
 // The KeyStore only reads. Give its account SELECT on the two tables and
 // nothing else. It reads with one statement and relies on autocommit, so
 // that no read reuses the snapshot of an earlier one; a connection without
-// autocommit is refused with [ErrNoAutocommit]. Connect it to the source
-// server: an answer from a replica can be behind. The KeyStore refuses a
+// autocommit is refused with [ErrNoAutocommit]. A connection with the
+// isolation level READ UNCOMMITTED would read a switch the administrator
+// has not committed; it is refused with [ErrReadUncommitted]. Connect it to
+// the source server: an answer from a replica can be behind. It refuses a
 // server that reports read_only, super_read_only or innodb_read_only with
 // [ErrNotPrimary]; run every replica with read_only on, because a writable
 // replica cannot be told from the source. A proxy that answers from a cache
