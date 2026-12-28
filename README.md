@@ -572,6 +572,16 @@ or after the lease, that a contradicting state is never applied and stops
 encryption, and that the applied Revision never goes back. Four variants
 that drop one rule each must violate a property.
 
+`spec/managed.qnt` joins the two for two processes that write one key set
+with two real keys: each has its own Engine and its own slots, and both
+draw on one allocator. It checks that the limit of a real key holds over
+both processes, that a value is sealed with the real key whose slot was
+taken, also when the key set switches to the other real key while a
+writer waits, and the rules of the lease. The TLC model checker explores
+every reachable state of a small size (`--backend=tlc`), and a simulation
+covers a larger one. Three variants that drop one rule each must violate a
+property.
+
 `quint verify` runs the Apalache model checker and needs Java; `mise.toml`
 pins Java and Node for it. The module `sealWithoutRecheck` omits the deadline
 check after `Consume`. `spec/expect-violation.sh` checks that it violates
