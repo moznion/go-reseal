@@ -454,6 +454,11 @@ store, with these differences:
   the administrator's connection. A key set is inserted once, and a
   statement with `OR REPLACE` that would give a generation another real key
   or delete the current generation is refused.
+- The store refuses a connection with `PRAGMA read_uncommitted` on, whether
+  or not the connection uses a shared cache. In shared-cache mode it would
+  read a switch that another connection of the process has not committed.
+  `Load` reads the setting with a `PRAGMA` statement on the connection that
+  then reads the key sets.
 - When instances with files of their own use the same real key, keep the
   key sets and the usage record in a shared database instead.
 
