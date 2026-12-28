@@ -102,7 +102,7 @@ func (c *fileConn) QueryContext(_ context.Context, query string, args []driver.N
 		return &fileRows{cols: 3, values: rows}, nil
 	case q == "PRAGMA synchronous":
 		return &fileRows{cols: 1, values: [][]driver.Value{{c.d.synchronous}}}, nil
-	case strings.HasPrefix(q, "SELECT count(*) FROM sqlite_schema"):
+	case strings.HasPrefix(q, "SELECT count(*) FROM main.sqlite_schema"):
 		n := int64(1)
 		if c.d.noTable {
 			n = 0
@@ -156,7 +156,7 @@ func (c *fileConn) ExecContext(_ context.Context, query string, args []driver.Na
 			return nil, errors.New("no transaction is active")
 		}
 		c.inTx, c.pending = false, 0
-	case strings.HasPrefix(q, "UPDATE encryption_key_usage"):
+	case strings.HasPrefix(q, "UPDATE main.encryption_key_usage"):
 		if !c.inTx || len(args) != 4 || args[1].Value != "k" {
 			return nil, errors.New("unexpected update")
 		}
