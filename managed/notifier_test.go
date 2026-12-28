@@ -489,3 +489,43 @@ func TestNotificationsConcurrently(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 }
+
+// Close ends the listener also when the wait that is ending reports that
+// its time was up: the Notifier is not called after Close.
+func TestListenIsNotCalledAfterClose(t *testing.T) {
+	n := newNotifier()
+	n.behave = func(ctx context.Context, call int, changed func()) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	// The wait of the listener claims that its time was up, whatever the
+	// context says; the poller's waits end with the context.
+	wait := func(ctx context.Context, d time.Duration) bool {
+		if d >= poll*9/10 {
+			<-ctx.Done()
+			return false
+		}
+		return true
+	}
+	e, err := managed.NewEngineWithTimer(ctx, managed.EngineConfig{
+		Store: newStore(piiV1()), Keys: engineKeys, Consume: newCounter(nil).Consume, KeyNames: []string{"pii"},
+		LeaseDuration: lease, LoadTimeout: loadTimeout, PollInterval: poll, Notifier: n,
+	}, newClock().Now, wait)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.waitListening(t)
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		_ = e.Close()
+	}()
+	select {
+	case <-closed:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Close did not return")
+	}
+	if n.listens() != 1 {
+		t.Fatalf("%d calls of Listen", n.listens())
+	}
+}

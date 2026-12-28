@@ -279,6 +279,11 @@ func (e *Engine) listen() {
 		if e.listenOnce() {
 			failures = 0
 		}
+		// Checked on its own: a wait that ends together with Close may
+		// report either, and the Notifier is not called after Close.
+		if e.ctx.Err() != nil {
+			return
+		}
 		if !e.wait(e.ctx, min(backoff(failures), e.cfg.PollInterval)) {
 			return
 		}
@@ -424,7 +429,8 @@ func (e *Engine) renewWithin() (time.Duration, bool) {
 	return max(left/2, minRenewWait), true
 }
 
-// Close stops the background polling and waits for a Load in flight to end.
+// Close stops the background polling, ends the Notifier's Listen through
+// its context, and waits for both and for a Load in flight to end.
 // Afterwards every operation and Refresh fail with ErrClosed. A call that is
 // waiting for a key or a usage slot fails with ErrClosed when its wait ends:
 // it returns no plaintext and spends no further slot. Every call of Close
