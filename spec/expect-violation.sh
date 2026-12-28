@@ -5,7 +5,9 @@
 # or a run without a violation fails.
 #
 # usage: spec/expect-violation.sh <main module> <invariant> <state pattern>
-# SPEC selects the model file (default spec/seal.qnt).
+# SPEC selects the model file (default spec/seal.qnt). BACKEND selects the
+# checker (default apalache, which explores up to MAX_STEPS steps; tlc
+# explores every reachable state).
 set -u
 
 if [ "$#" -ne 3 ]; then
@@ -20,7 +22,12 @@ quint=${QUINT:-npx --yes @informalsystems/quint@0.35.1}
 
 echo "EXPECTED VIOLATION: $main must violate $invariant; the checker's \"[violation]\" and \"error: found a counterexample\" below are the expected result"
 
-out=$($quint verify "$spec" --main="$main" --invariant="$invariant" --max-steps="${MAX_STEPS:-20}" 2>&1)
+backend=${BACKEND:-apalache}
+if [ "$backend" = apalache ]; then
+  out=$($quint verify "$spec" --main="$main" --invariant="$invariant" --max-steps="${MAX_STEPS:-20}" 2>&1)
+else
+  out=$($quint verify "$spec" --main="$main" --invariant="$invariant" --backend="$backend" 2>&1)
+fi
 status=$?
 # On GitHub Actions the checker's output is folded, so that the log shows the
 # EXPECTED VIOLATION and OK/FAIL lines and not the checker's own "error:".

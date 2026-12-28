@@ -761,8 +761,18 @@ or after the lease, that a contradicting state is never applied and stops
 encryption, and that the applied Revision never goes back. Four variants
 that drop one rule each must violate a property.
 
-The code is tested against these two models (model-based testing). Quint
-writes runs of a model as traces; a test makes the code take the same
+`spec/managed.qnt` joins the two for two processes that write one key set
+with two real keys: each has its own Engine and its own slots, and both
+draw on one allocator. It checks that the limit of a real key holds over
+both processes, that a value is sealed with the real key whose slot was
+taken, also when the key set switches to the other real key while a
+writer waits, and the rules of the lease. The TLC model checker explores
+every reachable state of a small size (`--backend=tlc`), and a simulation
+covers a larger one. Four variants that drop one rule each must violate a
+property.
+
+The code is tested against the lease model and the budget model
+(model-based testing). Quint writes runs of a model as traces; a test makes the code take the same
 steps, with everything around it under the test's control, and compares
 what the code holds with the state of the model after every step.
 `TestEngineFollowsTheLeaseModel` replays the lease model on a
