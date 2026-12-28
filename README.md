@@ -771,6 +771,22 @@ every reachable state of a small size (`--backend=tlc`), and a simulation
 covers a larger one. Four variants that drop one rule each must violate a
 property.
 
+The code is tested against the lease model and the budget model
+(model-based testing). Quint writes runs of a model as traces; a test makes the code take the same
+steps, with everything around it under the test's control, and compares
+what the code holds with the state of the model after every step.
+`TestEngineFollowsTheLeaseModel` replays the lease model on a
+`managed.Engine`, and `TestUsageBudgetFollowsTheBudgetModel` the budget
+model on a `managed.UsageBudget`. `go test` replays the traces in
+`managed/testdata/mbt`; CI writes new ones on every run. To write and
+replay your own:
+
+```sh
+spec/mbt-traces.sh lease /tmp/traces 2000
+spec/mbt-traces.sh budget /tmp/traces 2000
+RESEAL_MBT_DIR=/tmp/traces go test -run 'FollowsThe.*Model' ./managed/
+```
+
 `quint verify` runs the Apalache model checker and needs Java; `mise.toml`
 pins Java and Node for it. The module `sealWithoutRecheck` omits the deadline
 check after `Consume`. `spec/expect-violation.sh` checks that it violates

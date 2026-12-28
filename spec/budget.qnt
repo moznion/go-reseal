@@ -240,6 +240,26 @@ module budget {
     restart,
   }
 
+  // The steps of step, for writing traces. A restart, a retirement and
+  // another declared limit are possible in every state and would crowd out
+  // the other steps in a random run, so they are taken less often here.
+  // Every run of walk is a run of step.
+  action walk = {
+    nondet dice = oneOf(0.to(19))
+    any {
+      consume,
+      send,
+      record,
+      refuse,
+      deliver,
+      lose,
+      applyAgain,
+      all { dice < 4, redeclare },
+      all { dice == 0, retire },
+      all { dice == 1, restart },
+    }
+  }
+
   val withinRecord = used + remaining <= allocated
 
   val withinLimit = and {
