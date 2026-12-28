@@ -1,0 +1,313 @@
+// Package awskms provides a reseal.KeyProvider whose real keys are wrapped
+// by AWS KMS. It is a separate module so that the reseal core stays free of
+// the AWS SDK.
+//
+// A real key is 32 random bytes that KMS generated and encrypted under a
+// KMS key. Only the encrypted form, the wrapped key, is stored: next to the
+// key sets, in a file or in a parameter store. A [Provider] reads the
+// wrapped key of a real key ID, has KMS decrypt it, and keeps the result in
+// memory for a limited time, so that an Engine calls KMS once per real key
+// and cache period and not once per value. The stored format of reseal and
+// every limit of an Engine are the same as with any other KeyProvider.
+//
+// # What KMS checks
+//
+// Every wrapped key is bound to its real key ID: [GenerateKey] and the
+// Provider send the encryption context "reseal:key_id" with that ID, plus
+// the pairs of Config.Context. KMS refuses a wrapped key that is presented
+// for another real key ID or with other pairs. The Provider names the KMS
+// key in every request, so a wrapped key of another KMS key is refused
+// too. The encryption context is not secret: it appears in AWS CloudTrail.
+//
+// # Taking the keys away
+//
+// Disabling the KMS key, or removing the permission kms:Decrypt, stops
+// every process within Config.CacheDuration: a cached key is not used
+// beyond that time. Until then a process encrypts and decrypts with the
+// key it holds; where that is too long, revoke the key in the key set
+// store as well.
+//
+// # Errors
+//
+// Resolve reports every failure as [ErrUnavailable], or as the error of the
+// context when that ended. The errors of KMS and of Config.Wrapped are not
+// wrapped, because they can contain identifiers and request details;
+// Config.OnError receives them.
+package awskms
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/kms"
+	"github.com/aws/aws-sdk-go-v2/service/kms/types"
+	"github.com/moznion/go-reseal"
+)
+
+// Error classes of this package, for use with [errors.Is].
+var (
+	// ErrInvalidArgument reports a configuration or an argument that the
+	// package refuses.
+	ErrInvalidArgument = errors.New("reseal/awskms: invalid argument")
+	// ErrUnavailable reports that a real key could not be obtained: its
+	// wrapped key could not be read, KMS refused or failed, or the result
+	// was not a key of 32 bytes.
+	ErrUnavailable = errors.New("reseal/awskms: key unavailable")
+)
+
+// ContextKeyID is the name of the encryption context pair that binds a
+// wrapped key to its real key ID.
+const ContextKeyID = "reseal:key_id"
+
+const (
+	// DefaultCacheDuration is how long a Provider uses a key without
+	// asking KMS again when Config.CacheDuration is zero.
+	DefaultCacheDuration = 5 * time.Minute
+	// failureHold is how long a Provider answers for a real key from its
+	// last failure, so that an outage does not turn every operation into
+	// a request to KMS.
+	failureHold = time.Second
+	keySize     = 32
+)
+
+// Decrypter is the part of the KMS client a Provider uses. *kms.Client
+// implements it.
+type Decrypter interface {
+	Decrypt(ctx context.Context, in *kms.DecryptInput, opts ...func(*kms.Options)) (*kms.DecryptOutput, error)
+}
+
+// Config configures a Provider.
+type Config struct {
+	// Client calls KMS. Required.
+	Client Decrypter
+	// KMSKeyID names the KMS key that wrapped the real keys: a key ID, a
+	// key ARN, an alias name or an alias ARN. KMS refuses a wrapped key
+	// of another KMS key. Required.
+	KMSKeyID string
+	// Wrapped returns the wrapped key of a real key ID, as GenerateKey
+	// returned it. The Provider calls it before each request to KMS and
+	// does not keep the result. Required.
+	Wrapped func(ctx context.Context, keyID string) ([]byte, error)
+	// Context holds pairs that are added to the encryption context of
+	// every request, for example the environment. They must be the pairs
+	// GenerateKey was called with, and must not use the name
+	// ContextKeyID. The values are not secret.
+	Context map[string]string
+	// CacheDuration is how long a key is used without asking KMS again.
+	// Zero means DefaultCacheDuration. A negative value turns the cache
+	// off: every Resolve calls Wrapped and KMS.
+	CacheDuration time.Duration
+	// OnError, when set, receives the cause of every failed attempt to
+	// obtain a key. The cause can contain identifiers and request
+	// details of AWS: treat it as sensitive. It is called from the
+	// goroutine of a Resolve and must not block.
+	OnError func(keyID string, cause error)
+}
+
+// Provider resolves real keys that AWS KMS wrapped. It implements
+// reseal.KeyProvider and is safe for concurrent use.
+type Provider struct {
+	client   Decrypter
+	kmsKeyID string
+	wrapped  func(ctx context.Context, keyID string) ([]byte, error)
+	context  map[string]string
+	cache    time.Duration
+	onError  func(string, error)
+	now      func() time.Time
+
+	mu      sync.Mutex
+	entries map[string]*entry
+}
+
+var _ reseal.KeyProvider = (*Provider)(nil)
+
+// entry is what the Provider knows about one real key ID.
+type entry struct {
+	key      [keySize]byte
+	until    time.Time // the key is used before this time
+	failedAt time.Time // the last failure, zero after a success
+	hasKey   bool
+	pending  chan struct{} // closed when the request in flight ends
+}
+
+// NewProvider returns a Provider. It calls neither Wrapped nor KMS; the
+// first Resolve of a real key does.
+func NewProvider(cfg Config) (*Provider, error) {
+	if cfg.Client == nil {
+		return nil, fmt.Errorf("%w: client is nil", ErrInvalidArgument)
+	}
+	if cfg.KMSKeyID == "" {
+		return nil, fmt.Errorf("%w: KMS key ID is empty", ErrInvalidArgument)
+	}
+	if cfg.Wrapped == nil {
+		return nil, fmt.Errorf("%w: wrapped is nil", ErrInvalidArgument)
+	}
+	if err := checkContext(cfg.Context); err != nil {
+		return nil, err
+	}
+	cache := cfg.CacheDuration
+	if cache == 0 {
+		cache = DefaultCacheDuration
+	}
+	pairs := make(map[string]string, len(cfg.Context))
+	for name, value := range cfg.Context {
+		pairs[name] = value
+	}
+	return &Provider{
+		client: cfg.Client, kmsKeyID: cfg.KMSKeyID, wrapped: cfg.Wrapped,
+		context: pairs, cache: cache, onError: cfg.OnError,
+		now: time.Now, entries: make(map[string]*entry),
+	}, nil
+}
+
+// Resolve returns the real key of keyID. It answers from memory while the
+// key is within its cache period, and otherwise reads the wrapped key and
+// asks KMS; callers that ask for the same real key meanwhile wait for that
+// one request. For a second after a failure it fails without a request.
+//
+// It fails with [ErrUnavailable], or with the error of ctx when ctx ended.
+func (p *Provider) Resolve(ctx context.Context, keyID string) ([keySize]byte, error) {
+	if keyID == "" || !utf8.ValidString(keyID) {
+		return [keySize]byte{}, fmt.Errorf("%w: invalid real key ID", ErrUnavailable)
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return [keySize]byte{}, err
+		}
+		p.mu.Lock()
+		e := p.entries[keyID]
+		if e == nil {
+			e = &entry{}
+			p.entries[keyID] = e
+		}
+		now := p.now()
+		if e.hasKey && now.Before(e.until) {
+			key := e.key
+			p.mu.Unlock()
+			return key, nil
+		}
+		if pending := e.pending; pending != nil {
+			p.mu.Unlock()
+			select {
+			case <-pending:
+				// Read the outcome under the lock, as any caller.
+				continue
+			case <-ctx.Done():
+				return [keySize]byte{}, ctx.Err()
+			}
+		}
+		if !e.failedAt.IsZero() && now.Sub(e.failedAt) >= 0 && now.Sub(e.failedAt) < failureHold {
+			p.mu.Unlock()
+			return [keySize]byte{}, fmt.Errorf("%w: the last attempt failed", ErrUnavailable)
+		}
+		pending := make(chan struct{})
+		e.pending = pending
+		p.mu.Unlock()
+
+		key, cause := p.unwrap(ctx, keyID)
+
+		p.mu.Lock()
+		e.pending = nil
+		clear(e.key[:])
+		e.hasKey = false
+		switch {
+		case cause == nil:
+			e.failedAt = time.Time{}
+			if p.cache > 0 {
+				e.key, e.hasKey = key, true
+			}
+			// The period counts from before the request: KMS allowed
+			// the key at some time after that.
+			e.until = now.Add(p.cache)
+		case ctx.Err() != nil:
+			// The caller gave up; that says nothing about the key.
+			// Whoever waits asks again.
+		default:
+			e.failedAt = p.now()
+		}
+		p.mu.Unlock()
+		close(pending)
+
+		if cause == nil {
+			return key, nil
+		}
+		clear(key[:])
+		if err := ctx.Err(); err != nil {
+			return [keySize]byte{}, err
+		}
+		if p.onError != nil {
+			p.onError(keyID, cause)
+		}
+		return [keySize]byte{}, fmt.Errorf("%w: the key could not be unwrapped", ErrUnavailable)
+	}
+}
+
+// unwrap reads the wrapped key and has KMS decrypt it.
+func (p *Provider) unwrap(ctx context.Context, keyID string) ([keySize]byte, error) {
+	var key [keySize]byte
+	wrapped, err := p.wrapped(ctx, keyID)
+	if err != nil {
+		return key, fmt.Errorf("read the wrapped key: %w", err)
+	}
+	if len(wrapped) == 0 {
+		return key, errors.New("read the wrapped key: it is empty")
+	}
+	out, err := p.client.Decrypt(ctx, &kms.DecryptInput{
+		CiphertextBlob:      wrapped,
+		KeyId:               aws.String(p.kmsKeyID),
+		EncryptionContext:   encryptionContext(keyID, p.context),
+		EncryptionAlgorithm: types.EncryptionAlgorithmSpecSymmetricDefault,
+	})
+	if err != nil {
+		return key, fmt.Errorf("decrypt: %w", err)
+	}
+	if out == nil {
+		return key, errors.New("decrypt: no output")
+	}
+	defer clear(out.Plaintext)
+	if len(out.Plaintext) != keySize {
+		return key, fmt.Errorf("decrypt: the result has %d bytes, a key has %d", len(out.Plaintext), keySize)
+	}
+	copy(key[:], out.Plaintext)
+	return key, nil
+}
+
+// Purge erases every key the Provider holds. The next Resolve of each real
+// key asks KMS again.
+func (p *Provider) Purge() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, e := range p.entries {
+		clear(e.key[:])
+		e.hasKey = false
+	}
+}
+
+// checkContext refuses pairs that would replace or blur the binding to the
+// real key ID.
+func checkContext(pairs map[string]string) error {
+	for name, value := range pairs {
+		if name == "" || !utf8.ValidString(name) || !utf8.ValidString(value) {
+			return fmt.Errorf("%w: invalid encryption context", ErrInvalidArgument)
+		}
+		if name == ContextKeyID {
+			return fmt.Errorf("%w: the encryption context must not set %s", ErrInvalidArgument, ContextKeyID)
+		}
+	}
+	return nil
+}
+
+// encryptionContext returns the pairs sent with a request for keyID.
+func encryptionContext(keyID string, pairs map[string]string) map[string]string {
+	all := make(map[string]string, len(pairs)+1)
+	for name, value := range pairs {
+		all[name] = value
+	}
+	all[ContextKeyID] = keyID
+	return all
+}

@@ -448,6 +448,47 @@ store, with these differences:
 - When instances with files of their own use the same real key, keep the
   key sets and the usage record in a shared database instead.
 
+## Real keys wrapped by AWS KMS
+
+The separate module `github.com/moznion/go-reseal/contrib/awskms` provides a
+`KeyProvider` whose real keys are wrapped by AWS KMS. Only the wrapped key
+is stored; a process obtains the real key from KMS and holds it in memory
+for a limited time. The stored format and the limits of an Engine do not
+change.
+
+```go
+// Once per real key, by the administrator: KMS creates the key and returns
+// it wrapped. Store the result where the processes can read it.
+wrapped, err := awskms.GenerateKey(ctx, awskms.GenerateConfig{
+	Client: kmsClient, KMSKeyID: "alias/reseal", KeyID: "pii-key-001",
+})
+
+// In every process.
+keys, err := awskms.NewProvider(awskms.Config{
+	Client: kmsClient, KMSKeyID: "alias/reseal",
+	Wrapped: func(ctx context.Context, keyID string) ([]byte, error) {
+		return loadWrappedKey(ctx, keyID) // from your store
+	},
+})
+// Pass keys as StaticConfig.Keys or managed.EngineConfig.Keys.
+```
+
+- KMS is called once per real key and cache period (`CacheDuration`, 5
+  minutes by default), not once per value. Callers that need the same key
+  at the same time share one request.
+- A wrapped key is bound to its real key ID and to the KMS key: KMS refuses
+  one that is presented for another real key ID. The binding is the
+  encryption context `reseal:key_id`, which appears in CloudTrail; pairs of
+  your own can be added with `Context`.
+- Disabling the KMS key or removing `kms:Decrypt` stops every process
+  within the cache period. A process does not use a key beyond it.
+- The wrapped key is the only copy of the real key. Keep it for as long as
+  a value encrypted with it must be readable.
+- A process needs `kms:Decrypt` on the KMS key; the administrator needs
+  `kms:GenerateDataKeyWithoutPlaintext`.
+- Failures are reported as `awskms.ErrUnavailable` without the error of
+  AWS, which `Config.OnError` receives.
+
 ## Rotation policy
 
 `managed.RotationPolicy` tells the key administrator's job when the current
