@@ -461,6 +461,79 @@ store, with these differences:
 - When instances with files of their own use the same real key, keep the
   key sets and the usage record in a shared database instead.
 
+## Real keys wrapped by AWS KMS
+
+The separate module `github.com/moznion/go-reseal/contrib/awskms` provides a
+`KeyProvider` whose real keys are wrapped by AWS KMS. Only the wrapped key
+is stored; a process obtains the real key from KMS and holds it in memory
+for a limited time. The stored format and the limits of an Engine do not
+change.
+
+```go
+// Once per real key, by the administrator: KMS creates the key and returns
+// it wrapped. Store the result where the processes can read it.
+wrapped, err := awskms.GenerateKey(ctx, awskms.GenerateConfig{
+	Client: kmsClient, KMSKeyID: "alias/reseal", KeyID: "pii-key-001",
+})
+
+// In every process.
+keys, err := awskms.NewProvider(awskms.Config{
+	Client: kmsClient, KMSKeyID: "alias/reseal",
+	Wrapped: func(ctx context.Context, keyID string) ([]byte, error) {
+		return loadWrappedKey(ctx, keyID) // from your store
+	},
+})
+// Pass keys as StaticConfig.Keys or managed.EngineConfig.Keys.
+```
+
+- KMS is called once per real key and cache period (`CacheDuration`, 5
+  minutes by default), not once per value. Callers that need the same key
+  at the same time share one request.
+- A wrapped key is bound to its real key ID and to the KMS key: KMS refuses
+  one that is presented for another real key ID. The binding is the
+  encryption context `reseal:key_id`, which appears in CloudTrail; pairs of
+  your own can be added with `Context`.
+- Disabling the KMS key or removing `kms:Decrypt` stops every process
+  within the cache period. A process does not use a key beyond it.
+- The wrapped key is the only copy of the real key. Keep it for as long as
+  a value encrypted with it must be readable.
+- The real keys do not change when the KMS key does, so no value is
+  encrypted again. Rotation of a KMS key by KMS, automatic or on demand,
+  needs nothing: the KMS key keeps its ID and its earlier key material. To
+  move to another KMS key, start every process with the new one as
+  `KMSKeyID` and the old one in `PreviousKMSKeyIDs`, replace every wrapped
+  key by the result of `awskms.RewrapKey`, and then remove the old one
+  from the configuration.
+- While both KMS keys are configured, a process asks with the new one
+  first and with the old one when that does not unwrap the key, whatever
+  KMS answered. A new KMS key that a process cannot use yet therefore does
+  not take the keys of the old one away.
+- A process needs `kms:Decrypt` on the KMS key; the administrator needs
+  `kms:GenerateDataKeyWithoutPlaintext`, and for `RewrapKey`
+  `kms:ReEncryptFrom` on the old and `kms:ReEncryptTo` on the new KMS key.
+- Give `kms:GenerateDataKey`, `kms:Encrypt`, `kms:ReEncrypt*` and write
+  access to the wrapped keys to the administrator only: whoever holds them
+  can store a real key they know, or bind an existing one to another real
+  key ID. A key policy condition on
+  `kms:EncryptionContext:reseal:key_id` limits a principal to the real
+  keys it serves.
+- Do not log response bodies of the KMS client
+  (`aws.LogResponseWithBody`): the response of `kms:Decrypt` contains the
+  real key.
+- A value is readable only while both the wrapped key and the KMS key
+  exist. Back the wrapped keys up with the data. To take the keys away,
+  disable the KMS key; schedule its deletion only when no value under it
+  has to be read again, because a deleted KMS key cannot be restored.
+- The tests call no AWS service. `TestKMSEndpoint` checks what the package
+  expects of KMS (the binding to the encryption context and to the KMS key,
+  `ReEncrypt`, a disabled KMS key) against an emulator, [Floci](https://floci.io/),
+  in CI. It has not run against AWS itself. To run it:
+  `docker run --rm -p 127.0.0.1:4566:4566 floci/floci`, then
+  `RESEAL_TEST_KMS_ENDPOINT=http://127.0.0.1:4566 go test ./...` in
+  `contrib/awskms`.
+- Failures are reported as `awskms.ErrUnavailable` without the error of
+  AWS, which `Config.OnError` receives.
+
 ## Rotation policy
 
 `managed.RotationPolicy` tells the key administrator's job when the current
