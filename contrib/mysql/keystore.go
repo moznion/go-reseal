@@ -130,9 +130,7 @@ func (s *KeyStore) Load(ctx context.Context, keyNames []string) ([]managed.KeySe
 		}
 		// Only the levels that read committed data. A level this code
 		// does not know is refused as well.
-		switch string(r.isolation) {
-		case "READ-COMMITTED", "REPEATABLE-READ", "SERIALIZABLE":
-		default:
+		if !committedLevel(string(r.isolation)) {
 			return nil, ErrReadUncommitted
 		}
 		name := string(r.keyName)
