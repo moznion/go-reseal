@@ -1,7 +1,12 @@
 // Package postgres provides PostgreSQL-backed pieces for reseal's managed
 // package. It is a separate module so that the reseal core stays free of
-// database dependencies; it uses database/sql only and works with any
-// PostgreSQL driver.
+// database dependencies.
+//
+// [Allocator] and [KeyStore] use database/sql only and work with any
+// PostgreSQL driver. The optional [Notifier] does not: LISTEN needs a
+// connection that database/sql does not offer, so it takes a dedicated
+// *pgx.Conn of github.com/jackc/pgx/v5. Because of it, a program that
+// imports this package links pgx/v5 also when it uses another driver.
 //
 // # Usage allocator
 //
@@ -22,6 +27,15 @@
 // do not let the role create tables in a schema that comes earlier in the
 // path. Writers that resolve different schemas draw on separate records, and
 // the same real key is then used beyond its limit.
+//
+// # Notifications
+//
+// [Notifier] implements managed.KeyNotifier with LISTEN: with the trigger of
+// [NotifySchema] in place, a managed.Engine reads the key sets soon after a
+// change was committed instead of at its next poll. The Notifier holds one
+// connection of its own per Engine, opened by the function it is given.
+// Notifications only bring the next read forward; an Engine without them,
+// or with a Notifier that cannot connect, polls as usual.
 //
 // # Trust boundary
 //

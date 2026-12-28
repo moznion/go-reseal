@@ -583,6 +583,13 @@ EngineConfig の Notifier に KeyNotifier を設定すると、鍵集合の変�
 
 PostgreSQL LISTEN / NOTIFY や Redis Pub/Sub を使う実装は、コアと managed の外に置く。
 
+contrib/postgres の Notifier は、PostgreSQL の LISTEN で通知を受ける。
+
+- 鍵集合の表に、文単位のトリガーを追加する。鍵集合の行を追加または更新する文がコミットされると、チャネル `reseal_key_sets` に通知が送られる。世代の変更は鍵集合の Revision を増やすため、同じく通知される。ロールバックされた変更は通知されない。
+- 通知にペイロードはない。鍵集合名や実鍵 ID は通知に含まれない。
+- Notifier は Engine ごとに専用の接続を 1 本使う。接続はプライマリに向ける。スタンバイは LISTEN を拒否する。
+- 通知が 30 秒届かないと、接続の応答が確認される。応答がなければ購読は終了し、Engine が再度購読を開始する。
+
 ### 6.7 AWS 連携
 
 - **AWS の簡易構成**　Secrets Manager 等で保護したアプリ鍵を起動時に取得する。DB アクセスごとの KMS 通信を避けられる一方、プロセスに長期鍵が存在する。

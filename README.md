@@ -358,6 +358,11 @@ defer engine.Close()
   Engine ask the store: it applies no state and extends no lease, and when
   notifications are lost or stop, polling and the leases work as without
   them. A `Notifier` requires a `PollInterval`.
+  `contrib/postgres` provides one: run `postgres.NotifySchema` once after
+  `postgres.KeySetSchema`, and pass
+  `postgres.NewNotifier(postgres.NotifierConfig{Connect: ...})` with a
+  function that opens a `*pgx.Conn` to the primary. It uses one connection
+  per Engine, and the notifications carry no payload.
 - A switch reaches a process with its next successful `Refresh`. Until
   then it keeps sealing with the previous generation, for at most the rest
   of its lease. A revocation that must take effect at once needs a block
