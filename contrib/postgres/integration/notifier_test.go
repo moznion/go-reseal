@@ -20,7 +20,7 @@ var _ managed.KeyNotifier = (*pgxnotifier.Notifier)(nil)
 // when the PostgreSQL notifier is set, also after the server has ended the
 // notifier's connection.
 func TestNotifierOnPostgres(t *testing.T) {
-	db := openDB(t)
+	db := openKeyDB(t)
 	ctx := context.Background()
 	expires := time.Now().Add(time.Hour)
 	for _, q := range []string{
