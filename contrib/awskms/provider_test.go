@@ -41,9 +41,10 @@ type fakeKMS struct {
 	generates int
 	inputs    []*kms.DecryptInput
 	fail      error
-	plaintext []byte        // when set, Decrypt returns it
-	entered   chan struct{} // when set, Decrypt announces itself here
-	release   chan struct{} // when set, Decrypt waits for it or for ctx
+	failKey   map[string]error // failures of single KMS keys
+	plaintext []byte           // when set, Decrypt returns it
+	entered   chan struct{}    // when set, Decrypt announces itself here
+	release   chan struct{}    // when set, Decrypt waits for it or for ctx
 }
 
 type wrappedKey struct {
@@ -94,6 +95,9 @@ func (f *fakeKMS) Decrypt(ctx context.Context, in *kms.DecryptInput, _ ...func(*
 	defer f.mu.Unlock()
 	if f.fail != nil {
 		return nil, f.fail
+	}
+	if err := f.failKey[aws.ToString(in.KeyId)]; err != nil {
+		return nil, err
 	}
 	if f.plaintext != nil {
 		return &kms.DecryptOutput{Plaintext: bytes.Clone(f.plaintext)}, nil
@@ -818,24 +822,57 @@ func TestMoveToAnotherKMSKey(t *testing.T) {
 	check("same KMS key", newOnly(), "k1", k1, 1)
 }
 
-// Only "another KMS key wrapped this" leads to the next KMS key.
-func TestPreviousKMSKeysAreNotAskedAfterAnotherFailure(t *testing.T) {
-	x := newFixture(t, func(c *awskms.Config) {
-		c.KMSKeyID, c.PreviousKMSKeyIDs = newKMSKey, []string{kmsKey}
-	}, "k1")
-	x.kms.fail = errors.New("AccessDeniedException: " + detail)
-	key, err := x.p.Resolve(context.Background(), "k1")
-	unavailable(t, "access denied", key, err)
-	if x.kms.calls() != 1 {
-		t.Fatalf("%d requests after a failure that is not about the KMS key", x.kms.calls())
+// A KMS key that does not unwrap the key, whatever it answers, leads to the
+// next one: a new KMS key that cannot be used yet does not take the keys of
+// the old one away.
+func TestPreviousKMSKeysAreAskedAfterAnyFailure(t *testing.T) {
+	ctx := context.Background()
+	both := func(c *awskms.Config) { c.KMSKeyID, c.PreviousKMSKeyIDs = newKMSKey, []string{kmsKey} }
+	x := newFixture(t, both, "k1")
+	x.kms.failKey = map[string]error{newKMSKey: errors.New("AccessDeniedException: " + detail)}
+	if key, err := x.p.Resolve(ctx, "k1"); err != nil || key != x.key("k1") || x.kms.calls() != 2 {
+		t.Fatalf("the new KMS key is denied: %d requests, %v", x.kms.calls(), err)
 	}
-	// No KMS key of the configuration wrapped the key.
+	if len(x.causes) != 0 {
+		t.Fatalf("a key that was unwrapped was reported as a failure: %v", x.causes)
+	}
+
+	// No KMS key unwraps the key: every one was asked once, and OnError
+	// receives what each answered.
 	y := newFixture(t, func(c *awskms.Config) {
-		c.KMSKeyID, c.PreviousKMSKeyIDs = newKMSKey, []string{"alias/a", "alias/b"}
+		c.KMSKeyID, c.PreviousKMSKeyIDs = newKMSKey, []string{"alias/a", kmsKey}
 	}, "k1")
-	key, err = y.p.Resolve(context.Background(), "k1")
-	unavailable(t, "no KMS key fits", key, err)
+	y.kms.failKey = map[string]error{
+		newKMSKey: errors.New("AccessDeniedException"), kmsKey: errors.New("DisabledException"),
+	}
+	key, err := y.p.Resolve(ctx, "k1")
+	unavailable(t, "no KMS key unwraps", key, err)
 	if y.kms.calls() != 3 || len(y.causes) != 1 {
 		t.Fatalf("%d requests, %d causes", y.kms.calls(), len(y.causes))
+	}
+	for _, answer := range []string{"AccessDeniedException", "IncorrectKeyException", "DisabledException"} {
+		if !strings.Contains(y.causes[0].Error(), answer) {
+			t.Errorf("the cause lacks %s: %v", answer, y.causes[0])
+		}
+	}
+	for i, want := range []string{newKMSKey, "alias/a", kmsKey} {
+		if got := aws.ToString(y.kms.inputs[i].KeyId); got != want {
+			t.Errorf("request %d names %q, want %q", i, got, want)
+		}
+	}
+
+	// A caller whose context ended is not answered by the next KMS key.
+	z := newFixture(t, both, "k1")
+	z.kms.entered, z.kms.release = make(chan struct{}), make(chan struct{})
+	canceled, cancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() {
+		_, err := z.p.Resolve(canceled, "k1")
+		done <- err
+	}()
+	<-z.kms.entered
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) || z.kms.calls() != 1 {
+		t.Fatalf("%v, %d requests", err, z.kms.calls())
 	}
 }

@@ -491,6 +491,10 @@ keys, err := awskms.NewProvider(awskms.Config{
   `KMSKeyID` and the old one in `PreviousKMSKeyIDs`, replace every wrapped
   key by the result of `awskms.RewrapKey`, and then remove the old one
   from the configuration.
+- While both KMS keys are configured, a process asks with the new one
+  first and with the old one when that does not unwrap the key, whatever
+  KMS answered. A new KMS key that a process cannot use yet therefore does
+  not take the keys of the old one away.
 - A process needs `kms:Decrypt` on the KMS key; the administrator needs
   `kms:GenerateDataKeyWithoutPlaintext`, and for `RewrapKey`
   `kms:ReEncryptFrom` on the old and `kms:ReEncryptTo` on the new KMS key.

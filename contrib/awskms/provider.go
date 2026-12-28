@@ -103,8 +103,9 @@ type Config struct {
 	KMSKeyID string
 	// PreviousKMSKeyIDs names KMS keys whose wrapped keys are accepted as
 	// well, while the wrapped keys are moved to KMSKeyID with RewrapKey.
-	// For a wrapped key that KMSKeyID did not wrap, the Provider asks
-	// with each of them in turn. Empty outside of such a move.
+	// When KMS does not unwrap a key with KMSKeyID, for whatever reason,
+	// the Provider asks with each of them in turn; OnError receives the
+	// answers of all when none unwraps it. Empty outside of such a move.
 	PreviousKMSKeyIDs []string
 	// Wrapped returns the wrapped key of a real key ID, as GenerateKey
 	// returned it. The Provider calls it before each request to KMS and
@@ -306,23 +307,29 @@ func (p *Provider) unwrap(ctx context.Context, keyID string) ([keySize]byte, err
 	if len(wrapped) == 0 {
 		return key, errors.New("read the wrapped key: it is empty")
 	}
+	// Each KMS key of the configuration is asked until one unwraps the
+	// key. Whatever a KMS key answers instead, the next one may be the
+	// one that wrapped the key, so only the caller's context ends the
+	// search.
 	var out *kms.DecryptOutput
-	for i, kmsKeyID := range p.kmsKeyIDs {
+	var failures []error
+	for _, kmsKeyID := range p.kmsKeyIDs {
 		out, err = p.client.Decrypt(ctx, &kms.DecryptInput{
 			CiphertextBlob:      wrapped,
 			KeyId:               aws.String(kmsKeyID),
 			EncryptionContext:   encryptionContext(keyID, p.context),
 			EncryptionAlgorithm: types.EncryptionAlgorithmSpecSymmetricDefault,
 		})
-		// Only "another KMS key wrapped this" leads to the next KMS
-		// key; any other failure is the answer.
-		var another *types.IncorrectKeyException
-		if err == nil || !errors.As(err, &another) || i == len(p.kmsKeyIDs)-1 {
+		if err == nil {
+			break
+		}
+		failures = append(failures, err)
+		if ctx.Err() != nil {
 			break
 		}
 	}
 	if err != nil {
-		return key, fmt.Errorf("decrypt: %w", err)
+		return key, fmt.Errorf("decrypt: %w", errors.Join(failures...))
 	}
 	if out == nil {
 		return key, errors.New("decrypt: no output")
