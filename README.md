@@ -305,7 +305,8 @@ defer engine.Close()
   waiting for a key or a usage slot fails the same way when its wait ends.
 - With a `Notifier` (a `managed.KeyNotifier`, for example on PostgreSQL
   `LISTEN`) the polling also refreshes 50 to 100 ms after a notification, so
-  a switch does not wait for the next poll. A notification only makes the
+  a switch does not wait for the next poll. A notification never puts a
+  poll off: the refresh starts when the planned poll was due at the latest. A notification only makes the
   Engine ask the store: it applies no state and extends no lease, and when
   notifications are lost or stop, polling and the leases work as without
   them. A `Notifier` requires a `PollInterval`.
