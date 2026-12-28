@@ -53,13 +53,6 @@ func setUp(t *testing.T) string {
 	return path
 }
 
-func exec(t *testing.T, db *sql.DB, query string, args ...any) {
-	t.Helper()
-	if _, err := db.Exec(query, args...); err != nil {
-		t.Fatalf("%s: %v", query, err)
-	}
-}
-
 func addKey(t *testing.T, db *sql.DB, keyID string, limit int64) {
 	t.Helper()
 	exec(t, db, "INSERT INTO encryption_key_usage (key_id, max_encryptions) VALUES (?, ?)", keyID, limit)

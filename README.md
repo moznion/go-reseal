@@ -413,6 +413,26 @@ store, with these differences:
 - `TRUNCATE` fires no trigger. Give the administrator's account no `DROP`
   privilege on `encryption_key_versions`.
 
+For the processes of one host, the module
+`github.com/moznion/go-reseal/contrib/sqlite` provides a store on a SQLite
+file:
+
+```go
+store, err := sqlite.NewKeyStore(db) // a pool used for nothing else
+```
+
+Run the statements of `sqlite.KeySetSchema` in order, once, in the usage
+file or in another file of its own. The rules are those of the PostgreSQL
+store, with these differences:
+
+- `expires_at` is an integer: microseconds since 1970-01-01 00:00:00 UTC.
+- The triggers do not depend on `foreign_keys` or `recursive_triggers` of
+  the administrator's connection. A key set is inserted once, and a
+  statement with `OR REPLACE` that would give a generation another real key
+  or delete the current generation is refused.
+- When instances with files of their own use the same real key, keep the
+  key sets and the usage record in a shared database instead.
+
 ## Rotation policy
 
 `managed.RotationPolicy` tells the key administrator's job when the current
