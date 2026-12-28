@@ -93,13 +93,15 @@ CREATE TRIGGER encryption_key_versions_guard
 
 -- The revision follows the rows that were written, so it runs after the
 -- row: an INSERT that ON CONFLICT skipped and an UPDATE that changed nothing
--- leave it as it is.
+-- leave it as it is. The key set is found in the schema of the table that
+-- was written, not through the search path of whoever wrote.
 CREATE FUNCTION reseal_bump_revision() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     IF TG_OP = 'UPDATE' AND NEW IS NOT DISTINCT FROM OLD THEN
         RETURN NULL;
     END IF;
-    UPDATE encryption_key_sets SET revision = revision + 1 WHERE key_name = NEW.key_name;
+    EXECUTE format('UPDATE %I.encryption_key_sets SET revision = revision + 1 WHERE key_name = $1', TG_TABLE_SCHEMA)
+        USING NEW.key_name;
     RETURN NULL;
 END
 $$;
