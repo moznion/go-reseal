@@ -105,6 +105,16 @@
 // of the trusted component. managed.UsageBudget and managed.Engine do not
 // pass them on; a caller that uses the Allocator or the KeyStore directly
 // must treat them as sensitive.
+//
+// # Wrapped keys
+//
+// [WrappedKeyStore] keeps the wrapped form of real keys in the table of
+// [WrappedKeySchema]: what a key management service returned when it
+// encrypted a real key, as contrib/awskms uses it. It is optional, and one
+// place to keep wrapped keys among others: its Load has the signature such
+// a provider of real keys reads wrapped keys with. The table only grows:
+// a wrapped key is the only copy of its real key, so no statement changes
+// or deletes one.
 package sqlite
 
 import (
