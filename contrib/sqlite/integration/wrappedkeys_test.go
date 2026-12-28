@@ -110,15 +110,21 @@ func TestWrappedKeySchemaRefuses(t *testing.T) {
 		t.Fatal(err)
 	}
 	for why, statement := range map[string]string{
-		"delete":              "DELETE FROM encryption_wrapped_keys",
-		"delete one":          "DELETE FROM encryption_wrapped_keys WHERE key_id = 'k1'",
-		"another real key ID": "UPDATE encryption_wrapped_keys SET key_id = 'other' WHERE key_id = 'k1'",
-		"empty real key ID":   "INSERT INTO encryption_wrapped_keys (key_id, wrapped_key) VALUES ('', x'01')",
-		"empty wrapped key":   "INSERT INTO encryption_wrapped_keys (key_id, wrapped_key) VALUES ('k9', x'')",
-		"no wrapped key":      "INSERT INTO encryption_wrapped_keys (key_id, wrapped_key) VALUES ('k9', NULL)",
-		"emptied wrapped key": "UPDATE encryption_wrapped_keys SET wrapped_key = x'' WHERE key_id = 'k1'",
-		"second row":          "INSERT INTO encryption_wrapped_keys (key_id, wrapped_key) VALUES ('k1', x'01')",
-		"insert or replace":   "INSERT OR REPLACE INTO encryption_wrapped_keys (key_id, wrapped_key) VALUES ('k1', x'01')",
+		"delete":                         "DELETE FROM encryption_wrapped_keys",
+		"delete one":                     "DELETE FROM encryption_wrapped_keys WHERE key_id = 'k1'",
+		"another real key ID":            "UPDATE encryption_wrapped_keys SET key_id = 'other' WHERE key_id = 'k1'",
+		"another wrapping":               "UPDATE encryption_wrapped_keys SET wrapping = 2 WHERE key_id = 'k1'",
+		"every wrapped key overwritten":  "UPDATE encryption_wrapped_keys SET wrapped_key = x'01'",
+		"emptied wrapped key":            "UPDATE encryption_wrapped_keys SET wrapped_key = x'' WHERE key_id = 'k1'",
+		"empty real key ID":              "INSERT INTO encryption_wrapped_keys (key_id, wrapping, wrapped_key) VALUES ('', 1, x'01')",
+		"empty wrapped key":              "INSERT INTO encryption_wrapped_keys (key_id, wrapping, wrapped_key) VALUES ('k9', 1, x'')",
+		"no wrapped key":                 "INSERT INTO encryption_wrapped_keys (key_id, wrapping, wrapped_key) VALUES ('k9', 1, NULL)",
+		"the same wrapping again":        "INSERT INTO encryption_wrapped_keys (key_id, wrapping, wrapped_key) VALUES ('k1', 1, x'01')",
+		"a wrapping left out":            "INSERT INTO encryption_wrapped_keys (key_id, wrapping, wrapped_key) VALUES ('k1', 3, x'01')",
+		"a first wrapping that is not 1": "INSERT INTO encryption_wrapped_keys (key_id, wrapping, wrapped_key) VALUES ('k9', 2, x'01')",
+		"wrapping 0":                     "INSERT INTO encryption_wrapped_keys (key_id, wrapping, wrapped_key) VALUES ('k9', 0, x'01')",
+		"insert or replace":              "INSERT OR REPLACE INTO encryption_wrapped_keys (key_id, wrapping, wrapped_key) VALUES ('k1', 1, x'01')",
+		"upsert":                         "INSERT INTO encryption_wrapped_keys (key_id, wrapping, wrapped_key) VALUES ('k1', 1, x'01') ON CONFLICT (key_id, wrapping) DO UPDATE SET wrapped_key = excluded.wrapped_key",
 	} {
 		if _, err := db.Exec(statement); err == nil {
 			t.Errorf("%s: the database accepted %s", why, statement)
@@ -159,4 +165,64 @@ func TestWrappedKeyConcurrentAdd(t *testing.T) {
 		t.Fatalf("no writer added a wrapped key: %v", errs)
 	}
 	wrappedKeyIs(t, s, "k1", []byte{byte(winner + 1)})
+}
+
+// Wrapping a key again adds a row and keeps every earlier wrapped key, so
+// that a replacement that turns out to be wrong loses nothing.
+func TestWrappedKeyHistoryIsKept(t *testing.T) {
+	ctx := context.Background()
+	db, s := openWrappedKeys(t)
+	first, second, third := []byte{1, 2, 3}, []byte{4}, []byte{5, 5}
+	if err := s.Add(ctx, "k1", first); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Add(ctx, "k2", []byte{9}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Replace(ctx, "k1", first, second); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Replace(ctx, "k1", second, third); err != nil {
+		t.Fatal(err)
+	}
+	// Only the newest one can be replaced.
+	for name, old := range map[string][]byte{"the first": first, "the second": second} {
+		if err := s.Replace(ctx, "k1", old, []byte{6}); !errors.Is(err, sqlite.ErrWrappedKeyChanged) {
+			t.Fatalf("Replace of %s: %v", name, err)
+		}
+	}
+	wrappedKeyIs(t, s, "k1", third)
+	wrappedKeyIs(t, s, "k2", []byte{9})
+	history := func() [][]byte {
+		t.Helper()
+		rows, err := db.Query("SELECT wrapped_key FROM encryption_wrapped_keys WHERE key_id = 'k1' ORDER BY wrapping")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = rows.Close() }()
+		var all [][]byte
+		for rows.Next() {
+			var w []byte
+			if err := rows.Scan(&w); err != nil {
+				t.Fatal(err)
+			}
+			all = append(all, bytes.Clone(w))
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		return all
+	}
+	if got := history(); len(got) != 3 || !bytes.Equal(got[0], first) || !bytes.Equal(got[1], second) || !bytes.Equal(got[2], third) {
+		t.Fatalf("history %x", got)
+	}
+	// The administrator goes back to an earlier wrapped key by adding it
+	// as the next wrapping.
+	if _, err := db.Exec("INSERT INTO encryption_wrapped_keys (key_id, wrapping, wrapped_key) VALUES ('k1', 4, x'010203')"); err != nil {
+		t.Fatal(err)
+	}
+	wrappedKeyIs(t, s, "k1", first)
+	if got := history(); len(got) != 4 {
+		t.Fatalf("history %x", got)
+	}
 }

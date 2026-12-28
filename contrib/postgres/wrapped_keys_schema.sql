@@ -1,37 +1,49 @@
 -- Wrapped real keys for reseal's PostgreSQL wrapped key store.
 --
--- One row per real key: the form of the key that a key management service
--- encrypted. The row is the only copy of the real key. Keep it, and its
--- backups, for as long as a value encrypted with the key must be readable.
+-- The form of a real key that a key management service encrypted. A real
+-- key has one row for the wrapped key it was created with (wrapping 1) and
+-- one more for every time it was wrapped again; the row with the highest
+-- wrapping is the one in use. These rows are the only copy of the real key.
+-- Keep them, and their backups, for as long as a value encrypted with the
+-- key must be readable.
+--
+-- Rows are only added. The triggers refuse every UPDATE and DELETE, and an
+-- INSERT whose wrapping is not the next one of its real key, so no
+-- statement overwrites or removes a wrapped key. When a new wrapped key
+-- turns out to be wrong, insert the earlier one again as the next
+-- wrapping. The triggers guard against mistakes, not against the table's
+-- owner.
 --
 -- A process that resolves real keys only reads the table: give it SELECT
--- and nothing else. The administrator inserts a row per real key and
--- updates wrapped_key when the key is wrapped again.
---
--- The triggers keep a row from being deleted and from being moved to
--- another real key ID; the wrapped key itself can be replaced by the same
--- real key wrapped again. They guard against mistakes, not against the
--- table's owner.
+-- and nothing else. The administrator needs INSERT.
 CREATE TABLE encryption_wrapped_keys (
     -- The real key. Use the key_id of encryption_key_versions.
-    key_id text PRIMARY KEY CHECK (key_id <> ''),
-    wrapped_key bytea NOT NULL CHECK (octet_length(wrapped_key) > 0)
+    key_id text NOT NULL CHECK (key_id <> ''),
+    wrapping bigint NOT NULL CHECK (wrapping >= 1),
+    wrapped_key bytea NOT NULL CHECK (octet_length(wrapped_key) > 0),
+    PRIMARY KEY (key_id, wrapping)
 );
 
+-- The table is found through the trigger's own table, not through the
+-- search path of whoever writes.
 CREATE FUNCTION reseal_guard_wrapped_key() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+    newest bigint;
 BEGIN
-    IF TG_OP = 'DELETE' THEN
-        RAISE EXCEPTION 'reseal: a wrapped key cannot be deleted';
+    IF TG_OP <> 'INSERT' THEN
+        RAISE EXCEPTION 'reseal: a wrapped key cannot be changed or deleted; insert the next wrapping instead';
     END IF;
-    IF NEW.key_id <> OLD.key_id THEN
-        RAISE EXCEPTION 'reseal: the real key ID of a wrapped key cannot change';
+    EXECUTE format('SELECT max(wrapping) FROM %I.%I WHERE key_id = $1', TG_TABLE_SCHEMA, TG_TABLE_NAME)
+        INTO newest USING NEW.key_id;
+    IF NEW.wrapping <> coalesce(newest, 0) + 1 THEN
+        RAISE EXCEPTION 'reseal: the wrapping of a wrapped key must be the next one of its real key';
     END IF;
     RETURN NEW;
 END
 $$;
 
 CREATE TRIGGER encryption_wrapped_keys_guard
-    BEFORE UPDATE OR DELETE ON encryption_wrapped_keys
+    BEFORE INSERT OR UPDATE OR DELETE ON encryption_wrapped_keys
     FOR EACH ROW EXECUTE FUNCTION reseal_guard_wrapped_key();
 
 CREATE FUNCTION reseal_refuse_wrapped_key_truncate() RETURNS trigger LANGUAGE plpgsql AS $$

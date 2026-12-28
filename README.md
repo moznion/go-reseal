@@ -502,15 +502,17 @@ store, err := postgres.NewWrappedKeyStore(db)
 
 err = store.Add(ctx, "pii-key-001", wrapped)             // the administrator, once per real key
 err = store.Replace(ctx, "pii-key-001", wrapped, again)  // after wrapping the same key again
-wrapped, err = store.Load(ctx, "pii-key-001")            // every process
+wrapped, err = store.Load(ctx, "pii-key-001")            // every process: the newest one
 ```
 
 - `Load` has the signature a provider of real keys reads wrapped keys with,
   so `store.Load` is passed as it is. Any other function with that
   signature replaces it: the store is not required.
-- A wrapped key is the only copy of its real key. `Add` never replaces
-  one, `Replace` needs the wrapped key that is stored, and the table
-  refuses to delete a row or to move it to another real key ID.
+- A wrapped key is the only copy of its real key, so the table only
+  grows. `Add` stores the first wrapped key of a real key ID, and
+  `Replace` adds the same key wrapped again as the newest one, given the
+  wrapped key that is the newest now. Every earlier wrapped key stays, and
+  the table refuses every UPDATE and DELETE.
 - The store does not interpret the bytes and needs no key management
   service. A wrapped key is useless without the service that unwraps it,
   so it may live in the same database as the data and be read from a
