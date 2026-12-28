@@ -361,6 +361,28 @@ one statement per `Load`.
   the affected real keys and switch to new ones before writing resumes, as
   after any loss of committed allocations.
 
+The module `github.com/moznion/go-reseal/contrib/mysql` provides the same
+store on MySQL:
+
+```go
+store, err := mysql.NewKeyStore(db) // connected to the source server
+```
+
+Run the statements of `mysql.KeySetSchema` in order, once. The tables, the
+triggers and the administrator's procedure are those of the PostgreSQL
+store, with these differences:
+
+- Key set names and key IDs are stored as bytes and limited to 255 bytes.
+  `expires_at` is a `DATETIME(6)` in UTC.
+- The store refuses a server that reports `read_only`, `super_read_only` or
+  `innodb_read_only`. Run every replica with `read_only` on: a writable
+  replica cannot be told from the source.
+- The store refuses a connection without autocommit, whose reads could come
+  from the snapshot of an earlier one, and a connection with the isolation
+  level `READ UNCOMMITTED`, which would read a switch that is not committed.
+- `TRUNCATE` fires no trigger. Give the administrator's account no `DROP`
+  privilege on `encryption_key_versions`.
+
 ## Rotation policy
 
 `managed.RotationPolicy` tells the key administrator's job when the current
