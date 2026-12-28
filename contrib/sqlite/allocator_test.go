@@ -31,7 +31,8 @@ type fileDriver struct {
 	enabled     int64
 	missing     bool
 	synchronous int64
-	ignoreSync  bool // the PRAGMA does not change the setting
+	ignoreSync  bool   // the PRAGMA does not change the setting
+	journal     string // the journal mode; empty stands for delete
 	affected    *int64
 	noCount     bool
 	fail        map[string]error // by the start of the statement, or "=" and the whole statement
@@ -102,6 +103,15 @@ func (c *fileConn) QueryContext(_ context.Context, query string, args []driver.N
 		return &fileRows{cols: 3, values: rows}, nil
 	case q == "PRAGMA synchronous":
 		return &fileRows{cols: 1, values: [][]driver.Value{{c.d.synchronous}}}, nil
+	case q == "PRAGMA main.journal_mode":
+		if c.inTx {
+			return nil, errors.New("the journal mode was read inside the transaction")
+		}
+		mode := c.d.journal
+		if mode == "" {
+			mode = "delete"
+		}
+		return &fileRows{cols: 1, values: [][]driver.Value{{mode}}}, nil
 	case strings.HasPrefix(q, "SELECT count(*) FROM main.sqlite_schema"):
 		n := int64(1)
 		if c.d.noTable {
@@ -269,7 +279,7 @@ func TestDriverDoubleGrants(t *testing.T) {
 	if n, err := a.Allocate(ctx, "k", 23, 10); err != nil || n != 10 {
 		t.Fatalf("got %d, %v", n, err)
 	}
-	want := []string{"PRAGMA database_list", "PRAGMA synchronous = FULL", "PRAGMA synchronous", "BEGIN IMMEDIATE", "SELECT", "UPDATE", "COMMIT"}
+	want := []string{"PRAGMA database_list", "PRAGMA synchronous = FULL", "PRAGMA synchronous", "PRAGMA main.journal_mode", "BEGIN IMMEDIATE", "SELECT", "UPDATE", "COMMIT"}
 	got := d.log[start:]
 	if len(got) != len(want) {
 		t.Fatalf("statements %q", got)
@@ -349,6 +359,10 @@ func TestFailuresRollBack(t *testing.T) {
 		"set synchronous":   {&fileDriver{limit: 100, enabled: 1, fail: map[string]error{"PRAGMA synchronous = FULL": busy}}, 0, 0, 0},
 		"read synchronous":  {&fileDriver{limit: 100, enabled: 1, fail: map[string]error{"=PRAGMA synchronous": busy}}, 0, 0, 0},
 		"synchronous stays": {&fileDriver{limit: 100, enabled: 1, synchronous: 1, ignoreSync: true}, 0, 0, 0},
+		"read journal mode": {&fileDriver{limit: 100, enabled: 1, fail: map[string]error{"PRAGMA main.journal_mode": busy}}, 0, 0, 0},
+		"journal off":       {&fileDriver{limit: 100, enabled: 1, journal: "off"}, 0, 0, 0},
+		"journal in memory": {&fileDriver{limit: 100, enabled: 1, journal: "MEMORY"}, 0, 0, 0},
+		"unknown journal":   {&fileDriver{limit: 100, enabled: 1, journal: "wal2"}, 0, 0, 0},
 	} {
 		d := tc.d
 		a := mustBuild(t, d)
@@ -374,6 +388,17 @@ func TestSynchronousLevel(t *testing.T) {
 		d.synchronous = level
 		if n, err := a.Allocate(ctx, "k", 100, 10); err != nil || n != 10 {
 			t.Fatalf("synchronous %d: got %d, %v", level, n, err)
+		}
+	}
+}
+
+// The journal modes that keep a journal on disk are accepted, in any case of
+// letters.
+func TestJournalModesOnDisk(t *testing.T) {
+	for _, mode := range []string{"delete", "truncate", "persist", "wal", "WAL", "Delete"} {
+		d := &fileDriver{limit: 100, enabled: 1, journal: mode}
+		if n, err := mustBuild(t, d).Allocate(ctx, "k", 100, 10); err != nil || n != 10 || d.allocated != 10 {
+			t.Errorf("%s: got %d, %v", mode, n, err)
 		}
 	}
 }

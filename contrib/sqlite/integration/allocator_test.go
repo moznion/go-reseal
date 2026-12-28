@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -668,5 +669,59 @@ func TestTemporaryTableDoesNotShadowTheRecord(t *testing.T) {
 	}
 	if inFile != 7 || inTemp != 0 {
 		t.Fatalf("recorded %d in the file and %d in the temporary table", inFile, inTemp)
+	}
+}
+
+// A connection that keeps no journal on disk gets no slots: with
+// journal_mode OFF a commit is not atomic, and with MEMORY a crash in the
+// middle of one can corrupt the file. The modes with a journal on disk
+// grant.
+func TestJournalMode(t *testing.T) {
+	for _, mode := range []string{"OFF", "MEMORY"} {
+		path := setUp(t)
+		db := open(t, path, "rw", "journal_mode("+mode+")")
+		db.SetMaxOpenConns(1)
+		var got string
+		if err := db.QueryRow("PRAGMA main.journal_mode").Scan(&got); err != nil || !strings.EqualFold(got, mode) {
+			t.Fatalf("%s: journal_mode is %q, %v", mode, got, err)
+		}
+		exec(t, db, "INSERT INTO encryption_key_usage (key_id, max_encryptions) VALUES ('k', 10)")
+		a := newAllocator(t, db, path)
+		n, err := a.Allocate(ctx, "k", 10, 3)
+		if n != 0 || err == nil || errors.Is(err, sqlite.ErrNotGranted) || !strings.Contains(err.Error(), "journal") {
+			t.Fatalf("%s: got %d, %v", mode, n, err)
+		}
+		if allocated(t, db, "k") != 0 {
+			t.Fatalf("%s: recorded %d", mode, allocated(t, db, "k"))
+		}
+		// The same file through a connection with a journal on disk.
+		safe := open(t, path, "rw")
+		if n, err := newAllocator(t, safe, path).Allocate(ctx, "k", 10, 3); err != nil || n != 3 {
+			t.Fatalf("%s: with the default journal: %d, %v", mode, n, err)
+		}
+		if allocated(t, safe, "k") != 3 {
+			t.Fatalf("%s: recorded %d, want 3", mode, allocated(t, safe, "k"))
+		}
+	}
+	for _, mode := range []string{"DELETE", "TRUNCATE", "PERSIST", "WAL"} {
+		path := setUp(t)
+		db := open(t, path, "rw", "journal_mode("+mode+")")
+		db.SetMaxOpenConns(1)
+		var got string
+		if err := db.QueryRow("PRAGMA main.journal_mode").Scan(&got); err != nil || !strings.EqualFold(got, mode) {
+			t.Fatalf("%s: journal_mode is %q, %v", mode, got, err)
+		}
+		exec(t, db, "INSERT INTO encryption_key_usage (key_id, max_encryptions) VALUES ('k', 10)")
+		a := newAllocator(t, db, path)
+		if n, err := a.Allocate(ctx, "k", 10, 3); err != nil || n != 3 {
+			t.Fatalf("%s: got %d, %v", mode, n, err)
+		}
+		// A request that fails is rolled back.
+		if n, err := a.Allocate(ctx, "k", 11, 3); !errors.Is(err, sqlite.ErrNotGranted) || n != 0 {
+			t.Fatalf("%s: with another limit: %d, %v", mode, n, err)
+		}
+		if allocated(t, db, "k") != 3 {
+			t.Fatalf("%s: recorded %d, want 3", mode, allocated(t, db, "k"))
+		}
 	}
 }

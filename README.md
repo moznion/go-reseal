@@ -277,6 +277,9 @@ allocator, err := sqlite.NewAllocator(ctx, sqlite.Config{
   `BEGIN IMMEDIATE` transaction on one connection. Set a busy timeout in the
   DSN; a busy file is an error of the one request, and
   `managed.UsageBudget` asks again after its back-off.
+- The connection must keep its journal on disk: with a `journal_mode` other
+  than `DELETE`, `TRUNCATE`, `PERSIST` or `WAL` the Allocator grants
+  nothing.
 
 ## Key sets from a metadata store
 
