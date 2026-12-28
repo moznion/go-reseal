@@ -849,3 +849,50 @@ func TestWithEngine(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// No real key has a limit above 2^32: such a request is refused before the
+// allocator is asked.
+func TestLimitAboveTheMaximumIsRefused(t *testing.T) {
+	a := newAllocator(map[string]uint64{"k": 1<<32 + 1})
+	b, _ := newBudget(t, a, 4, 0)
+	err := b.Consume(context.Background(), reseal.UsageRequest{KeyID: "k", MaxEncryptions: 1<<32 + 1})
+	if !errors.Is(err, managed.ErrUsageUnavailable) {
+		t.Fatalf("got %v", err)
+	}
+	if a.Calls() != 0 {
+		t.Fatalf("the allocator was asked %d times", a.Calls())
+	}
+	a2 := newAllocator(map[string]uint64{"k": 1 << 32})
+	b2, _ := newBudget(t, a2, 4, 0)
+	if err := b2.Consume(context.Background(), a2.Req("k")); err != nil {
+		t.Fatalf("a limit of 2^32: %v", err)
+	}
+}
+
+// An allocator that keeps no count does not get this process past the
+// limit of a key: a block that would bring the slots received above the
+// limit is refused whole.
+func TestGrantsNeverExceedTheLimit(t *testing.T) {
+	for _, tc := range []struct{ limit, block, want uint64 }{
+		{5, 2, 4}, {5, 5, 5}, {6, 2, 6}, {1, 4, 1}, {7, 3, 6},
+	} {
+		a := newAllocator(map[string]uint64{"k": tc.limit})
+		a.grant = func(size uint64) uint64 { return size }
+		b, clock := newBudget(t, a, tc.block, 0)
+		var got uint64
+		for range 4 * tc.limit {
+			err := b.Consume(context.Background(), a.Req("k"))
+			if err == nil {
+				got++
+				continue
+			}
+			if !errors.Is(err, managed.ErrUsageUnavailable) {
+				t.Fatalf("got %v", err)
+			}
+			clock.Advance(time.Minute)
+		}
+		if got != tc.want {
+			t.Errorf("limit %d, block %d: %d slots, want %d", tc.limit, tc.block, got, tc.want)
+		}
+	}
+}
