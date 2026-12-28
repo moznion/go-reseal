@@ -508,3 +508,44 @@ type noKeys struct{}
 func (noKeys) Resolve(context.Context, string) ([32]byte, error) {
 	return [32]byte{}, errors.New("unused")
 }
+
+// A writer whose search path leads to another schema with key set tables
+// still increases the revision of the key set it wrote to.
+func TestRevisionFollowsTheWrittenSchema(t *testing.T) {
+	ctx := context.Background()
+	db := openKeyDB(t)
+	exec(t, db, addSet, "pii")
+	var own string
+	if err := db.QueryRow("SELECT current_schema()").Scan(&own); err != nil {
+		t.Fatal(err)
+	}
+	other := own + "_other"
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = conn.ExecContext(context.Background(), "DROP SCHEMA IF EXISTS "+other+" CASCADE")
+		_ = conn.Close()
+	})
+	for _, statement := range []string{
+		"CREATE SCHEMA " + other,
+		"SET search_path TO " + other,
+		postgres.KeySetSchema,
+		"INSERT INTO encryption_key_sets (key_name) VALUES ('pii')",
+		"INSERT INTO " + own + ".encryption_key_versions (key_name, version, key_id, can_encrypt, can_decrypt, expires_at, max_encryptions) VALUES ('pii', 1, 'k1', true, true, '2031-02-03T04:05:06Z', 100)",
+	} {
+		if _, err := conn.ExecContext(ctx, statement); err != nil {
+			t.Fatalf("%.60s: %v", statement, err)
+		}
+	}
+	for schema, want := range map[string]int64{own: 2, other: 1} {
+		var revision int64
+		if err := conn.QueryRowContext(ctx, "SELECT revision FROM "+schema+".encryption_key_sets WHERE key_name = 'pii'").Scan(&revision); err != nil {
+			t.Fatal(err)
+		}
+		if revision != want {
+			t.Errorf("schema %s: revision %d, want %d", schema, revision, want)
+		}
+	}
+}
