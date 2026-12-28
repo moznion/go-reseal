@@ -4,6 +4,11 @@
 across key rotations. It converts one value at a time and is independent of
 where the value is stored: database columns, caches, queues or files. The core depends only on the Go standard library (Go 1.24 or later).
 
+> **Status: before the first release.** No version is tagged and the API
+> can still change. The design and the code have not been reviewed by
+> independent cryptographers. Have them reviewed before you protect data
+> whose disclosure you cannot afford.
+
 ```sh
 go get github.com/moznion/go-reseal
 ```
@@ -354,7 +359,11 @@ defer engine.Close()
 - With a `Notifier` (a `managed.KeyNotifier`, for example on PostgreSQL
   `LISTEN`) the polling also refreshes 50 to 100 ms after a notification, so
   a switch does not wait for the next poll. A notification never puts a
-  poll off: the refresh starts when the planned poll was due at the latest. A notification only makes the
+  poll off: the refresh starts when the planned poll was due at the latest.
+  While the store fails, notifications do not bring the next refresh
+  forward: it starts when the back-off ends, or earlier when a `Refresh`
+  of the program succeeded meanwhile and a lease would otherwise end
+  first. A notification only makes the
   Engine ask the store: it applies no state and extends no lease, and when
   notifications are lost or stop, polling and the leases work as without
   them. A `Notifier` requires a `PollInterval`.
@@ -530,6 +539,16 @@ Classify errors with `errors.Is`:
 Errors returned by your `KeyProvider` and `Consume` may contain secrets, so
 they are never wrapped or quoted. Log them inside those implementations if you
 need the cause.
+
+Do not pass the errors of `Decrypt` and `Reencrypt` on to a party you do
+not trust. Their class and text tell whether a generation exists, whether
+it may decrypt and whether the value authenticated; answer such a party
+the same way for every failure.
+
+`Decrypt` and `Reencrypt` call the `KeyProvider` before the value is
+authenticated. A provider that asks a remote service should cache its
+keys: otherwise whoever can submit stored values causes one request to
+that service per value.
 
 ## What is and is not protected
 

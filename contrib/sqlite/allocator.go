@@ -40,6 +40,12 @@
 // to an older state; after a loss or a restore, stop encrypting with the
 // affected keys and switch to new ones.
 //
+// The Allocator recognizes its file by device and inode number. A file
+// system can give the number of a removed file to the next file that is
+// created; when that happens while the pool holds no open connection, the
+// Allocator does not notice the replacement. Keep the directory of the
+// usage file writable for the administrator only.
+//
 // # Transactions
 //
 // Each allocation runs on one connection: it sets synchronous to FULL, so
