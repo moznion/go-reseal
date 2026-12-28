@@ -1,25 +1,36 @@
-package postgres
+// Package pgxnotifier tells a reseal managed.Engine that key sets changed,
+// with PostgreSQL LISTEN on a connection of github.com/jackc/pgx/v5.
+//
+// It belongs to the key set store of the postgres package: run
+// postgres.NotifySchema once after postgres.KeySetSchema, and a
+// managed.Engine with a [Notifier] reads the key sets soon after a change
+// was committed instead of at its next poll. Notifications only bring the
+// next read forward; an Engine without them, or with a Notifier that cannot
+// connect, polls as usual.
+//
+// The package is apart from postgres because LISTEN needs a connection that
+// database/sql does not offer: only a program that imports pgxnotifier links
+// pgx/v5. With another driver, implement managed.KeyNotifier on that
+// driver's listener and the channel postgres.NotifyChannel.
+//
+// Errors of Listen wrap the driver's error, which can contain connection
+// details. managed.Engine does not read them; a caller that does must treat
+// them as sensitive.
+package pgxnotifier
 
 import (
 	"context"
-	_ "embed"
 	"errors"
 	"fmt"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/moznion/go-reseal/contrib/postgres"
 	"github.com/moznion/go-reseal/managed"
 )
 
-// NotifySchema is the DDL of the trigger that announces every change of the
-// key set tables on the channel the [Notifier] listens on. Run it once,
-// after [KeySetSchema].
-//
-//go:embed notify_schema.sql
-var NotifySchema string
-
-// notifyChannel is the channel of NotifySchema.
-const notifyChannel = "reseal_key_sets"
+// ErrInvalidArgument reports a configuration without Connect.
+var ErrInvalidArgument = errors.New("reseal/pgxnotifier: invalid argument")
 
 const (
 	// listenTimeout bounds the LISTEN statement and a check of the
@@ -30,8 +41,8 @@ const (
 	defaultCheckInterval = 30 * time.Second
 )
 
-// NotifierConfig configures a Notifier.
-type NotifierConfig struct {
+// Config configures a Notifier.
+type Config struct {
 	// Connect opens a connection to the primary of the database that
 	// holds the key set tables. The Notifier calls it once per Listen and
 	// closes the connection when Listen returns. Required.
@@ -44,7 +55,7 @@ type NotifierConfig struct {
 }
 
 // Notifier tells a managed.Engine that key sets changed, with PostgreSQL
-// LISTEN on the channel of [NotifySchema]. It implements
+// LISTEN on the channel of postgres.NotifySchema. It implements
 // managed.KeyNotifier and is safe for concurrent use.
 //
 // A notification only makes the Engine read the key sets through its
@@ -58,8 +69,8 @@ type Notifier struct {
 
 var _ managed.KeyNotifier = (*Notifier)(nil)
 
-// NewNotifier returns a Notifier. It opens no connection; Listen does.
-func NewNotifier(cfg NotifierConfig) (*Notifier, error) {
+// New returns a Notifier. It opens no connection; Listen does.
+func New(cfg Config) (*Notifier, error) {
 	if cfg.Connect == nil {
 		return nil, fmt.Errorf("%w: connect is nil", ErrInvalidArgument)
 	}
@@ -75,10 +86,10 @@ func NewNotifier(cfg NotifierConfig) (*Notifier, error) {
 func (n *Notifier) Listen(ctx context.Context, changed func()) error {
 	conn, err := n.connect(ctx)
 	if err != nil {
-		return fmt.Errorf("reseal/postgres: connect to listen: %w", err)
+		return fmt.Errorf("reseal/pgxnotifier: connect to listen: %w", err)
 	}
 	if conn == nil {
-		return errors.New("reseal/postgres: connect to listen: no connection")
+		return errors.New("reseal/pgxnotifier: connect to listen: no connection")
 	}
 	defer func() {
 		// ctx has usually ended here; the goodbye gets a time of its own.
@@ -88,7 +99,7 @@ func (n *Notifier) Listen(ctx context.Context, changed func()) error {
 	}()
 
 	listening, cancel := context.WithTimeout(ctx, listenTimeout)
-	_, err = conn.Exec(listening, "LISTEN "+notifyChannel)
+	_, err = conn.Exec(listening, "LISTEN "+postgres.NotifyChannel)
 	cancel()
 	if err != nil {
 		return listenError(ctx, "listen", err)
@@ -124,5 +135,5 @@ func listenError(ctx context.Context, step string, err error) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	return fmt.Errorf("reseal/postgres: %s: %w", step, err)
+	return fmt.Errorf("reseal/pgxnotifier: %s: %w", step, err)
 }

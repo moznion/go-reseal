@@ -1,9 +1,10 @@
-package postgres_test
+package pgxnotifier_test
 
 import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"sync"
@@ -12,15 +13,62 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/moznion/go-reseal/contrib/postgres"
+	"github.com/moznion/go-reseal/contrib/postgres/pgxnotifier"
 )
 
-// openNotifyDB creates the key set tables with the notification trigger.
+// dsn returns the PostgreSQL named by RESEAL_TEST_POSTGRES_DSN. Without the
+// variable the test is skipped, unless RESEAL_REQUIRE_POSTGRES is set (as in
+// CI).
+func dsn(t *testing.T) string {
+	t.Helper()
+	dsn := os.Getenv("RESEAL_TEST_POSTGRES_DSN")
+	if dsn == "" {
+		if os.Getenv("RESEAL_REQUIRE_POSTGRES") != "" {
+			t.Fatal("RESEAL_TEST_POSTGRES_DSN is not set")
+		}
+		t.Skip("RESEAL_TEST_POSTGRES_DSN is not set")
+	}
+	return dsn
+}
+
+// openNotifyDB creates the key set tables with the notification trigger in
+// a schema of their own.
 func openNotifyDB(t *testing.T) *sql.DB {
 	t.Helper()
-	db := openKeyDB(t)
+	dsn := dsn(t)
+	admin, err := sql.Open("pgx", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	schema := fmt.Sprintf("reseal_notify_test_%d", time.Now().UnixNano())
+	if _, err := admin.Exec("CREATE SCHEMA " + schema); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = admin.Exec("DROP SCHEMA " + schema + " CASCADE")
+		_ = admin.Close()
+	})
+	sep := "?"
+	if strings.Contains(dsn, "?") {
+		sep = "&"
+	}
+	db, err := sql.Open("pgx", dsn+sep+"search_path="+schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	exec(t, db, postgres.KeySetSchema)
 	exec(t, db, postgres.NotifySchema)
 	return db
+}
+
+func exec(t *testing.T, db *sql.DB, query string, args ...any) {
+	t.Helper()
+	if _, err := db.Exec(query, args...); err != nil {
+		t.Fatalf("%s: %v", query, err)
+	}
 }
 
 // listener runs one Listen of a Notifier and counts its notifications.
@@ -37,10 +85,10 @@ type listener struct {
 
 // listen starts a Notifier on the test database and waits until it has
 // subscribed.
-func listen(t *testing.T, tune func(*postgres.Notifier)) *listener {
+func listen(t *testing.T, tune func(*pgxnotifier.Notifier)) *listener {
 	t.Helper()
 	l := &listener{t: t, done: make(chan struct{})}
-	n, err := postgres.NewNotifier(postgres.NotifierConfig{Connect: func(ctx context.Context) (*pgx.Conn, error) {
+	n, err := pgxnotifier.New(pgxnotifier.Config{Connect: func(ctx context.Context) (*pgx.Conn, error) {
 		conn, err := pgx.Connect(ctx, os.Getenv("RESEAL_TEST_POSTGRES_DSN"))
 		if err == nil {
 			l.mu.Lock()
@@ -101,8 +149,8 @@ func (l *listener) quiet(n int64, after string) {
 }
 
 func TestNotifierArguments(t *testing.T) {
-	n, err := postgres.NewNotifier(postgres.NotifierConfig{})
-	if !errors.Is(err, postgres.ErrInvalidArgument) || n != nil {
+	n, err := pgxnotifier.New(pgxnotifier.Config{})
+	if !errors.Is(err, pgxnotifier.ErrInvalidArgument) || n != nil {
 		t.Fatalf("got %v", err)
 	}
 }
@@ -168,7 +216,7 @@ func TestNotifierOnPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = conn.Close(context.Background()) }()
-	if _, err := conn.Exec(context.Background(), "LISTEN reseal_key_sets"); err != nil {
+	if _, err := conn.Exec(context.Background(), "LISTEN "+postgres.NotifyChannel); err != nil {
 		t.Fatal(err)
 	}
 	exec(t, db, "UPDATE encryption_key_sets SET lease_seconds = 31 WHERE key_name = 'pii'")
@@ -178,7 +226,7 @@ func TestNotifierOnPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Channel != "reseal_key_sets" || got.Payload != "" {
+	if postgres.NotifyChannel != "reseal_key_sets" || got.Channel != postgres.NotifyChannel || got.Payload != "" {
 		t.Fatalf("notification %+v", got)
 	}
 }
@@ -211,7 +259,7 @@ func TestNotifierReportsALostConnection(t *testing.T) {
 	exec(t, db, "SELECT pg_terminate_backend($1)", conn.PgConn().PID())
 	select {
 	case <-l.done:
-		if err := l.err; err == nil || errors.Is(err, context.Canceled) || !strings.HasPrefix(err.Error(), "reseal/postgres: wait for a notification: ") {
+		if err := l.err; err == nil || errors.Is(err, context.Canceled) || !strings.HasPrefix(err.Error(), "reseal/pgxnotifier: wait for a notification: ") {
 			t.Fatalf("got %v", err)
 		}
 	case <-time.After(10 * time.Second):
@@ -229,7 +277,7 @@ func TestNotifierReportsALostConnection(t *testing.T) {
 // listening on the same one.
 func TestNotifierChecksItsConnection(t *testing.T) {
 	db := openNotifyDB(t)
-	l := listen(t, func(n *postgres.Notifier) { n.SetCheckInterval(20 * time.Millisecond) })
+	l := listen(t, func(n *pgxnotifier.Notifier) { n.SetCheckInterval(20 * time.Millisecond) })
 	conn := l.conn()
 	pid := conn.PgConn().PID()
 	time.Sleep(300 * time.Millisecond) // several checks
@@ -271,13 +319,13 @@ func TestNotifierThatCannotSubscribe(t *testing.T) {
 		"error":         func(context.Context) (*pgx.Conn, error) { return nil, down },
 		"no connection": func(context.Context) (*pgx.Conn, error) { return nil, nil },
 	} {
-		n, err := postgres.NewNotifier(postgres.NotifierConfig{Connect: connect})
+		n, err := pgxnotifier.New(pgxnotifier.Config{Connect: connect})
 		if err != nil {
 			t.Fatal(err)
 		}
 		calls := 0
 		err = n.Listen(context.Background(), func() { calls++ })
-		if err == nil || calls != 0 || !strings.HasPrefix(err.Error(), "reseal/postgres: connect to listen: ") {
+		if err == nil || calls != 0 || !strings.HasPrefix(err.Error(), "reseal/pgxnotifier: connect to listen: ") {
 			t.Errorf("%s: %v, %d notifications", name, err, calls)
 		}
 		if name == "error" && !errors.Is(err, down) {
@@ -293,7 +341,7 @@ func TestNotifierThatCannotSubscribe(t *testing.T) {
 		}
 		t.Skip("RESEAL_TEST_POSTGRES_DSN is not set")
 	}
-	n, err := postgres.NewNotifier(postgres.NotifierConfig{Connect: func(ctx context.Context) (*pgx.Conn, error) {
+	n, err := pgxnotifier.New(pgxnotifier.Config{Connect: func(ctx context.Context) (*pgx.Conn, error) {
 		conn, err := pgx.Connect(ctx, dsn)
 		if err == nil {
 			_ = conn.Close(ctx)
@@ -305,12 +353,12 @@ func TestNotifierThatCannotSubscribe(t *testing.T) {
 	}
 	calls := 0
 	err = n.Listen(context.Background(), func() { calls++ })
-	if err == nil || calls != 0 || !strings.HasPrefix(err.Error(), "reseal/postgres: listen: ") {
+	if err == nil || calls != 0 || !strings.HasPrefix(err.Error(), "reseal/pgxnotifier: listen: ") {
 		t.Fatalf("%v, %d notifications", err, calls)
 	}
 
 	// A context that has ended is reported as such.
-	n, err = postgres.NewNotifier(postgres.NotifierConfig{Connect: func(ctx context.Context) (*pgx.Conn, error) {
+	n, err = pgxnotifier.New(pgxnotifier.Config{Connect: func(ctx context.Context) (*pgx.Conn, error) {
 		return pgx.Connect(context.Background(), dsn)
 	}})
 	if err != nil {
