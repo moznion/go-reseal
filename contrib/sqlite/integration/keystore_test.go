@@ -670,6 +670,37 @@ func TestTemporaryTablesDoNotShadowTheKeySets(t *testing.T) {
 	}
 }
 
+// A temporary table with the name of the table-valued function of the
+// read_uncommitted setting does not answer for the connection: the store
+// reads the setting itself and refuses the connection.
+func TestTemporaryTableDoesNotHideReadUncommitted(t *testing.T) {
+	db := openKeyDB(t)
+	db.SetMaxOpenConns(1) // the temporary table and the setting belong to this connection
+	s := newKeyStore(t, db)
+	exec(t, db, "INSERT INTO encryption_key_sets (key_name) VALUES ('pii')")
+	exec(t, db, "INSERT INTO encryption_key_versions (key_name, version, key_id) VALUES ('pii', 1, 'k1')")
+	before := one(t, s, "pii")
+	exec(t, db, "CREATE TEMP TABLE pragma_read_uncommitted (read_uncommitted INTEGER)")
+	exec(t, db, "INSERT INTO temp.pragma_read_uncommitted VALUES (0)")
+	// The temporary table alone changes nothing.
+	if got := one(t, s, "pii"); !sameStates([]managed.KeySetState{got}, []managed.KeySetState{before}) {
+		t.Fatalf("with the temporary table: %+v, want %+v", got, before)
+	}
+	exec(t, db, "PRAGMA read_uncommitted = 1")
+	// The table does answer a query for the setting with zero.
+	var shown int
+	if err := db.QueryRow("SELECT read_uncommitted FROM pragma_read_uncommitted").Scan(&shown); err != nil || shown != 0 {
+		t.Fatalf("the temporary table shows %d, %v", shown, err)
+	}
+	if states, err := s.Load(context.Background(), []string{"pii"}); !errors.Is(err, sqlite.ErrReadUncommitted) || states != nil {
+		t.Fatalf("with read_uncommitted on behind the temporary table: %v, %v", states, err)
+	}
+	exec(t, db, "PRAGMA read_uncommitted = 0")
+	if got := one(t, s, "pii"); !sameStates([]managed.KeySetState{got}, []managed.KeySetState{before}) {
+		t.Fatalf("with read_uncommitted off: %+v, want %+v", got, before)
+	}
+}
+
 // The tables have no rowid. With one, a statement with OR REPLACE that
 // names the rowid of another row deletes that row, of whatever key set,
 // without a DELETE trigger and without a new revision.
@@ -714,5 +745,73 @@ func TestNoRowIDToConflictOn(t *testing.T) {
 		if len(after) != 2 || len(after[0].Versions) != 1 || len(after[1].Versions) != 1 || after[1].Revision != before[1].Revision {
 			t.Fatalf("%s: %+v", pragma, after)
 		}
+	}
+}
+
+// In shared-cache mode a connection with read_uncommitted on reads a switch
+// that another connection of the process has not committed. The store
+// refuses such a connection; after the roll-back the committed state is
+// read as before.
+func TestReadUncommittedIsRefused(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "encryption_keys.db")
+	shared := func(pragmas ...string) *sql.DB {
+		t.Helper()
+		dsn := "file:" + path + "?cache=shared&_pragma=busy_timeout(5000)"
+		for _, p := range pragmas {
+			dsn += "&_pragma=" + p
+		}
+		db, err := sql.Open("sqlite", dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		db.SetMaxOpenConns(1)
+		t.Cleanup(func() { _ = db.Close() })
+		return db
+	}
+	admin := shared()
+	for _, statement := range sqlite.KeySetSchema {
+		exec(t, admin, statement)
+	}
+	exec(t, admin, "INSERT INTO encryption_key_sets (key_name) VALUES ('pii')")
+	exec(t, admin, "INSERT INTO encryption_key_versions (key_name, version, key_id, can_encrypt, expires_at, max_encryptions) VALUES ('pii', 1, 'k1', 1, 1, 10)")
+	exec(t, admin, "INSERT INTO encryption_key_versions (key_name, version, key_id) VALUES ('pii', 2, 'k2')")
+	committed := one(t, newKeyStore(t, admin), "pii")
+
+	dirty := shared("read_uncommitted(1)")
+	tx, err := admin.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, q := range []string{
+		"UPDATE encryption_key_versions SET can_encrypt = 0 WHERE key_name = 'pii' AND version = 1",
+		"UPDATE encryption_key_versions SET can_encrypt = 1, expires_at = 1, max_encryptions = 10 WHERE key_name = 'pii' AND version = 2",
+	} {
+		if _, err := tx.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The connection does see the open switch.
+	var revision uint64
+	if err := dirty.QueryRow("SELECT revision FROM encryption_key_sets WHERE key_name = 'pii'").Scan(&revision); err != nil || revision <= committed.Revision {
+		t.Fatalf("the connection read revision %d, %v; the committed one is %d", revision, err, committed.Revision)
+	}
+	if states, err := newKeyStore(t, dirty).Load(context.Background(), []string{"pii"}); !errors.Is(err, sqlite.ErrReadUncommitted) || states != nil {
+		t.Fatalf("with read_uncommitted during the open switch: %v, %v", states, err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if got := one(t, newKeyStore(t, shared()), "pii"); !sameStates([]managed.KeySetState{got}, []managed.KeySetState{committed}) {
+		t.Fatalf("after the roll-back: %+v, want %+v", got, committed)
+	}
+	if states, err := newKeyStore(t, dirty).Load(context.Background(), []string{"pii"}); !errors.Is(err, sqlite.ErrReadUncommitted) || states != nil {
+		t.Fatalf("with read_uncommitted after the roll-back: %v, %v", states, err)
+	}
+	// The setting is the connection's: turned off, the connection is
+	// accepted.
+	exec(t, dirty, "PRAGMA read_uncommitted = 0")
+	if got := one(t, newKeyStore(t, dirty), "pii"); !sameStates([]managed.KeySetState{got}, []managed.KeySetState{committed}) {
+		t.Fatalf("with read_uncommitted off: %+v", got)
 	}
 }
