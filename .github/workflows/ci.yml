@@ -223,6 +223,55 @@ jobs:
           go mod tidy
           git diff --exit-code -- go.mod go.sum
 
+  awskms:
+    name: contrib/awskms
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: contrib/awskms
+    services:
+      # Floci, an emulator of AWS services, stands in for KMS in
+      # TestKMSEndpoint. The image is pinned: what an emulator answers can
+      # change between its versions.
+      kms:
+        image: floci/floci@sha256:a1e100040c3930a17ac3cf475a26688bd9c11b87ddfed37a3064259312338687
+        ports:
+          - 4566:4566
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache-dependency-path: contrib/awskms/go.sum
+      - name: Format check
+        run: |
+          gofmt -l . | tee /tmp/fmt.out
+          test ! -s /tmp/fmt.out
+      - name: Vet
+        run: go vet ./...
+      - name: staticcheck
+        run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 -checks all ./...
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+      # The tests call no AWS service. Most run on a stand-in for KMS inside
+      # the test binary; TestKMSEndpoint calls the emulator above through
+      # the client of the AWS SDK, with test-only credentials.
+      - name: Tests with the race detector
+        env:
+          RESEAL_TEST_KMS_ENDPOINT: http://127.0.0.1:4566
+        run: |
+          # Without pipefail the step would end with the status of tee,
+          # and a failing test would pass.
+          set -o pipefail
+          go test -count=1 -race -v ./... | tee "$RUNNER_TEMP/awskms.out"
+          # A test that was skipped must not pass for a test that ran.
+          grep -q -e '--- PASS: TestKMSEndpoint ' "$RUNNER_TEMP/awskms.out"
+      - name: go.mod is tidy
+        run: |
+          go mod tidy
+          git diff --exit-code -- go.mod go.sum
+
   fuzz-smoke:
     name: fuzz (short)
     runs-on: ubuntu-latest
