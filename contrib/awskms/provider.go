@@ -191,6 +191,7 @@ type request struct {
 	done    chan struct{}
 	outcome int
 	key     [keySize]byte
+	purges  uint64 // how often Purge had run when the request began
 }
 
 const (
@@ -239,8 +240,9 @@ func NewProvider(cfg Config) (*Provider, error) {
 // Resolve returns the real key of keyID. It answers from memory while the
 // key is within its cache period, and otherwise reads the wrapped key and
 // asks KMS. Callers that ask for the same real key while a request is in
-// flight wait for it and share its result, with or without a cache. For a
-// second after a failure it fails without a request.
+// flight wait for it and share its result, with or without a cache; after
+// a Purge they wait for it and make their own. For a second after a failure
+// it fails without a request.
 //
 // It fails with [ErrUnavailable], or with the error of ctx when ctx ended.
 func (p *Provider) Resolve(ctx context.Context, keyID string) ([keySize]byte, error) {
@@ -264,11 +266,17 @@ func (p *Provider) Resolve(ctx context.Context, keyID string) ([keySize]byte, er
 			return key, nil
 		}
 		if r := e.pending; r != nil {
+			// A request from before a purge is not this caller's:
+			// the caller waits until it is over and asks again.
+			purged := r.purges != p.purges
 			p.mu.Unlock()
 			select {
 			case <-r.done:
 			case <-ctx.Done():
 				return [keySize]byte{}, ctx.Err()
+			}
+			if purged {
+				continue
 			}
 			switch r.outcome {
 			case succeeded:
@@ -283,18 +291,19 @@ func (p *Provider) Resolve(ctx context.Context, keyID string) ([keySize]byte, er
 			p.mu.Unlock()
 			return [keySize]byte{}, fmt.Errorf("%w: the last attempt failed", ErrUnavailable)
 		}
-		r := &request{done: make(chan struct{})}
+		r := &request{done: make(chan struct{}), purges: p.purges}
 		e.pending = r
-		purges := p.purges
 		p.mu.Unlock()
-		return p.lead(ctx, keyID, e, r, now, purges)
+		return p.lead(ctx, keyID, e, r, now)
 	}
 }
 
 // lead makes the request r for keyID and settles it: it records the result
 // for the callers that wait and, when the key was unwrapped, for the cache.
-// now is the time before the request and purges the count of purges then.
-func (p *Provider) lead(ctx context.Context, keyID string, e *entry, r *request, now time.Time, purges uint64) ([keySize]byte, error) {
+// now is the time before the request. A request that began before a purge
+// leaves nothing behind for the callers after it: neither its key nor the
+// hold of its failure.
+func (p *Provider) lead(ctx context.Context, keyID string, e *entry, r *request, now time.Time) ([keySize]byte, error) {
 	settled := false
 	defer func() {
 		if settled {
@@ -307,7 +316,9 @@ func (p *Provider) lead(ctx context.Context, keyID string, e *entry, r *request,
 		e.pending = nil
 		clear(e.key[:])
 		e.hasKey = false
-		e.failedAt = p.now()
+		if p.purges == r.purges {
+			e.failedAt = p.now()
+		}
 		r.outcome = failed
 		p.mu.Unlock()
 		close(r.done)
@@ -321,21 +332,24 @@ func (p *Provider) lead(ctx context.Context, keyID string, e *entry, r *request,
 	switch {
 	case cause == nil:
 		r.key, r.outcome = key, succeeded
-		e.failedAt = time.Time{}
-		// A key that was asked for before a purge is not kept after it.
-		if p.cache > 0 && p.purges == purges {
-			e.key, e.hasKey = key, true
+		if p.purges == r.purges {
+			e.failedAt = time.Time{}
+			if p.cache > 0 {
+				e.key, e.hasKey = key, true
+			}
+			// The period counts from before the request: KMS
+			// allowed the key at some time after that.
+			e.until, e.untilWall = now.Add(p.cache), p.wall(now).Add(p.cache)
 		}
-		// The period counts from before the request: KMS allowed
-		// the key at some time after that.
-		e.until, e.untilWall = now.Add(p.cache), p.wall(now).Add(p.cache)
 	case ctx.Err() != nil:
 		// The caller gave up; that says nothing about the key.
 		// Whoever waits asks again.
 		r.outcome = abandoned
 	default:
 		r.outcome = failed
-		e.failedAt = p.now()
+		if p.purges == r.purges {
+			e.failedAt = p.now()
+		}
 	}
 	p.mu.Unlock()
 	settled = true
@@ -407,10 +421,15 @@ func (p *Provider) within(now time.Time, e *entry) bool {
 	return now.Before(e.until) && p.wall(now).Before(e.untilWall)
 }
 
-// Purge erases the keys in the Provider's cache; the next Resolve of each
-// real key asks KMS again. A request that is in flight is not stopped: its
-// callers still receive the key, but the cache does not keep it. Keys that
+// Purge erases the keys in the Provider's cache; a Resolve that begins after
+// Purge returned asks KMS again. A request that is in flight is not stopped:
+// the callers that were already waiting for it still receive its key, but
+// the cache does not keep it, and a Resolve that begins after the purge
+// waits until that request is over and then makes its own. Keys that
 // Resolve returned earlier are the callers' and are not reached.
+//
+// For a second after a failed request that began after the purge, Resolve
+// fails without a request, as at any other time.
 func (p *Provider) Purge() {
 	p.mu.Lock()
 	defer p.mu.Unlock()

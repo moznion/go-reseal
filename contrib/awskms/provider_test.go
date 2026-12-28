@@ -970,6 +970,54 @@ func TestPurgeCoversARequestInFlight(t *testing.T) {
 	}
 }
 
+// A Resolve that begins after a purge does not take the result of a request
+// from before it, key or failure: it waits until that request is over and
+// asks KMS itself. What it obtains stays in the cache.
+func TestCallerAfterPurgeAsksAgain(t *testing.T) {
+	for name, fail := range map[string]bool{"key": false, "failure": true} {
+		x := newFixture(t, nil, "k1")
+		x.kms.entered, x.kms.release = make(chan struct{}), make(chan struct{})
+		if fail {
+			x.kms.fail = errors.New("ThrottlingException")
+		}
+		resolve := func(ctx context.Context, done chan<- error) {
+			key, err := x.p.Resolve(ctx, "k1")
+			if err == nil && key != x.key("k1") {
+				err = errors.New("another key")
+			}
+			done <- err
+		}
+		before, after := make(chan error, 1), make(chan error, 1)
+		go resolve(context.Background(), before)
+		<-x.kms.entered
+		x.p.Purge()
+		// Buffered: the caller's own request asks for Done again.
+		waiting := make(chan struct{}, 8)
+		go resolve(waitSpy{context.Background(), waiting}, after)
+		<-waiting
+		close(x.kms.release)
+		if err := <-before; fail != errors.Is(err, awskms.ErrUnavailable) || (!fail && err != nil) {
+			t.Fatalf("%s: the request from before the purge: %v", name, err)
+		}
+		x.kms.set(func() { x.kms.fail = nil })
+		select {
+		case <-x.kms.entered:
+		case err := <-after:
+			t.Fatalf("%s: the caller after the purge got %v without a request of its own", name, err)
+		}
+		if err := <-after; err != nil {
+			t.Fatalf("%s: the caller after the purge: %v", name, err)
+		}
+		if x.kms.calls() != 2 {
+			t.Fatalf("%s: %d requests, want one before and one after the purge", name, x.kms.calls())
+		}
+		x.kms.set(func() { x.kms.entered = nil })
+		if _, err := x.p.Resolve(context.Background(), "k1"); err != nil || x.kms.calls() != 2 || x.p.HeldKeys() != 1 {
+			t.Fatalf("%s: the key from after the purge was not kept: %d requests, %d keys, %v", name, x.kms.calls(), x.p.HeldKeys(), err)
+		}
+	}
+}
+
 // The cache period ends on whichever clock reaches it first: the wall clock
 // when a suspended host was away, the monotonic clock when the wall clock
 // was set back.

@@ -511,6 +511,13 @@ keys, err := awskms.NewProvider(awskms.Config{
   exist. Back the wrapped keys up with the data. To take the keys away,
   disable the KMS key; schedule its deletion only when no value under it
   has to be read again, because a deleted KMS key cannot be restored.
+- The tests call no AWS service. `TestKMSEndpoint` checks what the package
+  expects of KMS (the binding to the encryption context and to the KMS key,
+  `ReEncrypt`, a disabled KMS key) against an emulator, [Floci](https://floci.io/),
+  in CI. It has not run against AWS itself. To run it:
+  `docker run --rm -p 127.0.0.1:4566:4566 floci/floci`, then
+  `RESEAL_TEST_KMS_ENDPOINT=http://127.0.0.1:4566 go test ./...` in
+  `contrib/awskms`.
 - Failures are reported as `awskms.ErrUnavailable` without the error of
   AWS, which `Config.OnError` receives.
 
