@@ -535,6 +535,57 @@ Not protected: plaintext length, the generation, swapping records within one
 `Scope`, rolling a value back to an older ciphertext, and a compromised
 application or key store.
 
+### Binding a value to its record
+
+With a `Scope.ID` that names only the purpose, whoever can write the
+storage can copy the stored value of one record to another record of the
+same purpose, and it decrypts there. To prevent that, put the record's
+identifier into the `Scope.ID`:
+
+```go
+scope := reseal.Scope{ID: "account.email.v1/" + userID, KeyName: "pii"}
+stored, err := engine.Encrypt(ctx, scope, email)
+```
+
+The value then decrypts only under the same identifier. Use an identifier
+that never changes and that the purpose's name cannot be confused with; an
+ID is at most 65535 bytes. An older stored value of the same record still
+decrypts: to detect a roll-back, add a counter of the record that the
+storage cannot set back.
+
+### When a real key is disclosed
+
+One real key encrypts every value of its generation, and an old generation
+stays readable in backups, replicas and logs after the stored values were
+encrypted again. When a real key is disclosed: switch to a new generation,
+encrypt every value again with `Reencrypt`, clear `CanDecrypt` of the old
+generation, and treat every copy of the old stored values as disclosed.
+
+### Keys in memory
+
+A process holds its real keys in memory, and Go cannot erase them
+reliably: the garbage collector and the cipher keep copies. Whoever reads
+the memory of the process, a core dump or its swap space reads the keys.
+Disable core dumps and swap for processes that hold real keys.
+
+On processors without AES instructions (AES-NI, ARMv8 Crypto Extensions),
+Go's AES does not run in constant time, and an attacker who measures the
+timing on the same machine can learn about the key. Run on processors that
+have them.
+
+### What stops when a dependency fails
+
+| What fails | What stops |
+|---|---|
+| The source of usage slots (`Consume`) | Encryption, once the slots a process holds are used up. Decryption continues. |
+| The `KeyProvider` | Every operation that needs a key the provider does not return. |
+| The metadata store of a `managed.Engine`, for longer than the lease | Encryption and decryption of the key sets whose lease ran out. |
+
+The lease stops decryption too, so that a revocation takes effect in a
+process that cannot reach the store. Choose the lease with both in mind:
+how long a revoked key may still be used, and how long an outage of the
+store the application must survive.
+
 ## What the operator guarantees
 
 - The mapping (`KeyName`, `Version`) → `KeyID` is append-only: no key is
