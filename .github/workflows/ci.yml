@@ -82,7 +82,7 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: stable
-          cache-dependency-path: contrib/postgres/go.sum
+          cache-dependency-path: contrib/postgres/integration/go.sum
       - name: Format check
         run: |
           gofmt -l . | tee /tmp/fmt.out
@@ -93,20 +93,35 @@ jobs:
         run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 -checks all ./...
       - name: govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
-      - name: Tests against PostgreSQL with the race detector
+      - name: Tests with the race detector
         run: go test -count=1 -race ./...
+      # The module declares the Go version of the reseal module.
+      - name: Tests with Go 1.24
+        env:
+          GOTOOLCHAIN: go1.24.0
+        run: go test -count=1 ./...
       - name: go.mod is tidy
         run: |
           go mod tidy
+          git diff --exit-code -- go.mod
+          test ! -e go.sum
+      # The notifier is a module of its own: it requires pgx/v5.
+      - name: pgxnotifier against PostgreSQL
+        working-directory: contrib/postgres/pgxnotifier
+        run: |
+          go vet ./...
+          go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 -checks all ./...
+          go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+          go test -count=1 -race ./...
+          go mod tidy
           git diff --exit-code -- go.mod go.sum
-      # The integration module runs a managed.Engine on the PostgreSQL
-      # allocator and key set store of this checkout.
-      - name: Integration with the reseal module of this checkout
+      # The integration module runs the allocator and the key set store on
+      # PostgreSQL, alone and under a managed.Engine of this checkout.
+      - name: Tests against PostgreSQL and with the reseal module of this checkout
         working-directory: contrib/postgres/integration
         run: |
-          gofmt -l . | tee /tmp/fmt-integration.out
-          test ! -s /tmp/fmt-integration.out
           go vet ./...
+          go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 -checks all ./...
           go test -count=1 -race ./...
           go mod tidy
           git diff --exit-code -- go.mod go.sum
