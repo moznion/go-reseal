@@ -111,6 +111,63 @@ jobs:
           go mod tidy
           git diff --exit-code -- go.mod go.sum
 
+  mysql:
+    name: contrib/mysql
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -uroot -ptest"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      # Without a database the tests would be skipped; in CI that is a failure.
+      RESEAL_REQUIRE_MYSQL: "1"
+      RESEAL_TEST_MYSQL_DSN: root:test@tcp(127.0.0.1:3306)/
+    defaults:
+      run:
+        working-directory: contrib/mysql
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache-dependency-path: contrib/mysql/go.sum
+      - name: Format check
+        run: |
+          gofmt -l . | tee /tmp/fmt.out
+          test ! -s /tmp/fmt.out
+      - name: Vet
+        run: go vet ./...
+      - name: staticcheck
+        run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 -checks all ./...
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+      - name: Tests against MySQL with the race detector
+        run: go test -count=1 -race ./...
+      - name: go.mod is tidy
+        run: |
+          go mod tidy
+          git diff --exit-code -- go.mod go.sum
+      # The integration module runs reseal Engines on the MySQL allocator of
+      # this checkout.
+      - name: Integration with the reseal module of this checkout
+        working-directory: contrib/mysql/integration
+        run: |
+          gofmt -l . | tee /tmp/fmt-integration.out
+          test ! -s /tmp/fmt-integration.out
+          go vet ./...
+          go test -count=1 -race ./...
+          go mod tidy
+          git diff --exit-code -- go.mod go.sum
+
   sqlite:
     name: contrib/sqlite
     runs-on: ubuntu-latest
@@ -179,7 +236,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      QUINT: npx --yes @informalsystems/quint@0.35.1
+      # The one place that names the Quint version: the command and the
+      # cache key below are both built from it.
+      QUINT_VERSION: "0.35.1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -191,7 +250,10 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.quint
-          key: quint-0.35.1-${{ runner.os }}-${{ runner.arch }}
+          key: quint-${{ env.QUINT_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+      # The steps below and spec/expect-violation.sh run Quint as $QUINT.
+      - name: Set the Quint command
+        run: echo "QUINT=npx --yes @informalsystems/quint@${QUINT_VERSION}" >> "$GITHUB_ENV"
       - name: Typecheck
         run: $QUINT typecheck spec/seal.qnt
       - name: Simulate

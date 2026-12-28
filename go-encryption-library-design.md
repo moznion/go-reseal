@@ -408,15 +408,19 @@ CREATE TABLE encryption_key_usage (
     allocated BIGINT NOT NULL DEFAULT 0,
     max_encryptions BIGINT NOT NULL,
     enabled TINYINT NOT NULL DEFAULT 1,
+    CHECK (key_id <> ''),
     CHECK (enabled IN (0, 1)),
-    CHECK (max_encryptions > 0 AND allocated BETWEEN 0 AND max_encryptions)
+    CHECK (max_encryptions BETWEEN 1 AND 4294967296),
+    CHECK (allocated BETWEEN 0 AND max_encryptions)
 ) ENGINE=InnoDB;
 
 START TRANSACTION;
-SELECT allocated, max_encryptions FROM encryption_key_usage
-WHERE key_id = ? AND enabled = 1 AND allocated < max_encryptions
+SELECT allocated, max_encryptions, enabled FROM encryption_key_usage
+WHERE key_id = ?
 FOR UPDATE;
 ```
+
+トランザクションは Read Committed で開始する。実鍵 ID はバイト列として bind する。無効化、上限への到達、宣言した上限との不一致は、ロック下で読んだ値で判定し、該当すれば UPDATE を実行せずに枠を付与しない。CHECK 制約を検査するサーバー（MySQL 8.0.16 以降）のソースに接続する。
 
 **SQLite の配置要件**　業務用の application.db と使用枠管理用の encryption_usage.db を別ファイルにする。名称は例。業務側が書き込み権を保持したまま枠の補充を待っても、管理側は独立して割り当てを確定できる。同一ファイル内でテーブルや接続だけを分ける構成は許可しない。
 
@@ -447,18 +451,19 @@ SQLiteAllocator は、プールから 1 本の接続を確保し、上記の PRA
 **両方言共通の確定処理**　上記の SELECT から以下の UPDATE と COMMIT までを、同一接続・同一トランザクションで実行する。要求数は正の符号付き 64 bit 整数に収まる範囲で検証する。対象行なし、値の範囲違反、更新件数が 1 以外の場合はロールバックし、使用枠を付与しない。
 
 1. ロック下で取得した値から Go 側で n = min(size, max_encryptions − allocated) を計算する。
-2. 以下に n、実鍵 ID、n の順で bind する。更新件数を検証してからコミットする。
+2. 以下に n、実鍵 ID、台帳が宣言した上限、n の順で bind する。更新件数を検証してからコミットする。
 
 ```sql
 UPDATE encryption_key_usage
 SET allocated = allocated + ?
 WHERE key_id = ? AND enabled = 1
+  AND max_encryptions = ?
   AND max_encryptions - allocated >= ?;
 COMMIT;
 ```
 
 3. コミット成功を確認して n を返す。結果不明時はその割当を破棄する。SQL 例の開始・終了文は境界を示す。Go ではドライバのトランザクション API を優先し、SQLite では IMMEDIATE を保証できる設定を使用する。プール上で個別に BEGIN と UPDATE を実行して接続をまたがない。
-4. SQLITE_BUSY、MySQL のデッドロックやロック待ちタイムアウトは、未確定の処理を解消してから期限付きでトランザクション全体を再試行する。待機には上限と Jitter を設ける。使用可能な枠がなく取得にも失敗したら暗号化を停止する。
+4. SQLITE_BUSY、MySQL のデッドロックやロック待ちタイムアウトでは、Allocator はトランザクションをロールバックしてエラーを返し、自身では再試行しない。UsageBudget が待機時間を上限まで延ばしながら、新しい要求としてトランザクション全体を再試行する。使用可能な枠がなく取得にも失敗したら暗号化を停止する。
 
 #### 障害と運用上の前提
 
