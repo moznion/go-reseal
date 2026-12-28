@@ -1,6 +1,6 @@
 module github.com/moznion/go-reseal/contrib/postgres
 
-go 1.24
+go 1.25
 
 require github.com/moznion/go-reseal v0.0.0
 

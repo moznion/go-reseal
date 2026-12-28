@@ -238,8 +238,7 @@ the key is enabled for writing, with the same limit the ledger declares. Each
 allocation runs in a short transaction of its own and counts only after its
 commit succeeded.
 
-- The module requires Go 1.25 or later, whichever PostgreSQL driver you use.
-  The core and `managed` require Go 1.24.
+- The module requires Go 1.25 or later, as the core and `managed` do.
 - The allocator updates the table directly, so its database role can change
   the usage record. Run it only in a component that is trusted with the
   record, and give no other role write access to the table.

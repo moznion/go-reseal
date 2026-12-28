@@ -96,9 +96,9 @@ jobs:
       - name: Tests with the race detector
         run: go test -count=1 -race ./...
       # The module declares the Go version of the reseal module.
-      - name: Tests with Go 1.24
+      - name: Tests with Go 1.25
         env:
-          GOTOOLCHAIN: go1.24.0
+          GOTOOLCHAIN: go1.25.0
         run: go test -count=1 ./...
       - name: go.mod is tidy
         run: |
