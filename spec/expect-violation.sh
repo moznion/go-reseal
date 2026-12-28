@@ -18,9 +18,19 @@ pattern=$3
 spec=${SPEC:-spec/seal.qnt}
 quint=${QUINT:-npx --yes @informalsystems/quint@0.35.1}
 
+echo "EXPECTED VIOLATION: $main must violate $invariant; the checker's \"[violation]\" and \"error: found a counterexample\" below are the expected result"
+
 out=$($quint verify "$spec" --main="$main" --invariant="$invariant" --max-steps="${MAX_STEPS:-20}" 2>&1)
 status=$?
-printf '%s\n' "$out"
+# On GitHub Actions the checker's output is folded, so that the log shows the
+# EXPECTED VIOLATION and OK/FAIL lines and not the checker's own "error:".
+if [ -n "${GITHUB_ACTIONS:-}" ]; then
+  echo "::group::quint verify $main --invariant=$invariant (a violation is expected)"
+  printf '%s\n' "$out"
+  echo "::endgroup::"
+else
+  printf '%s\n' "$out"
+fi
 
 if [ "$status" -eq 0 ]; then
   echo "FAIL: $main satisfies $invariant, but a counterexample was expected" >&2
