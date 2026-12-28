@@ -68,12 +68,17 @@ func (n *fakeNotifier) waitListening(t testing.TB) {
 
 func newNotifiedEngine(t testing.TB, store *fakeStore, n managed.KeyNotifier) (fixture, *fakeTimer) {
 	t.Helper()
+	return newNotifiedEngineWithInterval(t, store, n, poll)
+}
+
+func newNotifiedEngineWithInterval(t testing.TB, store *fakeStore, n managed.KeyNotifier, interval time.Duration) (fixture, *fakeTimer) {
+	t.Helper()
 	clock := newClock()
 	timer := newTimer()
 	slots := newCounter(map[string]int{"k1": 1000, "k2": 1000})
 	e, err := managed.NewEngineWithTimer(ctx, managed.EngineConfig{
 		Store: store, Keys: engineKeys, Consume: slots.Consume, KeyNames: []string{"pii"},
-		LeaseDuration: lease, LoadTimeout: loadTimeout, PollInterval: poll, Notifier: n,
+		LeaseDuration: lease, LoadTimeout: loadTimeout, PollInterval: interval, Notifier: n,
 	}, clock.Now, timer.wait)
 	if err != nil {
 		t.Fatal(err)
@@ -528,4 +533,89 @@ func TestListenIsNotCalledAfterClose(t *testing.T) {
 	if n.listens() != 1 {
 		t.Fatalf("%d calls of Listen", n.listens())
 	}
+}
+
+// A notification brings the next Refresh forward and never puts it off: the
+// delay after it ends at the latest when the wait that was planned would
+// have ended.
+func TestNotificationKeepsThePollDeadline(t *testing.T) {
+	t.Run("poll interval below the delay", func(t *testing.T) {
+		const short = 20 * time.Millisecond
+		n := newNotifier()
+		f, timer := newNotifiedEngineWithInterval(t, newStore(piiV1()), n, short)
+		n.waitListening(t)
+		for range 20 {
+			planned := timer.next(t)
+			if planned < short*9/10 || planned > short {
+				t.Fatalf("planned wait of %v", planned)
+			}
+			n.notify(t)
+			if d := timer.next(t); d <= 0 || d > planned {
+				t.Fatalf("delay of %v after a notification; the poll was planned in %v", d, planned)
+			}
+			// The next planned wait is read at the top of the loop;
+			// by then the Refresh has ended.
+			timer.fire <- struct{}{}
+		}
+		timer.next(t)
+		if f.store.Calls() != 21 {
+			t.Fatalf("%d store calls, want the initial one and one per round", f.store.Calls())
+		}
+	})
+	t.Run("shortly before the planned poll", func(t *testing.T) {
+		n := newNotifier()
+		f, timer := newNotifiedEngine(t, newStore(piiV1()), n)
+		n.waitListening(t)
+		planned := timer.next(t)
+		const left = 3 * time.Millisecond
+		f.clock.Advance(planned - left)
+		for range 50 {
+			n.notify(t)
+		}
+		if d := timer.next(t); d != left {
+			t.Fatalf("delay of %v with %v left until the planned poll", d, left)
+		}
+		for range 50 {
+			n.notify(t) // during the delay
+		}
+		f.clock.Advance(left)
+		if d := timer.tick(t); !isPollWait(d) {
+			t.Fatalf("wait of %v after the refresh: the burst asked for a second one", d)
+		}
+		if f.store.Calls() != 2 {
+			t.Fatalf("%d store calls for the burst", f.store.Calls())
+		}
+		got, _ := f.e.Status("pii")
+		if !got.LeaseUntil.Equal(f.clock.Now().Add(lease)) {
+			t.Fatalf("lease until %v, want one lease from the refresh at the planned time", got.LeaseUntil)
+		}
+	})
+	t.Run("after the planned poll was due", func(t *testing.T) {
+		for name, late := range map[string]time.Duration{"just due": 0, "overdue": time.Second} {
+			n := newNotifier()
+			f, timer := newNotifiedEngine(t, newStore(piiV1()), n)
+			n.waitListening(t)
+			planned := timer.next(t)
+			f.clock.Advance(planned + late)
+			n.notify(t)
+			// No delay: the next wait the poller asks for is the one
+			// after its Refresh.
+			if d := timer.next(t); !isPollWait(d) {
+				t.Fatalf("%s: wait of %v, want the refresh at once", name, d)
+			}
+			if f.store.Calls() != 2 {
+				t.Fatalf("%s: %d store calls", name, f.store.Calls())
+			}
+		}
+	})
+	t.Run("early in the planned wait", func(t *testing.T) {
+		n := newNotifier()
+		_, timer := newNotifiedEngine(t, newStore(piiV1()), n)
+		n.waitListening(t)
+		timer.next(t)
+		n.notify(t)
+		if d := timer.next(t); !isNotifyDelay(d) {
+			t.Fatalf("delay of %v", d)
+		}
+	})
 }

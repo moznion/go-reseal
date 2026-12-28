@@ -140,6 +140,8 @@ type KeyNotifier interface {
 // With a Notifier the poller also refreshes 50 to 100 ms after a
 // notification. The delay spreads the processes that were notified
 // together, and notifications that arrive during it lead to one Refresh.
+// A notification never puts a Refresh off: the delay ends at the latest
+// when the wait that was planned before the notification would have ended.
 //
 // All methods are safe for concurrent use.
 type Engine struct {
@@ -330,6 +332,9 @@ func (e *Engine) poll() {
 		if limit, ok := e.renewWithin(); ok {
 			d = min(d, limit-rand.N(limit/10+1))
 		}
+		// The Refresh that is planned now starts no later than this,
+		// whatever arrives meanwhile.
+		deadline := e.now().Add(d)
 		switch e.waitOrWake(d) {
 		case waitClosed:
 			return
@@ -337,9 +342,11 @@ func (e *Engine) poll() {
 			// A Refresh of a caller changed the leases: plan again.
 			continue
 		case waitNotified:
-			// Notifications that arrive during the delay are answered by
-			// the Refresh that follows it.
-			if !e.wait(e.ctx, notifyDelay()) {
+			// A notification brings the Refresh forward and never puts
+			// it off: the delay ends with the planned wait at the
+			// latest. Notifications that arrive during the delay are
+			// answered by the Refresh that follows it.
+			if delay := min(notifyDelay(), deadline.Sub(e.now())); delay > 0 && !e.wait(e.ctx, delay) {
 				return
 			}
 			select {
