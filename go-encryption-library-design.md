@@ -487,7 +487,7 @@ managed 内部の KeyMetadataStore は鍵集合ごとに Revision、現行世代
 | 管理ストア | 取得方法と留意点 |
 |---|---|
 | PostgreSQL（初期参照実装） | 更新元に短い SELECT を発行する。常時接続する購読セッションは不要 |
-| MySQL（後続アダプタ） | Primary で業務トランザクションと独立した autocommit の SELECT を使う。以前のスナップショットを再利用しない |
+| MySQL | Primary で業務トランザクションと独立した autocommit の SELECT を使う。以前のスナップショットを再利用しない |
 | SQLite | 毎回新しい読み取りを開始して速やかに閉じる。独立したファイルを使う複数インスタンスが同じ実鍵を使う場合、管理情報と使用枠は共有ストアで管理する |
 
 この共通契約は、Core に業務 DB の依存を持ち込まない。
@@ -508,6 +508,20 @@ contrib/postgres の KeyStore は、鍵集合の表 encryption_key_sets（集合
 管理者は、鍵集合名と期待する Revision を条件に Revision を 1 増やす UPDATE でトランザクションを始め、1 行が更新されたときだけ世代の行を変更する。現行世代を切り替えるときは、同じトランザクションで旧世代の can_encrypt を先に外す。
 
 KeyStore のロールには 2 つの表の SELECT 権限だけを与え、書き込み権限は管理者のロールだけに与える。トリガーは管理者の操作ミスを防ぐもので、表の所有者による変更は防げない。データベースを古い状態に復元した場合、管理者は各鍵集合の Revision を、ライターが確認済みの最大値より大きくする。同じ復元で使用枠の記録（§6.5）も古い状態に戻った場合、払い出し済みの枠は Revision を増やしても記録に戻らない。管理者は該当する実鍵での暗号化を止め、新しい実鍵へ切り替えてから書き込みを再開する。
+
+#### MySQL の管理テーブル
+
+contrib/mysql の KeyStore は、PostgreSQL と同じ 2 つの表を 1 つの SELECT 文で読む。規則は PostgreSQL の管理テーブルと同じで、実現方法が次の点で異なる。
+
+| 規則 | 実現方法 |
+|---|---|
+| 鍵集合名と実鍵 ID を照合順序で同一視しない | 両方を VARBINARY(255) で保存する。255 バイトを超える名前は扱わない |
+| 現行世代は 1 集合に 1 つまで | can_encrypt が 1 の行だけ鍵集合名を持つ生成列に対するユニークインデックス |
+| 暗号化期限がタイムゾーンで変わらない | DATETIME(6) に UTC で保存し、1970 年からのマイクロ秒として読む |
+| レプリカの応答で Lease を延長しない | SELECT 文が read_only、super_read_only、innodb_read_only を返し、いずれかが有効なら KeyStore がエラーを返す。レプリカは read_only を有効にして運用する |
+| 以前のスナップショットを再利用しない | SELECT 文が接続の autocommit を返し、無効なら KeyStore がエラーを返す |
+| 未コミットの変更を読まない | SELECT 文が接続の分離レベルを返し、READ COMMITTED、REPEATABLE READ、SERIALIZABLE 以外なら KeyStore がエラーを返す |
+| Revision が戻らない | 小さい Revision への UPDATE と鍵集合の DELETE をトリガーが拒否する。TRUNCATE はトリガーを起動しないため、管理者のアカウントに世代の表の DROP 権限を与えない |
 
 #### SQLite の管理テーブル
 

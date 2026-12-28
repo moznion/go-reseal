@@ -1,7 +1,6 @@
-// Package mysql provides a MySQL-backed usage allocator for reseal's managed
-// package. It is a separate module so that the reseal core stays free of
-// database dependencies; it uses database/sql only and works with any MySQL
-// driver.
+// Package mysql provides MySQL-backed pieces for reseal's managed package.
+// It is a separate module so that the reseal core stays free of database
+// dependencies; it uses database/sql only and works with any MySQL driver.
 //
 // # Usage allocator
 //
@@ -36,12 +35,46 @@
 // business workload that exhausts its pool from blocking refills, which is
 // why a small dedicated pool is still recommended.
 //
+// # Key set store
+//
+// [KeyStore] implements managed.KeyMetadataStore on the tables defined by
+// [KeySetSchema]: the key administrator records there which generations a
+// key set has, which one is the current one and what each may be used for,
+// and a managed.Engine reads it at start and with every refresh.
+//
+// The KeyStore only reads. Give its account SELECT on the two tables and
+// nothing else. It reads with one statement and relies on autocommit, so
+// that no read reuses the snapshot of an earlier one; a connection without
+// autocommit is refused with [ErrNoAutocommit]. A connection with the
+// isolation level READ UNCOMMITTED would read a switch the administrator
+// has not committed; it is refused with [ErrReadUncommitted]. Connect it to
+// the source server: an answer from a replica can be behind. It refuses a
+// server that reports read_only, super_read_only or innodb_read_only with
+// [ErrNotPrimary]; run every replica with read_only on, because a writable
+// replica cannot be told from the source. A proxy that answers from a cache
+// must not sit in between. The note on the default database above applies
+// to these tables as well. Key set names and key IDs are limited to 255
+// bytes.
+//
+// The triggers of [KeySetSchema] increase a key set's revision with every
+// change and refuse to change the real key of a generation, to delete a
+// generation or a key set, and to lower a revision. TRUNCATE fires no
+// trigger: give the administrator's account no DROP privilege on the
+// generations' table. A restore of the database to an older state lowers
+// revisions all the same; after one, give every key set a revision above
+// the highest one the writers have seen before they refresh again. If the
+// restore also set back the usage record, raising revisions does not
+// recover the slots already handed out: as described for the Allocator,
+// stop encrypting with the affected real keys and switch to new ones before
+// writing resumes.
+//
 // # Errors
 //
 // Errors other than the classes below wrap the driver's error, which can
 // contain connection or SQL details. They are meant for the operator's logs
-// of the trusted component. managed.UsageBudget does not pass them on; a
-// caller that uses the Allocator directly must treat them as sensitive.
+// of the trusted component. managed.UsageBudget and managed.Engine do not
+// pass them on; a caller that uses the Allocator or the KeyStore directly
+// must treat them as sensitive.
 //
 // The Allocator does not repeat a failed transaction. A lock wait that timed
 // out, a connection that broke and a commit whose outcome is unknown are all
