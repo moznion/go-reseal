@@ -475,6 +475,61 @@ func TestConcurrentCallersShareOneRequest(t *testing.T) {
 	}
 }
 
+// waitSpy is a context that tells when its Done channel is asked for: a
+// caller that waits for another caller's request does that once.
+type waitSpy struct {
+	context.Context
+	waiting chan struct{}
+}
+
+func (w waitSpy) Done() <-chan struct{} {
+	w.waiting <- struct{}{}
+	return w.Context.Done()
+}
+
+// Callers that arrive while a request is in flight share its result, also
+// without a cache and also when it fails.
+func TestWaitingCallersShareTheResult(t *testing.T) {
+	for name, fail := range map[string]bool{"key": false, "failure": true} {
+		x := newFixture(t, func(c *awskms.Config) { c.CacheDuration = -1 }, "k1")
+		x.kms.entered, x.kms.release = make(chan struct{}), make(chan struct{})
+		if fail {
+			x.kms.fail = errors.New("ThrottlingException")
+		}
+		const waiters = 8
+		results := make(chan error, waiters+1)
+		resolve := func(ctx context.Context) {
+			key, err := x.p.Resolve(ctx, "k1")
+			if err == nil && key != x.key("k1") {
+				err = errors.New("another key")
+			}
+			results <- err
+		}
+		go resolve(context.Background())
+		<-x.kms.entered
+		waiting := make(chan struct{})
+		for range waiters {
+			go resolve(waitSpy{context.Background(), waiting})
+		}
+		for range waiters {
+			<-waiting
+		}
+		close(x.kms.release)
+		for range waiters + 1 {
+			err := <-results
+			if fail != errors.Is(err, awskms.ErrUnavailable) || (!fail && err != nil) {
+				t.Fatalf("%s: %v", name, err)
+			}
+		}
+		if x.kms.calls() != 1 || len(x.causes) != map[bool]int{false: 0, true: 1}[fail] {
+			t.Fatalf("%s: %d requests, %d causes for %d callers", name, x.kms.calls(), len(x.causes), waiters+1)
+		}
+		if n := x.p.HeldKeys(); n != 0 {
+			t.Fatalf("%s: %d keys in memory without a cache", name, n)
+		}
+	}
+}
+
 // A caller whose context ends gets the context's error, does not start a
 // hold, and whoever waited for its request asks KMS itself.
 func TestCanceledCaller(t *testing.T) {

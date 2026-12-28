@@ -87,7 +87,8 @@ type Config struct {
 	Client Decrypter
 	// KMSKeyID names the KMS key that wrapped the real keys: a key ID, a
 	// key ARN, an alias name or an alias ARN. KMS refuses a wrapped key
-	// of another KMS key. Required.
+	// of another KMS key; an alias that is pointed at another KMS key
+	// therefore makes the keys wrapped so far unavailable. Required.
 	KMSKeyID string
 	// Wrapped returns the wrapped key of a real key ID, as GenerateKey
 	// returned it. The Provider calls it before each request to KMS and
@@ -100,7 +101,8 @@ type Config struct {
 	Context map[string]string
 	// CacheDuration is how long a key is used without asking KMS again.
 	// Zero means DefaultCacheDuration. A negative value turns the cache
-	// off: every Resolve calls Wrapped and KMS.
+	// off: every Resolve calls Wrapped and KMS, or shares the result of a
+	// request that is in flight for the same real key.
 	CacheDuration time.Duration
 	// OnError, when set, receives the cause of every failed attempt to
 	// obtain a key. The cause can contain identifiers and request
@@ -132,8 +134,22 @@ type entry struct {
 	until    time.Time // the key is used before this time
 	failedAt time.Time // the last failure, zero after a success
 	hasKey   bool
-	pending  chan struct{} // closed when the request in flight ends
+	pending  *request // the request in flight
 }
+
+// request is one request for a real key. Its result is written before done
+// is closed and read only after that.
+type request struct {
+	done    chan struct{}
+	outcome int
+	key     [keySize]byte
+}
+
+const (
+	abandoned = iota // the caller's context ended
+	succeeded
+	failed
+)
 
 // NewProvider returns a Provider. It calls neither Wrapped nor KMS; the
 // first Resolve of a real key does.
@@ -167,8 +183,9 @@ func NewProvider(cfg Config) (*Provider, error) {
 
 // Resolve returns the real key of keyID. It answers from memory while the
 // key is within its cache period, and otherwise reads the wrapped key and
-// asks KMS; callers that ask for the same real key meanwhile wait for that
-// one request. For a second after a failure it fails without a request.
+// asks KMS. Callers that ask for the same real key while a request is in
+// flight wait for it and share its result, with or without a cache. For a
+// second after a failure it fails without a request.
 //
 // It fails with [ErrUnavailable], or with the error of ctx when ctx ended.
 func (p *Provider) Resolve(ctx context.Context, keyID string) ([keySize]byte, error) {
@@ -191,22 +208,28 @@ func (p *Provider) Resolve(ctx context.Context, keyID string) ([keySize]byte, er
 			p.mu.Unlock()
 			return key, nil
 		}
-		if pending := e.pending; pending != nil {
+		if r := e.pending; r != nil {
 			p.mu.Unlock()
 			select {
-			case <-pending:
-				// Read the outcome under the lock, as any caller.
-				continue
+			case <-r.done:
 			case <-ctx.Done():
 				return [keySize]byte{}, ctx.Err()
 			}
+			switch r.outcome {
+			case succeeded:
+				return r.key, nil
+			case failed:
+				return [keySize]byte{}, fmt.Errorf("%w: the key could not be unwrapped", ErrUnavailable)
+			}
+			// Its caller gave up: ask again.
+			continue
 		}
 		if !e.failedAt.IsZero() && now.Sub(e.failedAt) >= 0 && now.Sub(e.failedAt) < failureHold {
 			p.mu.Unlock()
 			return [keySize]byte{}, fmt.Errorf("%w: the last attempt failed", ErrUnavailable)
 		}
-		pending := make(chan struct{})
-		e.pending = pending
+		r := &request{done: make(chan struct{})}
+		e.pending = r
 		p.mu.Unlock()
 
 		key, cause := p.unwrap(ctx, keyID)
@@ -217,6 +240,7 @@ func (p *Provider) Resolve(ctx context.Context, keyID string) ([keySize]byte, er
 		e.hasKey = false
 		switch {
 		case cause == nil:
+			r.key, r.outcome = key, succeeded
 			e.failedAt = time.Time{}
 			if p.cache > 0 {
 				e.key, e.hasKey = key, true
@@ -227,11 +251,13 @@ func (p *Provider) Resolve(ctx context.Context, keyID string) ([keySize]byte, er
 		case ctx.Err() != nil:
 			// The caller gave up; that says nothing about the key.
 			// Whoever waits asks again.
+			r.outcome = abandoned
 		default:
+			r.outcome = failed
 			e.failedAt = p.now()
 		}
 		p.mu.Unlock()
-		close(pending)
+		close(r.done)
 
 		if cause == nil {
 			return key, nil
