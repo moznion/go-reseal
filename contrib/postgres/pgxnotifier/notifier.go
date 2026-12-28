@@ -8,9 +8,9 @@
 // next read forward; an Engine without them, or with a Notifier that cannot
 // connect, polls as usual.
 //
-// The package is apart from postgres because LISTEN needs a connection that
-// database/sql does not offer: only a program that imports pgxnotifier links
-// pgx/v5. With another driver, implement managed.KeyNotifier on that
+// The package is a module of its own because LISTEN needs a connection that
+// database/sql does not offer: only a program that uses pgxnotifier
+// requires pgx/v5. With another driver, implement managed.KeyNotifier on that
 // driver's listener and the channel postgres.NotifyChannel.
 //
 // Errors of Listen wrap the driver's error, which can contain connection

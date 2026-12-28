@@ -6,7 +6,6 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -122,53 +121,11 @@ func (k keys) Resolve(_ context.Context, keyID string) ([32]byte, error) {
 	return key, nil
 }
 
-// openDB connects to the PostgreSQL named by RESEAL_TEST_POSTGRES_DSN and
-// creates the table in a schema of its own. Without the variable the test is
-// skipped, unless RESEAL_REQUIRE_POSTGRES is set (as in CI).
-func openDB(t *testing.T) *sql.DB {
-	t.Helper()
-	dsn := os.Getenv("RESEAL_TEST_POSTGRES_DSN")
-	if dsn == "" {
-		if os.Getenv("RESEAL_REQUIRE_POSTGRES") != "" {
-			t.Fatal("RESEAL_TEST_POSTGRES_DSN is not set")
-		}
-		t.Skip("RESEAL_TEST_POSTGRES_DSN is not set")
-	}
-	admin, err := sql.Open("pgx", dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	schema := fmt.Sprintf("reseal_integration_%d", time.Now().UnixNano())
-	if _, err := admin.Exec("CREATE SCHEMA " + schema); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		_, _ = admin.Exec("DROP SCHEMA " + schema + " CASCADE")
-		_ = admin.Close()
-	})
-	sep := "?"
-	if strings.Contains(dsn, "?") {
-		sep = "&"
-	}
-	db, err := sql.Open("pgx", dsn+sep+"search_path="+schema)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = db.Close() })
-	if _, err := db.Exec(postgres.Schema); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.Exec(postgres.KeySetSchema); err != nil {
-		t.Fatal(err)
-	}
-	return db
-}
-
 // Two processes, each with a budget of its own, encrypt with the same real
 // key through one table. Together they encrypt exactly as often as the key
 // allows, and an Engine whose ledger declares another limit never encrypts.
 func TestEnginesShareTheLimitThroughPostgres(t *testing.T) {
-	db := openDB(t)
+	db := openKeyDB(t)
 	db.SetMaxOpenConns(4)
 	const limit = 57
 	if _, err := db.Exec("INSERT INTO encryption_key_usage (key_id, max_encryptions) VALUES ('k', $1)", limit); err != nil {
@@ -247,7 +204,7 @@ func TestEnginesShareTheLimitThroughPostgres(t *testing.T) {
 // PostgreSQL: it starts from the tables, follows a switch and a revocation
 // the administrator commits, and refuses a remapped generation.
 func TestManagedEngineOnPostgres(t *testing.T) {
-	db := openDB(t)
+	db := openKeyDB(t)
 	ctx := context.Background()
 	exec := func(query string, args ...any) {
 		t.Helper()
@@ -366,7 +323,7 @@ func TestManagedEngineOnPostgres(t *testing.T) {
 // The Engine's own polling follows a switch in PostgreSQL without a call of
 // Refresh, and Close ends it.
 func TestPollingOnPostgres(t *testing.T) {
-	db := openDB(t)
+	db := openKeyDB(t)
 	ctx := context.Background()
 	expires := time.Now().Add(time.Hour)
 	for _, q := range []string{
