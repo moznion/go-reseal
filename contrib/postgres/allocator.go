@@ -14,7 +14,9 @@
 // table, and the database must not lose committed allocations or be rolled
 // back to an older state; after a fail-over or a restore that cannot
 // guarantee this, stop encrypting with the affected keys and switch to new
-// ones.
+// ones. A commit must be on disk before the server acknowledges it: with
+// synchronous_commit set to off or local on a replicated server, a crash
+// or a fail-over loses allocations whose slots were already handed out.
 //
 // # One table for all writers
 //
