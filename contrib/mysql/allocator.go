@@ -14,7 +14,16 @@
 //
 // The table must be an InnoDB table on a server that enforces CHECK
 // constraints (MySQL 8.0.16 or later). Connect the Allocator to the source
-// server, never to a replica.
+// server, never to a replica. A commit must be on disk before the server
+// acknowledges it (innodb_flush_log_at_trx_commit = 1 and sync_binlog = 1):
+// otherwise a crash loses allocations whose slots were already handed out.
+//
+// # Strict SQL mode
+//
+// Write the tables of this package only from sessions with a strict
+// sql_mode (STRICT_TRANS_TABLES, the server's default). Without it MySQL
+// does not refuse a value that does not fit its column: it cuts a key ID
+// that is too long and stores a deadline it cannot read as the zero date.
 //
 // # One table for all writers
 //
