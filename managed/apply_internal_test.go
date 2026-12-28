@@ -12,11 +12,16 @@ import (
 // ran out meanwhile does not confirm the key set.
 func TestApplyReadsTheClockUnderTheLock(t *testing.T) {
 	start := time.Unix(1_700_000_000, 0)
-	in := func(revision uint64) *KeySetState {
-		return &KeySetState{KeyName: "pii", Revision: revision, Versions: []reseal.KeyMetadata{{
+	in := func(revision uint64) *setState {
+		t.Helper()
+		st, ok := validate(&KeySetState{KeyName: "pii", Revision: revision, Versions: []reseal.KeyMetadata{{
 			KeyName: "pii", KeyID: "k1", Version: 1, CanEncrypt: true, CanDecrypt: true,
 			ExpiresAt: start.Add(time.Hour), MaxEncryptions: 10,
-		}}}
+		}}})
+		if !ok {
+			t.Fatal("invalid state")
+		}
+		return st
 	}
 	for name, tc := range map[string]struct {
 		elapsed time.Duration
