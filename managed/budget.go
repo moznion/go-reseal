@@ -385,8 +385,19 @@ func (b *keyBudget) refill(size, limit uint64, background bool) (<-chan struct{}
 // request asks the allocator for one block and adds what was confirmed.
 func (b *keyBudget) request(size, limit uint64, done chan struct{}) {
 	defer b.owner.wg.Done()
-	granted, ok := b.allocate(size, limit)
+	var (
+		granted uint64
+		ok      bool
+	)
+	// Deferred, so that an allocator that ends the goroutine
+	// (runtime.Goexit) still ends the request: callers would otherwise
+	// wait for it until their contexts end, and no other would start.
+	defer func() { b.settle(granted, ok, limit, done) }()
+	granted, ok = b.allocate(size, limit)
+}
 
+// settle records the outcome of one request and releases who waits for it.
+func (b *keyBudget) settle(granted uint64, ok bool, limit uint64, done chan struct{}) {
 	b.mu.Lock()
 	// The allocator answers for the total over all processes. This
 	// process still refuses what cannot be right from where it stands:

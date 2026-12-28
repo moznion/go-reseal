@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -894,5 +895,26 @@ func TestGrantsNeverExceedTheLimit(t *testing.T) {
 		if got != tc.want {
 			t.Errorf("limit %d, block %d: %d slots, want %d", tc.limit, tc.block, got, tc.want)
 		}
+	}
+}
+
+// An allocator that ends its goroutine ends the request as a failure: the
+// caller is not left waiting, and a later request is made.
+func TestAllocatorThatEndsItsGoroutine(t *testing.T) {
+	a := newAllocator(map[string]uint64{"k": 100})
+	a.grant = func(uint64) uint64 { runtime.Goexit(); return 0 }
+	b, clock := newBudget(t, a, 4, 0)
+	short, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := b.Consume(short, a.Req("k")); !errors.Is(err, managed.ErrUsageUnavailable) {
+		t.Fatalf("got %v", err)
+	}
+	a.set(func(a *fakeAllocator) { a.grant = nil })
+	clock.Advance(time.Minute)
+	if err := b.Consume(short, a.Req("k")); err != nil {
+		t.Fatalf("after the failure: %v", err)
+	}
+	if a.Calls() != 2 {
+		t.Fatalf("%d calls of the allocator", a.Calls())
 	}
 }
