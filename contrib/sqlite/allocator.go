@@ -138,16 +138,18 @@ const maxLimit = 1 << 32
 // context may have ended by then.
 const rollbackTimeout = 5 * time.Second
 
+// The statements name the table in main: a temporary table of the same name
+// on the connection would otherwise stand in for the usage record.
 const (
 	readRow = `
 SELECT allocated, max_encryptions, enabled
-FROM encryption_key_usage
+FROM main.encryption_key_usage
 WHERE key_id = ?`
 
 	// record repeats what was read under the write lock, so that a
 	// statement that would break the record changes no row.
 	record = `
-UPDATE encryption_key_usage
+UPDATE main.encryption_key_usage
 SET allocated = allocated + ?
 WHERE key_id = ? AND enabled = 1
   AND max_encryptions = ?
@@ -204,7 +206,7 @@ func NewAllocator(ctx context.Context, cfg Config) (*Allocator, error) {
 		return nil, err
 	}
 	var tables int
-	if err := conn.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'encryption_key_usage'").Scan(&tables); err != nil {
+	if err := conn.QueryRowContext(ctx, "SELECT count(*) FROM main.sqlite_schema WHERE type = 'table' AND name = 'encryption_key_usage'").Scan(&tables); err != nil {
 		return nil, fmt.Errorf("reseal/sqlite: look up the usage table: %w", err)
 	}
 	if tables != 1 {

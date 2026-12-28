@@ -619,3 +619,47 @@ func TestRandomRequestsMatchTheModel(t *testing.T) {
 		}
 	}
 }
+
+// A temporary table with the name of the usage table does not stand in for
+// the record: neither at start nor for an allocation.
+func TestTemporaryTableDoesNotShadowTheRecord(t *testing.T) {
+	path := setUp(t)
+	db := open(t, path, "rw")
+	db.SetMaxOpenConns(1) // the temporary table belongs to this connection
+
+	// Only a temporary table: the file has no record.
+	empty := filepath.Join(t.TempDir(), "empty.db")
+	emptyDB := open(t, empty, "rwc")
+	emptyDB.SetMaxOpenConns(1)
+	exec(t, emptyDB, "CREATE TEMP TABLE encryption_key_usage (key_id TEXT PRIMARY KEY, allocated INTEGER, max_encryptions INTEGER, enabled INTEGER)")
+	if _, err := sqlite.NewAllocator(ctx, sqlite.Config{DB: emptyDB, Path: empty}); !errors.Is(err, sqlite.ErrUnusableFile) {
+		t.Fatalf("a file with a temporary usage table only: %v", err)
+	}
+
+	exec(t, db, "INSERT INTO encryption_key_usage (key_id, max_encryptions) VALUES ('k1', 10)")
+	a := newAllocator(t, db, path)
+	exec(t, db, "CREATE TEMP TABLE encryption_key_usage (key_id TEXT PRIMARY KEY, allocated INTEGER, max_encryptions INTEGER, enabled INTEGER)")
+	exec(t, db, "INSERT INTO temp.encryption_key_usage VALUES ('k1', 0, 1000, 1), ('k2', 0, 10, 1)")
+
+	// The limit of the temporary table is not the key's.
+	if n, err := a.Allocate(ctx, "k1", 1000, 5); !errors.Is(err, sqlite.ErrNotGranted) || n != 0 {
+		t.Fatalf("with the limit of the temporary table: %d, %v", n, err)
+	}
+	// A key that only the temporary table knows is unknown.
+	if n, err := a.Allocate(ctx, "k2", 10, 5); !errors.Is(err, sqlite.ErrNotGranted) || n != 0 {
+		t.Fatalf("a key of the temporary table: %d, %v", n, err)
+	}
+	if n, err := a.Allocate(ctx, "k1", 10, 7); err != nil || n != 7 {
+		t.Fatalf("got %d, %v", n, err)
+	}
+	var inFile, inTemp int64
+	if err := db.QueryRow("SELECT allocated FROM main.encryption_key_usage WHERE key_id = 'k1'").Scan(&inFile); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow("SELECT allocated FROM temp.encryption_key_usage WHERE key_id = 'k1'").Scan(&inTemp); err != nil {
+		t.Fatal(err)
+	}
+	if inFile != 7 || inTemp != 0 {
+		t.Fatalf("recorded %d in the file and %d in the temporary table", inFile, inTemp)
+	}
+}
