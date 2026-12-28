@@ -72,6 +72,11 @@ type KeyMetadata struct {
 // error for an unknown ID, and be safe for concurrent use. The Engine calls
 // it for every operation that needs a key and does not cache the result.
 // Errors it returns are reported as ErrKeyUnavailable without their content.
+//
+// Decrypt and Reencrypt call Resolve before the stored value is
+// authenticated: whoever can submit stored values with the generation of an
+// existing key causes one call each. A provider that asks a remote service
+// should cache, so that such values do not become requests to it.
 type KeyProvider interface {
 	Resolve(ctx context.Context, keyID string) ([32]byte, error)
 }
