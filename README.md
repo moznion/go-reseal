@@ -351,6 +351,13 @@ defer engine.Close()
   `Refresh`. `Close` stops the polling, ends a load in flight and makes
   every later operation fail with `managed.ErrClosed`; a call that is
   waiting for a key or a usage slot fails the same way when its wait ends.
+- With a `Notifier` (a `managed.KeyNotifier`, for example on PostgreSQL
+  `LISTEN`) the polling also refreshes 50 to 100 ms after a notification, so
+  a switch does not wait for the next poll. A notification never puts a
+  poll off: the refresh starts when the planned poll was due at the latest. A notification only makes the
+  Engine ask the store: it applies no state and extends no lease, and when
+  notifications are lost or stop, polling and the leases work as without
+  them. A `Notifier` requires a `PollInterval`.
 - A switch reaches a process with its next successful `Refresh`. Until
   then it keeps sealing with the previous generation, for at most the rest
   of its lease. A revocation that must take effect at once needs a block
