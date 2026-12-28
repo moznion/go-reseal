@@ -454,7 +454,9 @@ func (e *Engine) renewWithin() (time.Duration, bool) {
 // its context, and waits for both and for a Load in flight to end.
 // Afterwards every operation and Refresh fail with ErrClosed. A call that is
 // waiting for a key or a usage slot fails with ErrClosed when its wait ends:
-// it returns no plaintext and spends no further slot. Every call of Close
+// it returns no plaintext and spends no further slot. A call that already
+// has its key and its slot may still complete after Close returned. Every
+// call of Close
 // waits for the same shutdown. Close does not close the store, the key
 // provider or the supplier of Consume.
 func (e *Engine) Close() error {
