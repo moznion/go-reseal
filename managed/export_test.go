@@ -3,6 +3,8 @@ package managed
 import (
 	"context"
 	"time"
+
+	"github.com/moznion/go-reseal"
 )
 
 // Test-only access to unexported pieces. Not part of the public API.
@@ -72,4 +74,35 @@ func (e *Engine) Local(keyName string) LocalState {
 		st.Applied = set.state.revision
 	}
 	return st
+}
+
+// Prefetch starts a background request for the next block of req.KeyID when
+// its slots are low, as a Consume that has taken a slot does.
+func (u *UsageBudget) Prefetch(req reseal.UsageRequest) error {
+	b, err := u.budget(req.KeyID)
+	if err != nil {
+		return err
+	}
+	_, err = b.refill(min(u.cfg.BlockSize, req.MaxEncryptions), req.MaxEncryptions, true)
+	return err
+}
+
+// InFlight reports whether a request for keyID is in flight.
+func (u *UsageBudget) InFlight(keyID string) bool {
+	b := u.lookup(keyID)
+	if b == nil {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.inflight != nil
+}
+
+// Bound returns the limit keyID is bound to, or 0 before its first grant.
+func (u *UsageBudget) Bound(keyID string) uint64 {
+	b := u.lookup(keyID)
+	if b == nil {
+		return 0
+	}
+	return b.limit.Load()
 }

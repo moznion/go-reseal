@@ -1,15 +1,11 @@
 package managed_test
 
 import (
-	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
-	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -27,9 +23,7 @@ import (
 // state of the model after every step. A step the Engine cannot take, or a
 // state that differs, fails the test: the model and the code disagree.
 //
-// The traces in testdata/mbt/lease.json.gz were written by
-// spec/mbt-traces.sh. RESEAL_MBT_LEASE_DIR names a directory of other
-// traces (*.itf.json) to replay instead.
+// loadTraces in mbt_test.go says where the traces come from.
 
 const (
 	// mbtLease is LEASE of the module leaseMVP in spec/lease.qnt.
@@ -50,46 +44,6 @@ type leaseModel struct {
 	conflict, readAltered        bool
 	refresh, writer              string
 	writable, contradicts        map[int64]bool
-}
-
-type itfTrace struct {
-	States []map[string]json.RawMessage `json:"states"`
-}
-
-func itfInt(raw json.RawMessage) (int64, error) {
-	var big struct {
-		Value string `json:"#bigint"`
-	}
-	if err := json.Unmarshal(raw, &big); err == nil && big.Value != "" {
-		var n int64
-		_, err := fmt.Sscan(big.Value, &n)
-		return n, err
-	}
-	var n int64
-	err := json.Unmarshal(raw, &n)
-	return n, err
-}
-
-func itfBoolMap(raw json.RawMessage) (map[int64]bool, error) {
-	var m struct {
-		Pairs [][2]json.RawMessage `json:"#map"`
-	}
-	if err := json.Unmarshal(raw, &m); err != nil {
-		return nil, err
-	}
-	out := make(map[int64]bool, len(m.Pairs))
-	for _, pair := range m.Pairs {
-		k, err := itfInt(pair[0])
-		if err != nil {
-			return nil, err
-		}
-		var v bool
-		if err := json.Unmarshal(pair[1], &v); err != nil {
-			return nil, err
-		}
-		out[k] = v
-	}
-	return out, nil
 }
 
 // decodeLease reads one state of a trace. The variables carry the names of
@@ -133,42 +87,6 @@ func decodeLease(state map[string]json.RawMessage) (leaseModel, error) {
 		return m, fmt.Errorf("%d of %d variables found", seen, len(ints)+7)
 	}
 	return m, nil
-}
-
-func loadLeaseTraces(t *testing.T) []itfTrace {
-	t.Helper()
-	if dir := os.Getenv("RESEAL_MBT_LEASE_DIR"); dir != "" {
-		names, err := filepath.Glob(filepath.Join(dir, "*.itf.json"))
-		if err != nil || len(names) == 0 {
-			t.Fatalf("no traces in %s: %v", dir, err)
-		}
-		sort.Strings(names)
-		traces := make([]itfTrace, len(names))
-		for i, name := range names {
-			raw, err := os.ReadFile(name)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := json.Unmarshal(raw, &traces[i]); err != nil {
-				t.Fatalf("%s: %v", name, err)
-			}
-		}
-		return traces
-	}
-	f, err := os.Open(filepath.Join("testdata", "mbt", "lease.json.gz"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = f.Close() }()
-	zr, err := gzip.NewReader(f)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var traces []itfTrace
-	if err := json.NewDecoder(zr).Decode(&traces); err != nil {
-		t.Fatal(err)
-	}
-	return traces
 }
 
 // mbtKeys resolves every real key ID to a key made from it. Test only.
@@ -425,7 +343,7 @@ func (d *leaseDriver) compare(m leaseModel) error {
 }
 
 func TestEngineFollowsTheLeaseModel(t *testing.T) {
-	traces := loadLeaseTraces(t)
+	traces := loadTraces(t, "lease")
 	actions := map[string]int{}
 	conflicts, otherContent, refusedFirst := 0, 0, 0
 	for i, trace := range traces {
