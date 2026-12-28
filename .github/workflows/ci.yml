@@ -298,7 +298,7 @@ jobs:
   model:
     name: Quint model
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       # The one place that names the Quint version: the command and the
       # cache key below are both built from it.
@@ -365,9 +365,43 @@ jobs:
           spec/expect-violation.sh leaseFromAnswer leaseIsBounded 'leaseUntil: [0-9]+'
           spec/expect-violation.sh leaseAppliesOlder revisionNeverGoesBack 'wentBack: true'
           spec/expect-violation.sh leaseForgetsRefusal contradictionsStop 'sealedInConflict: true'
+      # Model-based tests: the Engine replays runs of the lease model and
+      # the UsageBudget runs of the budget model, and each must hold the
+      # model's state after every step. The repository carries a fixed set
+      # of traces for go test; these are new ones on every run.
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+      - name: Write traces of the models
+        run: |
+          spec/mbt-traces.sh lease "$RUNNER_TEMP/mbt" 2000
+          spec/mbt-traces.sh budget "$RUNNER_TEMP/mbt" 2000
+      - name: The code follows the traces of the models
+        env:
+          RESEAL_MBT_DIR: ${{ runner.temp }}/mbt
+        run: go test -race -count=1 -run 'FollowsThe.*Model' -v ./managed/
       - name: The budget model without limit binding lets another limit spend slots
         env:
           SPEC: spec/budget.qnt
           MAX_STEPS: "15"
         run: |
           spec/expect-violation.sh budgetWithoutBinding limitsAgree 'misuse: true'
+      # spec/managed.qnt joins the Engine and the UsageBudget for two
+      # processes and two real keys. TLC explores every reachable state of
+      # the small size; the simulation covers a larger one.
+      - name: Typecheck the joined model
+        run: $QUINT typecheck spec/managed.qnt
+      - name: Simulate the joined model
+        run: $QUINT run spec/managed.qnt --main=managedLarge --invariant=safety --max-steps=40 --max-samples=200000
+      - name: Verify the joined model
+        run: $QUINT verify spec/managed.qnt --main=managedMVP --invariant=safety --backend=tlc
+      - name: The joined model's broken variants violate their properties
+        env:
+          SPEC: spec/managed.qnt
+          BACKEND: tlc
+        run: |
+          spec/expect-violation.sh managedWithoutRecheck sealsUseTheAppliedState 'sealed(Stale|Revoked|Late) = TRUE'
+          spec/expect-violation.sh managedKeepsSlot sealsHaveSlots 'sealedWithOtherSlot = TRUE'
+          spec/expect-violation.sh managedLeaseFromAnswer sealsUseTheAppliedState 'sealedLate = TRUE'
+          spec/expect-violation.sh managedLostUpdate withinRecord 'managed_allocated = '
+          spec/expect-violation.sh managedMVP neverSealsWithTheSecondKey 'sealedSecond = TRUE'
