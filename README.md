@@ -522,6 +522,13 @@ wrapped, err = store.Load(ctx, "pii-key-001")            // every process: the n
   service. A wrapped key is useless without the service that unwraps it,
   so it may live in the same database as the data and be read from a
   replica.
+- `Add` and `Replace` run in a transaction of their own and report success
+  only after its commit, whatever the autocommit setting of the connection.
+  `Load` returns committed wrapped keys only: the stores for SQLite and
+  MySQL refuse a connection that reads uncommitted rows
+  (`PRAGMA read_uncommitted`, `READ UNCOMMITTED`). A provider that cached a
+  real key whose wrapped key was then rolled back would write values that
+  nothing can read later.
 - Back the table up before the first value is encrypted with a new real
   key, and keep the backups as long as the data. A database that is
   restored to a state from before an `Add` no longer has that wrapped key,

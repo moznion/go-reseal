@@ -298,3 +298,108 @@ func TestWrappedKeyHistoryIsKept(t *testing.T) {
 		t.Fatalf("history %x", got)
 	}
 }
+
+// A connection with READ UNCOMMITTED reads a wrapped key that another
+// session has not committed. A provider that cached its real key would
+// write values that nothing can read once the insert is rolled back. The
+// store refuses such a connection.
+func TestWrappedKeyStoreRefusesReadUncommitted(t *testing.T) {
+	ctx := context.Background()
+	admin, s := openWrappedKeys(t)
+	if err := s.Add(ctx, "k0", []byte("committed")); err != nil {
+		t.Fatal(err)
+	}
+	store := func(db *sql.DB) *mysql.WrappedKeyStore {
+		t.Helper()
+		s, err := mysql.NewWrappedKeyStore(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	dirty := connect(t, map[string]string{"transaction_isolation": "'READ-UNCOMMITTED'"})
+	tx, err := admin.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec("INSERT INTO encryption_wrapped_keys (key_id, wrapping, wrapped_key) VALUES ('k1', 1, x'0102')"); err != nil {
+		t.Fatal(err)
+	}
+	// The connection does see the row that is not committed.
+	var seen []byte
+	if err := dirty.QueryRow("SELECT wrapped_key FROM encryption_wrapped_keys WHERE key_id = 'k1'").Scan(&seen); err != nil || !bytes.Equal(seen, []byte{1, 2}) {
+		t.Fatalf("the connection read %x, %v", seen, err)
+	}
+	for _, keyID := range []string{"k1", "k0"} {
+		if got, err := store(dirty).Load(ctx, keyID); !errors.Is(err, mysql.ErrReadUncommitted) || got != nil {
+			t.Fatalf("Load of %s with READ UNCOMMITTED: %x, %v", keyID, got, err)
+		}
+	}
+	if err := store(dirty).Add(ctx, "k2", []byte{3}); !errors.Is(err, mysql.ErrReadUncommitted) {
+		t.Fatalf("Add with READ UNCOMMITTED: %v", err)
+	}
+	if err := store(dirty).Replace(ctx, "k0", []byte("committed"), []byte{4}); !errors.Is(err, mysql.ErrReadUncommitted) {
+		t.Fatalf("Replace with READ UNCOMMITTED: %v", err)
+	}
+	// The levels that read committed data do not see the row.
+	for _, level := range []string{"READ-COMMITTED", "REPEATABLE-READ", "SERIALIZABLE"} {
+		clean := store(connect(t, map[string]string{"transaction_isolation": "'" + level + "'", "innodb_lock_wait_timeout": "1"}))
+		if level != "SERIALIZABLE" {
+			// A serializable read of the key waits for the open insert.
+			noWrappedKey(t, clean, "k1")
+		}
+		wrappedKeyIs(t, clean, "k0", []byte("committed"))
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	noWrappedKey(t, s, "k1")
+	noWrappedKey(t, s, "k2")
+	wrappedKeyIs(t, s, "k0", []byte("committed"))
+}
+
+// A success of Add or Replace means that the wrapped key is committed,
+// also on a connection without autocommit: another session reads it after
+// the writer's connection is closed. Load refuses such a connection.
+func TestWrappedKeyWritesAreCommitted(t *testing.T) {
+	ctx := context.Background()
+	_, reader := openWrappedKeys(t)
+	writerDB := connect(t, map[string]string{"autocommit": "0"})
+	writerDB.SetMaxOpenConns(1)
+	var autocommit int
+	if err := writerDB.QueryRow("SELECT @@session.autocommit").Scan(&autocommit); err != nil || autocommit != 0 {
+		t.Fatalf("autocommit is %d, %v", autocommit, err)
+	}
+	writer, err := mysql.NewWrappedKeyStore(writerDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Add(ctx, "k1", []byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	// Each success is visible to another session at once.
+	wrappedKeyIs(t, reader, "k1", []byte{1})
+	if err := writer.Replace(ctx, "k1", []byte{1}, []byte{2}); err != nil {
+		t.Fatal(err)
+	}
+	wrappedKeyIs(t, reader, "k1", []byte{2})
+	// A refusal commits nothing.
+	if err := writer.Add(ctx, "k1", []byte{9}); !errors.Is(err, mysql.ErrWrappedKeyExists) {
+		t.Fatal(err)
+	}
+	if err := writer.Replace(ctx, "k1", []byte{1}, []byte{9}); !errors.Is(err, mysql.ErrWrappedKeyChanged) {
+		t.Fatal(err)
+	}
+	if got, err := writer.Load(ctx, "k1"); !errors.Is(err, mysql.ErrNoAutocommit) || got != nil {
+		t.Fatalf("Load without autocommit: %x, %v", got, err)
+	}
+	if err := writerDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+	wrappedKeyIs(t, reader, "k1", []byte{2})
+	var rows int
+	if err := connect(t, nil).QueryRow("SELECT COUNT(*) FROM encryption_wrapped_keys").Scan(&rows); err != nil || rows != 2 {
+		t.Fatalf("%d rows, %v; want the two that were reported as stored", rows, err)
+	}
+}

@@ -52,6 +52,33 @@ ORDER BY s.key_name, v.version`
 // nothing.
 var ErrReadUncommitted = errors.New("reseal/sqlite: the connection reads uncommitted data")
 
+// committedConn takes one connection of the pool for the caller and checks
+// that it reads committed data only; what names the caller's work in an
+// error. It fails with [ErrReadUncommitted] when read_uncommitted is on.
+//
+// The setting belongs to a connection, so it is read on the connection the
+// caller then uses. It is read with the PRAGMA statement: a table-valued
+// function of the same name can be hidden by a temporary table.
+func committedConn(ctx context.Context, db *sql.DB, what string) (*sql.Conn, error) {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("reseal/sqlite: %s: %w", what, err)
+	}
+	var readUncommitted sql.NullInt64
+	err = conn.QueryRowContext(ctx, "PRAGMA read_uncommitted").Scan(&readUncommitted)
+	switch {
+	case errors.Is(err, sql.ErrNoRows), err == nil && (!readUncommitted.Valid || readUncommitted.Int64 != 0):
+		err = ErrReadUncommitted
+	case err != nil:
+		err = fmt.Errorf("reseal/sqlite: %s: %w", what, err)
+	}
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return conn, nil
+}
+
 // KeyStore reads the state of key sets from a SQLite file. It implements
 // managed.KeyMetadataStore and is safe for concurrent use.
 type KeyStore struct {
@@ -89,25 +116,11 @@ func (s *KeyStore) Load(ctx context.Context, keyNames []string) ([]managed.KeySe
 		}
 		args[i] = name
 	}
-	// The setting belongs to a connection, so it is read on the connection
-	// that then reads the key sets. It is read with the PRAGMA statement:
-	// a table-valued function of the same name can be hidden by a
-	// temporary table.
-	conn, err := s.db.Conn(ctx)
+	conn, err := committedConn(ctx, s.db, "load key sets")
 	if err != nil {
-		return nil, fmt.Errorf("reseal/sqlite: load key sets: %w", err)
+		return nil, err
 	}
 	defer func() { _ = conn.Close() }()
-	var readUncommitted sql.NullInt64
-	if err := conn.QueryRowContext(ctx, "PRAGMA read_uncommitted").Scan(&readUncommitted); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, ErrReadUncommitted
-		}
-		return nil, fmt.Errorf("reseal/sqlite: load key sets: %w", err)
-	}
-	if !readUncommitted.Valid || readUncommitted.Int64 != 0 {
-		return nil, ErrReadUncommitted
-	}
 	query := fmt.Sprintf(loadKeySets, strings.TrimSuffix(strings.Repeat("?, ", len(args)), ", "))
 	rows, err := conn.QueryContext(ctx, query, args...)
 	if err != nil {

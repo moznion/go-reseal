@@ -46,9 +46,13 @@ var (
 // service checks which real key ID it belongs to. Load may therefore read
 // from a replica; a replica that is behind does not have a new key yet.
 //
-// Add and Replace are as durable as a commit of the connection they run
-// on. A database that acknowledges a commit before it is on disk can lose
-// a wrapped key that was reported as stored.
+// Load, Add and Replace refuse a connection with PRAGMA read_uncommitted
+// on with [ErrReadUncommitted]: in shared-cache mode it reads rows that
+// another connection of the process has not committed and may still roll
+// back. Add and Replace run in a transaction of their own and report
+// success only after its commit. They are as durable as that commit: a
+// file that is written with PRAGMA synchronous below FULL can lose a
+// wrapped key that was reported as stored.
 type WrappedKeyStore struct {
 	db *sql.DB
 }
@@ -62,15 +66,22 @@ func NewWrappedKeyStore(db *sql.DB) (*WrappedKeyStore, error) {
 	return &WrappedKeyStore{db: db}, nil
 }
 
-// Load returns the newest wrapped key of a real key ID. It fails with
-// [ErrNoWrappedKey] when none is stored and with [ErrInvalidArgument] for
-// an ID the table cannot hold; other errors wrap the driver's error.
+// Load returns the newest wrapped key of a real key ID that is committed.
+// It fails with [ErrNoWrappedKey] when none is stored, with
+// [ErrReadUncommitted] on a connection with read_uncommitted on, and with
+// [ErrInvalidArgument] for an ID the table cannot hold; other errors wrap
+// the driver's error.
 func (s *WrappedKeyStore) Load(ctx context.Context, keyID string) ([]byte, error) {
 	if err := checkWrappedKeyID(keyID); err != nil {
 		return nil, err
 	}
+	conn, err := committedConn(ctx, s.db, "load a wrapped key")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = conn.Close() }()
 	var wrapped []byte
-	err := s.db.QueryRowContext(ctx, "SELECT wrapped_key FROM main.encryption_wrapped_keys WHERE key_id = ? ORDER BY wrapping DESC LIMIT 1", keyID).Scan(&wrapped)
+	err = conn.QueryRowContext(ctx, "SELECT wrapped_key FROM main.encryption_wrapped_keys WHERE key_id = ? ORDER BY wrapping DESC LIMIT 1", keyID).Scan(&wrapped)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNoWrappedKey
 	}
@@ -90,16 +101,7 @@ func (s *WrappedKeyStore) Add(ctx context.Context, keyID string, wrapped []byte)
 	if err := checkWrappedKey(wrapped); err != nil {
 		return err
 	}
-	result, err := s.db.ExecContext(ctx, "INSERT INTO main.encryption_wrapped_keys (key_id, wrapping, wrapped_key) SELECT ?, 1, ? WHERE NOT EXISTS (SELECT 1 FROM main.encryption_wrapped_keys WHERE key_id = ?)", keyID, wrapped, keyID)
-	if err != nil {
-		return fmt.Errorf("reseal/sqlite: add a wrapped key: %w", err)
-	}
-	if n, err := result.RowsAffected(); err != nil {
-		return fmt.Errorf("reseal/sqlite: add a wrapped key: %w", err)
-	} else if n != 1 {
-		return ErrWrappedKeyExists
-	}
-	return nil
+	return s.insert(ctx, "add a wrapped key", ErrWrappedKeyExists, "INSERT INTO main.encryption_wrapped_keys (key_id, wrapping, wrapped_key) SELECT ?, 1, ? WHERE NOT EXISTS (SELECT 1 FROM main.encryption_wrapped_keys WHERE key_id = ?)", keyID, wrapped, keyID)
 }
 
 // Replace adds replacement as the newest wrapped key of the real key ID:
@@ -125,14 +127,36 @@ func (s *WrappedKeyStore) Replace(ctx context.Context, keyID string, old, replac
 	if string(old) == string(replacement) {
 		return fmt.Errorf("%w: the replacement is the wrapped key it replaces", ErrInvalidArgument)
 	}
-	result, err := s.db.ExecContext(ctx, "INSERT INTO main.encryption_wrapped_keys (key_id, wrapping, wrapped_key) SELECT l.key_id, l.wrapping + 1, ? FROM main.encryption_wrapped_keys AS l WHERE l.key_id = ? AND l.wrapped_key = ? AND NOT EXISTS (SELECT 1 FROM main.encryption_wrapped_keys AS n WHERE n.key_id = l.key_id AND n.wrapping > l.wrapping)", replacement, keyID, old)
+	return s.insert(ctx, "replace a wrapped key", ErrWrappedKeyChanged, "INSERT INTO main.encryption_wrapped_keys (key_id, wrapping, wrapped_key) SELECT l.key_id, l.wrapping + 1, ? FROM main.encryption_wrapped_keys AS l WHERE l.key_id = ? AND l.wrapped_key = ? AND NOT EXISTS (SELECT 1 FROM main.encryption_wrapped_keys AS n WHERE n.key_id = l.key_id AND n.wrapping > l.wrapping)", replacement, keyID, old)
+}
+
+// insert runs one INSERT in a transaction of its own and reports success
+// only after the commit: a wrapped key that was reported as stored is not
+// left in a transaction that can still be rolled back. When the statement
+// adds no row, nothing is committed and insert returns none.
+func (s *WrappedKeyStore) insert(ctx context.Context, what string, none error, query string, args ...any) error {
+	conn, err := committedConn(ctx, s.db, what)
 	if err != nil {
-		return fmt.Errorf("reseal/sqlite: replace a wrapped key: %w", err)
+		return err
+	}
+	defer func() { _ = conn.Close() }()
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("reseal/sqlite: %s: %w", what, err)
+	}
+	// After a commit this does nothing.
+	defer func() { _ = tx.Rollback() }()
+	result, err := tx.ExecContext(ctx, query, args...)
+	if err != nil {
+		return fmt.Errorf("reseal/sqlite: %s: %w", what, err)
 	}
 	if n, err := result.RowsAffected(); err != nil {
-		return fmt.Errorf("reseal/sqlite: replace a wrapped key: %w", err)
+		return fmt.Errorf("reseal/sqlite: %s: %w", what, err)
 	} else if n != 1 {
-		return ErrWrappedKeyChanged
+		return none
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("reseal/sqlite: %s: %w", what, err)
 	}
 	return nil
 }

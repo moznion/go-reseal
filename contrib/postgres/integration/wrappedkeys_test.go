@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"sync"
 	"testing"
@@ -223,3 +224,60 @@ func TestWrappedKeyHistoryIsKept(t *testing.T) {
 		t.Fatalf("history %x", got)
 	}
 }
+
+// A success of Add or Replace means that the wrapped key is committed,
+// also when the pool's connection was left inside a transaction: another
+// session reads it at once, and after the writer's connection is closed.
+func TestWrappedKeyWritesAreCommitted(t *testing.T) {
+	ctx := context.Background()
+	db, reader := openWrappedKeys(t)
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Somebody began a transaction on the connection the store gets.
+	if _, err := conn.ExecContext(ctx, "BEGIN"); err != nil {
+		t.Fatal(err)
+	}
+	writerDB := sql.OpenDB(pinned{conn})
+	writer, err := postgres.NewWrappedKeyStore(writerDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Add(ctx, "k1", []byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	wrappedKeyIs(t, reader, "k1", []byte{1})
+	if err := writer.Replace(ctx, "k1", []byte{1}, []byte{2}); err != nil {
+		t.Fatal(err)
+	}
+	wrappedKeyIs(t, reader, "k1", []byte{2})
+	// A refusal commits nothing.
+	if err := writer.Add(ctx, "k1", []byte{9}); !errors.Is(err, postgres.ErrWrappedKeyExists) {
+		t.Fatal(err)
+	}
+	if err := writer.Replace(ctx, "k1", []byte{1}, []byte{9}); !errors.Is(err, postgres.ErrWrappedKeyChanged) {
+		t.Fatal(err)
+	}
+	_ = writerDB.Close()
+	_ = conn.Close()
+	wrappedKeyIs(t, reader, "k1", []byte{2})
+}
+
+// pinned is a pool of the one connection it holds.
+type pinned struct{ conn *sql.Conn }
+
+func (p pinned) Connect(context.Context) (driver.Conn, error) {
+	var c driver.Conn
+	err := p.conn.Raw(func(raw any) error {
+		c = unclosed{raw.(driver.Conn)}
+		return nil
+	})
+	return c, err
+}
+func (p pinned) Driver() driver.Driver { return nil }
+
+// unclosed leaves closing the connection to the pool it was taken from.
+type unclosed struct{ driver.Conn }
+
+func (unclosed) Close() error { return nil }

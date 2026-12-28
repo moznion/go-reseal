@@ -45,9 +45,10 @@ var (
 // service checks which real key ID it belongs to. Load may therefore read
 // from a replica; a replica that is behind does not have a new key yet.
 //
-// Add and Replace are as durable as a commit of the connection they run
-// on. A database that acknowledges a commit before it is on disk can lose
-// a wrapped key that was reported as stored.
+// Add and Replace run in a transaction of their own and report success
+// only after its commit. They are as durable as that commit: a database
+// that acknowledges a commit before it is on disk can lose a wrapped key
+// that was reported as stored.
 type WrappedKeyStore struct {
 	db *sql.DB
 }
@@ -89,16 +90,7 @@ func (s *WrappedKeyStore) Add(ctx context.Context, keyID string, wrapped []byte)
 	if err := checkWrappedKey(wrapped); err != nil {
 		return err
 	}
-	result, err := s.db.ExecContext(ctx, "INSERT INTO encryption_wrapped_keys (key_id, wrapping, wrapped_key) SELECT $1, 1, $2 WHERE NOT EXISTS (SELECT 1 FROM encryption_wrapped_keys WHERE key_id = $1) ON CONFLICT DO NOTHING", keyID, wrapped)
-	if err != nil {
-		return fmt.Errorf("reseal/postgres: add a wrapped key: %w", err)
-	}
-	if n, err := result.RowsAffected(); err != nil {
-		return fmt.Errorf("reseal/postgres: add a wrapped key: %w", err)
-	} else if n != 1 {
-		return ErrWrappedKeyExists
-	}
-	return nil
+	return s.insert(ctx, "add a wrapped key", ErrWrappedKeyExists, "INSERT INTO encryption_wrapped_keys (key_id, wrapping, wrapped_key) SELECT $1, 1, $2 WHERE NOT EXISTS (SELECT 1 FROM encryption_wrapped_keys WHERE key_id = $1) ON CONFLICT DO NOTHING", keyID, wrapped)
 }
 
 // Replace adds replacement as the newest wrapped key of the real key ID:
@@ -124,14 +116,38 @@ func (s *WrappedKeyStore) Replace(ctx context.Context, keyID string, old, replac
 	if string(old) == string(replacement) {
 		return fmt.Errorf("%w: the replacement is the wrapped key it replaces", ErrInvalidArgument)
 	}
-	result, err := s.db.ExecContext(ctx, "INSERT INTO encryption_wrapped_keys (key_id, wrapping, wrapped_key) SELECT l.key_id, l.wrapping + 1, $3 FROM encryption_wrapped_keys AS l WHERE l.key_id = $1 AND l.wrapped_key = $2 AND NOT EXISTS (SELECT 1 FROM encryption_wrapped_keys AS n WHERE n.key_id = l.key_id AND n.wrapping > l.wrapping) ON CONFLICT DO NOTHING", keyID, old, replacement)
+	return s.insert(ctx, "replace a wrapped key", ErrWrappedKeyChanged, "INSERT INTO encryption_wrapped_keys (key_id, wrapping, wrapped_key) SELECT l.key_id, l.wrapping + 1, $3 FROM encryption_wrapped_keys AS l WHERE l.key_id = $1 AND l.wrapped_key = $2 AND NOT EXISTS (SELECT 1 FROM encryption_wrapped_keys AS n WHERE n.key_id = l.key_id AND n.wrapping > l.wrapping) ON CONFLICT DO NOTHING", keyID, old, replacement)
+}
+
+// insert runs one INSERT in a transaction of its own and reports success
+// only after the commit: a wrapped key that was reported as stored is not
+// left in a transaction that can still be rolled back. When the statement
+// adds no row, nothing is committed and insert returns none.
+func (s *WrappedKeyStore) insert(ctx context.Context, what string, none error, query string, args ...any) error {
+	// One connection for the whole transaction. PostgreSQL has no level
+	// that reads uncommitted rows, so the connection needs no check.
+	conn, err := s.db.Conn(ctx)
 	if err != nil {
-		return fmt.Errorf("reseal/postgres: replace a wrapped key: %w", err)
+		return fmt.Errorf("reseal/postgres: %s: %w", what, err)
+	}
+	defer func() { _ = conn.Close() }()
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("reseal/postgres: %s: %w", what, err)
+	}
+	// After a commit this does nothing.
+	defer func() { _ = tx.Rollback() }()
+	result, err := tx.ExecContext(ctx, query, args...)
+	if err != nil {
+		return fmt.Errorf("reseal/postgres: %s: %w", what, err)
 	}
 	if n, err := result.RowsAffected(); err != nil {
-		return fmt.Errorf("reseal/postgres: replace a wrapped key: %w", err)
+		return fmt.Errorf("reseal/postgres: %s: %w", what, err)
 	} else if n != 1 {
-		return ErrWrappedKeyChanged
+		return none
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("reseal/postgres: %s: %w", what, err)
 	}
 	return nil
 }

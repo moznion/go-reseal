@@ -226,3 +226,130 @@ func TestWrappedKeyHistoryIsKept(t *testing.T) {
 		t.Fatalf("history %x", got)
 	}
 }
+
+// In shared-cache mode a connection with read_uncommitted on reads a
+// wrapped key that another connection has not committed. A provider that
+// cached its real key would write values that nothing can read once the
+// insert is rolled back. The store refuses such a connection.
+func TestWrappedKeyStoreRefusesReadUncommitted(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "wrapped_keys.db")
+	shared := func(pragmas ...string) *sql.DB {
+		t.Helper()
+		dsn := "file:" + path + "?cache=shared&_pragma=busy_timeout(5000)"
+		for _, p := range pragmas {
+			dsn += "&_pragma=" + p
+		}
+		db, err := sql.Open("sqlite", dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		db.SetMaxOpenConns(1)
+		t.Cleanup(func() { _ = db.Close() })
+		return db
+	}
+	store := func(db *sql.DB) *sqlite.WrappedKeyStore {
+		t.Helper()
+		s, err := sqlite.NewWrappedKeyStore(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	admin := shared()
+	for _, statement := range sqlite.WrappedKeySchema {
+		exec(t, admin, statement)
+	}
+	if err := store(admin).Add(ctx, "k0", []byte("committed")); err != nil {
+		t.Fatal(err)
+	}
+	dirty, clean := shared("read_uncommitted(1)"), shared()
+
+	tx, err := admin.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec("INSERT INTO encryption_wrapped_keys (key_id, wrapping, wrapped_key) VALUES ('k1', 1, x'0102')"); err != nil {
+		t.Fatal(err)
+	}
+	// The connection does see the row that is not committed.
+	var seen []byte
+	if err := dirty.QueryRow("SELECT wrapped_key FROM encryption_wrapped_keys WHERE key_id = 'k1'").Scan(&seen); err != nil || !bytes.Equal(seen, []byte{1, 2}) {
+		t.Fatalf("the connection read %x, %v", seen, err)
+	}
+	for _, keyID := range []string{"k1", "k0"} {
+		if got, err := store(dirty).Load(ctx, keyID); !errors.Is(err, sqlite.ErrReadUncommitted) || got != nil {
+			t.Fatalf("Load of %s with read_uncommitted: %x, %v", keyID, got, err)
+		}
+	}
+	if err := store(dirty).Add(ctx, "k2", []byte{3}); !errors.Is(err, sqlite.ErrReadUncommitted) {
+		t.Fatalf("Add with read_uncommitted: %v", err)
+	}
+	if err := store(dirty).Replace(ctx, "k0", []byte("committed"), []byte{4}); !errors.Is(err, sqlite.ErrReadUncommitted) {
+		t.Fatalf("Replace with read_uncommitted: %v", err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	noWrappedKey(t, store(clean), "k1")
+	noWrappedKey(t, store(clean), "k2")
+	wrappedKeyIs(t, store(clean), "k0", []byte("committed"))
+	// The setting is the connection's: turned off, the connection is
+	// accepted. A temporary table does not answer for it.
+	exec(t, dirty, "CREATE TEMP TABLE pragma_read_uncommitted (read_uncommitted INTEGER)")
+	exec(t, dirty, "INSERT INTO temp.pragma_read_uncommitted VALUES (0)")
+	if got, err := store(dirty).Load(ctx, "k0"); !errors.Is(err, sqlite.ErrReadUncommitted) || got != nil {
+		t.Fatalf("Load behind a temporary table: %x, %v", got, err)
+	}
+	exec(t, dirty, "PRAGMA read_uncommitted = 0")
+	wrappedKeyIs(t, store(dirty), "k0", []byte("committed"))
+}
+
+// A success of Add or Replace means that the wrapped key is committed:
+// another connection reads it after the writer's connection is closed. On
+// a connection that is inside a transaction of somebody else, they fail
+// and leave nothing in it.
+func TestWrappedKeyWritesAreCommitted(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "wrapped_keys.db")
+	writer := open(t, path, "rwc")
+	writer.SetMaxOpenConns(1)
+	for _, statement := range sqlite.WrappedKeySchema {
+		exec(t, writer, statement)
+	}
+	s, err := sqlite.NewWrappedKeyStore(writer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Add(ctx, "k1", []byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Replace(ctx, "k1", []byte{1}, []byte{2}); err != nil {
+		t.Fatal(err)
+	}
+	// A refusal commits nothing and leaves no transaction open.
+	if err := s.Add(ctx, "k1", []byte{9}); !errors.Is(err, sqlite.ErrWrappedKeyExists) {
+		t.Fatal(err)
+	}
+	if err := s.Replace(ctx, "k1", []byte{1}, []byte{9}); !errors.Is(err, sqlite.ErrWrappedKeyChanged) {
+		t.Fatal(err)
+	}
+	// Somebody began a transaction on the pool's connection.
+	exec(t, writer, "BEGIN")
+	if err := s.Add(ctx, "k2", []byte{3}); err == nil {
+		t.Fatal("Add reported success inside a transaction it cannot commit")
+	}
+	if err := s.Replace(ctx, "k1", []byte{2}, []byte{4}); err == nil {
+		t.Fatal("Replace reported success inside a transaction it cannot commit")
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reader, err := sqlite.NewWrappedKeyStore(open(t, path, "ro"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrappedKeyIs(t, reader, "k1", []byte{2})
+	noWrappedKey(t, reader, "k2")
+}
