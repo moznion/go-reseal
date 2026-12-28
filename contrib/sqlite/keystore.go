@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	_ "embed"
+	"errors"
 	"fmt"
 	"math"
 	"strings"
@@ -45,6 +46,12 @@ LEFT JOIN main.encryption_key_versions AS v ON v.key_name = s.key_name
 WHERE s.key_name IN (%s)
 ORDER BY s.key_name, v.version`
 
+// ErrReadUncommitted reports a connection with PRAGMA read_uncommitted on.
+// In shared-cache mode it reads changes that another connection of the
+// process has not committed and may still roll back, so its answer confirms
+// nothing.
+var ErrReadUncommitted = errors.New("reseal/sqlite: the connection reads uncommitted data")
+
 // KeyStore reads the state of key sets from a SQLite file. It implements
 // managed.KeyMetadataStore and is safe for concurrent use.
 type KeyStore struct {
@@ -62,11 +69,14 @@ func NewKeyStore(db *sql.DB) (*KeyStore, error) {
 	return &KeyStore{db: db}, nil
 }
 
-// Load returns the current state of the named key sets. Each call starts a
-// read of its own with one statement and ends it before it returns. A key
+// Load returns the current state of the named key sets. Each call takes one
+// connection of the pool, checks its read_uncommitted setting, and reads the
+// key sets on that connection with one statement, a read of its own that
+// ends before Load returns. A key
 // set that has no row, or whose rows hold values outside the ranges of
 // [KeySetSchema], is left out. Load fails with [ErrInvalidArgument] for a
-// name that is empty, not valid UTF-8 or contains a NUL character; other
+// name that is empty, not valid UTF-8 or contains a NUL character, and with
+// [ErrReadUncommitted] on a connection with read_uncommitted on; other
 // errors wrap the driver's error.
 func (s *KeyStore) Load(ctx context.Context, keyNames []string) ([]managed.KeySetState, error) {
 	if len(keyNames) == 0 {
@@ -79,8 +89,27 @@ func (s *KeyStore) Load(ctx context.Context, keyNames []string) ([]managed.KeySe
 		}
 		args[i] = name
 	}
+	// The setting belongs to a connection, so it is read on the connection
+	// that then reads the key sets. It is read with the PRAGMA statement:
+	// a table-valued function of the same name can be hidden by a
+	// temporary table.
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("reseal/sqlite: load key sets: %w", err)
+	}
+	defer func() { _ = conn.Close() }()
+	var readUncommitted sql.NullInt64
+	if err := conn.QueryRowContext(ctx, "PRAGMA read_uncommitted").Scan(&readUncommitted); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrReadUncommitted
+		}
+		return nil, fmt.Errorf("reseal/sqlite: load key sets: %w", err)
+	}
+	if !readUncommitted.Valid || readUncommitted.Int64 != 0 {
+		return nil, ErrReadUncommitted
+	}
 	query := fmt.Sprintf(loadKeySets, strings.TrimSuffix(strings.Repeat("?, ", len(args)), ", "))
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := conn.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("reseal/sqlite: load key sets: %w", err)
 	}

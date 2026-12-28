@@ -74,7 +74,10 @@
 //
 // The KeyStore only reads, each time with a new statement that it ends
 // before it returns. Give it a pool that is used for nothing else, so that
-// no read runs inside a transaction somebody left open.
+// no read runs inside a transaction somebody left open. A connection with
+// PRAGMA read_uncommitted on is refused with [ErrReadUncommitted]: in
+// shared-cache mode it would read a switch the administrator's connection
+// in the same process has not committed.
 //
 // Like the usage record, the tables serve the processes of one host. When
 // instances with files of their own use the same real key, keep the key
