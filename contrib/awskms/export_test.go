@@ -19,5 +19,16 @@ func (p *Provider) HeldKeys() int {
 	return n
 }
 
+// SetWall replaces how the Provider reads the wall clock of an instant.
+func (p *Provider) SetWall(wall func(time.Time) time.Time) { p.wall = wall }
+
+// Pending reports whether a request for the real key is in flight.
+func (p *Provider) Pending(keyID string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e := p.entries[keyID]
+	return e != nil && e.pending != nil
+}
+
 // FailureHold is how long a failure is answered without a request.
 const FailureHold = failureHold

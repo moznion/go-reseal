@@ -32,8 +32,10 @@
 // # Taking the keys away
 //
 // Disabling the KMS key, or removing the permission kms:Decrypt, stops
-// every process within Config.CacheDuration: a cached key is not used
-// beyond that time. Until then a process encrypts and decrypts with the
+// every process within Config.CacheDuration after AWS applies the change
+// everywhere: a cached key is not used beyond that time. While
+// Config.PreviousKMSKeyIDs names a KMS key, that one has to be disabled
+// too. Until then a process encrypts and decrypts with the
 // key it holds; where that is too long, revoke the key in the key set
 // store as well.
 //
@@ -138,20 +140,23 @@ type Provider struct {
 	cache     time.Duration
 	onError   func(string, error)
 	now       func() time.Time
+	wall      func(time.Time) time.Time // the wall clock reading of an instant
 
 	mu      sync.Mutex
 	entries map[string]*entry
+	purges  uint64 // how often Purge ran
 }
 
 var _ reseal.KeyProvider = (*Provider)(nil)
 
 // entry is what the Provider knows about one real key ID.
 type entry struct {
-	key      [keySize]byte
-	until    time.Time // the key is used before this time
-	failedAt time.Time // the last failure, zero after a success
-	hasKey   bool
-	pending  *request // the request in flight
+	key       [keySize]byte
+	until     time.Time // the key is used before this time, and
+	untilWall time.Time // before this one on the wall clock
+	failedAt  time.Time // the last failure, zero after a success
+	hasKey    bool
+	pending   *request // the request in flight
 }
 
 // request is one request for a real key. Its result is written before done
@@ -201,7 +206,7 @@ func NewProvider(cfg Config) (*Provider, error) {
 	return &Provider{
 		client: cfg.Client, kmsKeyIDs: kmsKeyIDs, wrapped: cfg.Wrapped,
 		context: pairs, cache: cache, onError: cfg.OnError,
-		now: time.Now, entries: make(map[string]*entry),
+		now: time.Now, wall: func(t time.Time) time.Time { return t.Round(0) }, entries: make(map[string]*entry),
 	}, nil
 }
 
@@ -227,7 +232,7 @@ func (p *Provider) Resolve(ctx context.Context, keyID string) ([keySize]byte, er
 			p.entries[keyID] = e
 		}
 		now := p.now()
-		if e.hasKey && now.Before(e.until) {
+		if e.hasKey && p.within(now, e) {
 			key := e.key
 			p.mu.Unlock()
 			return key, nil
@@ -254,47 +259,73 @@ func (p *Provider) Resolve(ctx context.Context, keyID string) ([keySize]byte, er
 		}
 		r := &request{done: make(chan struct{})}
 		e.pending = r
+		purges := p.purges
 		p.mu.Unlock()
+		return p.lead(ctx, keyID, e, r, now, purges)
+	}
+}
 
-		key, cause := p.unwrap(ctx, keyID)
-
+// lead makes the request r for keyID and settles it: it records the result
+// for the callers that wait and, when the key was unwrapped, for the cache.
+// now is the time before the request and purges the count of purges then.
+func (p *Provider) lead(ctx context.Context, keyID string, e *entry, r *request, now time.Time, purges uint64) ([keySize]byte, error) {
+	settled := false
+	defer func() {
+		if settled {
+			return
+		}
+		// Wrapped or the client panicked. The request is over for
+		// everybody: without this the real key would wait for it
+		// until the process ends. The panic goes on to the caller.
 		p.mu.Lock()
 		e.pending = nil
 		clear(e.key[:])
 		e.hasKey = false
-		switch {
-		case cause == nil:
-			r.key, r.outcome = key, succeeded
-			e.failedAt = time.Time{}
-			if p.cache > 0 {
-				e.key, e.hasKey = key, true
-			}
-			// The period counts from before the request: KMS allowed
-			// the key at some time after that.
-			e.until = now.Add(p.cache)
-		case ctx.Err() != nil:
-			// The caller gave up; that says nothing about the key.
-			// Whoever waits asks again.
-			r.outcome = abandoned
-		default:
-			r.outcome = failed
-			e.failedAt = p.now()
-		}
+		e.failedAt = p.now()
+		r.outcome = failed
 		p.mu.Unlock()
 		close(r.done)
+	}()
+	key, cause := p.unwrap(ctx, keyID)
 
-		if cause == nil {
-			return key, nil
+	p.mu.Lock()
+	e.pending = nil
+	clear(e.key[:])
+	e.hasKey = false
+	switch {
+	case cause == nil:
+		r.key, r.outcome = key, succeeded
+		e.failedAt = time.Time{}
+		// A key that was asked for before a purge is not kept after it.
+		if p.cache > 0 && p.purges == purges {
+			e.key, e.hasKey = key, true
 		}
-		clear(key[:])
-		if err := ctx.Err(); err != nil {
-			return [keySize]byte{}, err
-		}
-		if p.onError != nil {
-			p.onError(keyID, cause)
-		}
-		return [keySize]byte{}, fmt.Errorf("%w: the key could not be unwrapped", ErrUnavailable)
+		// The period counts from before the request: KMS allowed
+		// the key at some time after that.
+		e.until, e.untilWall = now.Add(p.cache), p.wall(now).Add(p.cache)
+	case ctx.Err() != nil:
+		// The caller gave up; that says nothing about the key.
+		// Whoever waits asks again.
+		r.outcome = abandoned
+	default:
+		r.outcome = failed
+		e.failedAt = p.now()
 	}
+	p.mu.Unlock()
+	settled = true
+	close(r.done)
+
+	if cause == nil {
+		return key, nil
+	}
+	clear(key[:])
+	if err := ctx.Err(); err != nil {
+		return [keySize]byte{}, err
+	}
+	if p.onError != nil {
+		p.onError(keyID, cause)
+	}
+	return [keySize]byte{}, fmt.Errorf("%w: the key could not be unwrapped", ErrUnavailable)
 }
 
 // unwrap reads the wrapped key and has KMS decrypt it.
@@ -342,11 +373,22 @@ func (p *Provider) unwrap(ctx context.Context, keyID string) ([keySize]byte, err
 	return key, nil
 }
 
-// Purge erases every key the Provider holds. The next Resolve of each real
-// key asks KMS again.
+// within reports whether now is inside the cache period of e on the
+// monotonic clock and on the wall clock. The monotonic clock does not see a wall clock that was
+// set back; the wall clock sees the time a suspended host was away, which
+// the monotonic clock of some systems does not count.
+func (p *Provider) within(now time.Time, e *entry) bool {
+	return now.Before(e.until) && p.wall(now).Before(e.untilWall)
+}
+
+// Purge erases the keys in the Provider's cache; the next Resolve of each
+// real key asks KMS again. A request that is in flight is not stopped: its
+// callers still receive the key, but the cache does not keep it. Keys that
+// Resolve returned earlier are the callers' and are not reached.
 func (p *Provider) Purge() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.purges++
 	for _, e := range p.entries {
 		clear(e.key[:])
 		e.hasKey = false

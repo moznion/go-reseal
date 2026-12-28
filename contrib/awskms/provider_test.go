@@ -876,3 +876,131 @@ func TestPreviousKMSKeysAreAskedAfterAnyFailure(t *testing.T) {
 		t.Fatalf("%v, %d requests", err, z.kms.calls())
 	}
 }
+
+// A Wrapped or a client that panics ends the request for everybody: the
+// panic reaches its caller, and the real key can be asked for again.
+func TestPanicDoesNotBlockTheKey(t *testing.T) {
+	x := newFixture(t, nil, "k1")
+	x.kms.entered, x.kms.release = make(chan struct{}), make(chan struct{})
+	panicking := true
+	inner := x.kms
+	p, err := awskms.NewProvider(awskms.Config{Client: inner, KMSKeyID: kmsKey, Context: map[string]string{"env": "test"},
+		Wrapped: func(context.Context, string) ([]byte, error) {
+			if panicking {
+				<-x.kms.release
+				panic("wrapped failed: " + detail)
+			}
+			return bytes.Clone(x.store["k1"]), nil
+		}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.SetClock(x.clock.Now)
+	caught := make(chan any, 1)
+	go func() {
+		defer func() { caught <- recover() }()
+		_, _ = p.Resolve(context.Background(), "k1")
+	}()
+	waiting := make(chan struct{})
+	waiter := make(chan error, 1)
+	go func() {
+		// Wait until the first caller leads the request.
+		for p.Pending("k1") == false {
+			time.Sleep(time.Millisecond)
+		}
+		_, err := p.Resolve(waitSpy{context.Background(), waiting}, "k1")
+		waiter <- err
+	}()
+	<-waiting
+	close(x.kms.release)
+	if got := <-caught; got == nil {
+		t.Fatal("the panic did not reach the caller")
+	}
+	if err := <-waiter; !errors.Is(err, awskms.ErrUnavailable) {
+		t.Fatalf("the waiting caller: %v", err)
+	}
+	// After the hold the key is asked for again, and resolves.
+	panicking = false
+	x.kms.set(func() { x.kms.entered, x.kms.release = nil, nil })
+	x.clock.add(awskms.FailureHold)
+	if key, err := p.Resolve(context.Background(), "k1"); err != nil || key != x.key("k1") {
+		t.Fatalf("after the panic: %v", err)
+	}
+}
+
+// A key that was asked for before a purge reaches its callers but is not
+// kept: the next caller asks KMS again.
+func TestPurgeCoversARequestInFlight(t *testing.T) {
+	x := newFixture(t, nil, "k1", "k2")
+	ctx := context.Background()
+	if _, err := x.p.Resolve(ctx, "k2"); err != nil {
+		t.Fatal(err)
+	}
+	x.kms.entered, x.kms.release = make(chan struct{}), make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		key, err := x.p.Resolve(ctx, "k1")
+		if err == nil && key != x.key("k1") {
+			err = errors.New("another key")
+		}
+		done <- err
+	}()
+	<-x.kms.entered
+	x.p.Purge()
+	close(x.kms.release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if n := x.p.HeldKeys(); n != 0 {
+		t.Fatalf("%d keys in memory after the purge", n)
+	}
+	x.kms.set(func() { x.kms.entered, x.kms.release = nil, nil })
+	before := x.kms.calls()
+	for _, id := range []string{"k1", "k2"} {
+		if _, err := x.p.Resolve(ctx, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := x.kms.calls() - before; got != 2 {
+		t.Fatalf("%d requests after the purge, want 2", got)
+	}
+	// Without another purge the keys are kept again.
+	if _, err := x.p.Resolve(ctx, "k1"); err != nil || x.kms.calls()-before != 2 {
+		t.Fatalf("%d requests for a cached key, %v", x.kms.calls()-before, err)
+	}
+}
+
+// The cache period ends on whichever clock reaches it first: the wall clock
+// when a suspended host was away, the monotonic clock when the wall clock
+// was set back.
+func TestCachePeriodOnBothClocks(t *testing.T) {
+	ctx := context.Background()
+	for name, tc := range map[string]struct {
+		monotonic, wallJump time.Duration
+		requests            int
+	}{
+		"within both":              {time.Minute, 0, 1},
+		"the host was suspended":   {time.Minute, time.Hour, 2},
+		"the wall clock went back": {awskms.DefaultCacheDuration, -time.Hour, 2},
+		"both went on":             {awskms.DefaultCacheDuration, 0, 2},
+	} {
+		x := newFixture(t, nil, "k1")
+		var jump time.Duration
+		var mu sync.Mutex
+		x.p.SetWall(func(at time.Time) time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return at.Add(jump)
+		})
+		if _, err := x.p.Resolve(ctx, "k1"); err != nil {
+			t.Fatal(err)
+		}
+		x.clock.add(tc.monotonic)
+		mu.Lock()
+		jump = tc.wallJump
+		mu.Unlock()
+		if _, err := x.p.Resolve(ctx, "k1"); err != nil || x.kms.calls() != tc.requests {
+			t.Errorf("%s: %d requests, want %d (%v)", name, x.kms.calls(), tc.requests, err)
+		}
+	}
+}
