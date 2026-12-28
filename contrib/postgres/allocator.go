@@ -1,7 +1,12 @@
 // Package postgres provides PostgreSQL-backed pieces for reseal's managed
 // package. It is a separate module so that the reseal core stays free of
-// database dependencies; it uses database/sql only and works with any
-// PostgreSQL driver.
+// database dependencies.
+//
+// [Allocator] and [KeyStore] use database/sql only and work with any
+// PostgreSQL driver. The optional [Notifier] does not: LISTEN needs a
+// connection that database/sql does not offer, so it takes a dedicated
+// *pgx.Conn of github.com/jackc/pgx/v5. Because of it, a program that
+// imports this package links pgx/v5 also when it uses another driver.
 //
 // # Usage allocator
 //
