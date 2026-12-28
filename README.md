@@ -498,6 +498,19 @@ keys, err := awskms.NewProvider(awskms.Config{
 - A process needs `kms:Decrypt` on the KMS key; the administrator needs
   `kms:GenerateDataKeyWithoutPlaintext`, and for `RewrapKey`
   `kms:ReEncryptFrom` on the old and `kms:ReEncryptTo` on the new KMS key.
+- Give `kms:GenerateDataKey`, `kms:Encrypt`, `kms:ReEncrypt*` and write
+  access to the wrapped keys to the administrator only: whoever holds them
+  can store a real key they know, or bind an existing one to another real
+  key ID. A key policy condition on
+  `kms:EncryptionContext:reseal:key_id` limits a principal to the real
+  keys it serves.
+- Do not log response bodies of the KMS client
+  (`aws.LogResponseWithBody`): the response of `kms:Decrypt` contains the
+  real key.
+- A value is readable only while both the wrapped key and the KMS key
+  exist. Back the wrapped keys up with the data. To take the keys away,
+  disable the KMS key; schedule its deletion only when no value under it
+  has to be read again, because a deleted KMS key cannot be restored.
 - Failures are reported as `awskms.ErrUnavailable` without the error of
   AWS, which `Config.OnError` receives.
 

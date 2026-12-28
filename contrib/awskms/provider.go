@@ -39,6 +39,32 @@
 // key it holds; where that is too long, revoke the key in the key set
 // store as well.
 //
+// # Permissions
+//
+// The permissions on the KMS key decide who can obtain and who can plant a
+// real key. A process needs kms:Decrypt and nothing else. Whoever may call
+// kms:GenerateDataKey or kms:Encrypt and write the place of the wrapped
+// keys can store a real key they know, and whoever may call kms:ReEncrypt
+// can bind an existing real key to another real key ID: give these, and
+// write access to the wrapped keys, to the administrator only. The key
+// policy can limit a principal to the real keys it serves with a condition
+// on kms:EncryptionContext:reseal:key_id.
+//
+// The response of kms:Decrypt contains the real key. Do not log response
+// bodies of the KMS client (aws.LogResponseWithBody): the log would hold
+// every real key.
+//
+// # Keeping the keys
+//
+// A value is readable only while both the wrapped key and the KMS key
+// exist. Back the wrapped keys up with the data they protect; a backup of
+// wrapped keys is of no use to a reader without the KMS key. Deleting the
+// KMS key, after the waiting period KMS imposes, makes every wrapped key
+// under it unreadable for good, and no backup of wrapped keys brings them
+// back: to take the keys away, disable the KMS key, and schedule its
+// deletion only when no value under it has to be read again. Test the
+// restore of wrapped keys together with that of the data.
+//
 // # Errors
 //
 // Resolve reports every failure as [ErrUnavailable], or as the error of the
