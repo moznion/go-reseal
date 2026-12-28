@@ -269,6 +269,36 @@ above. The notes on the PostgreSQL allocator apply, with these differences:
 - A lock wait that timed out is an error of the one request. The allocator
   does not repeat it; `managed.UsageBudget` asks again after its back-off.
 
+For the processes of one host, the module
+`github.com/moznion/go-reseal/contrib/sqlite` provides an allocator on a
+SQLite file. It has no dependency and works with any SQLite driver:
+
+```go
+usageDB, err := sql.Open("sqlite", "file:/var/lib/app/encryption_usage.db?mode=rw")
+allocator, err := sqlite.NewAllocator(ctx, sqlite.Config{
+	DB:         usageDB,
+	Path:       "/var/lib/app/encryption_usage.db",
+	OtherFiles: []string{"/var/lib/app/application.db"},
+})
+```
+
+- The usage record lives in a file of its own. The allocator refuses a file
+  that is also a database of the application (also through a link), an
+  in-memory database and a connection with another database attached.
+- It never creates the file, the table or a row. Create them once from
+  `sqlite.Schema`; a missing or replaced file is an error, because a record
+  that starts again from zero would hand out slots twice.
+- Every process on the host that uses a real key must open the same file.
+  When several hosts or containers share a real key, use an allocator on a
+  shared database.
+- Each allocation sets `synchronous` to `FULL` and runs in a
+  `BEGIN IMMEDIATE` transaction on one connection. Set a busy timeout in the
+  DSN; a busy file is an error of the one request, and
+  `managed.UsageBudget` asks again after its back-off.
+- The connection must keep its journal on disk: with a `journal_mode` other
+  than `DELETE`, `TRUNCATE`, `PERSIST` or `WAL` the Allocator grants
+  nothing.
+
 ## Key sets from a metadata store
 
 `managed.Engine` offers the four operations of `reseal.Engine` on key sets
