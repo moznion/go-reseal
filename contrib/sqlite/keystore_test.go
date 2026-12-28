@@ -60,7 +60,7 @@ type fakeRows struct {
 	err  error
 }
 
-func (r *fakeRows) Columns() []string { return make([]string, 9) }
+func (r *fakeRows) Columns() []string { return make([]string, 10) }
 func (r *fakeRows) Close() error      { return nil }
 func (r *fakeRows) Next(dest []driver.Value) error {
 	if len(r.rows) == 0 {
@@ -74,9 +74,10 @@ func (r *fakeRows) Next(dest []driver.Value) error {
 	return nil
 }
 
-// row is one row of the store's query.
+// row is one row of the store's query, from a connection with
+// read_uncommitted off.
 func row(name string, revision int64, lease any, version any, keyID any, enc, dec any, expires any, limit any) []driver.Value {
-	return []driver.Value{name, revision, lease, version, keyID, enc, dec, expires, limit}
+	return []driver.Value{int64(0), name, revision, lease, version, keyID, enc, dec, expires, limit}
 }
 
 func good(name string, version int64) []driver.Value {
@@ -210,6 +211,20 @@ func TestDriverErrors(t *testing.T) {
 		}
 		if name != "bad type" && !errors.Is(err, cause) {
 			t.Errorf("%s: the cause is lost: %v", name, err)
+		}
+	}
+}
+
+// An answer from a connection that may read uncommitted changes confirms
+// nothing, wherever in the answer the setting shows.
+func TestReadUncommittedIsRefused(t *testing.T) {
+	for name, setting := range map[string]driver.Value{"on": int64(1), "another value": int64(2), "unknown": nil} {
+		last := good("pii", 1)
+		last[0] = setting
+		fake := &fakeDB{rows: [][]driver.Value{good("a", 1), last}}
+		states, err := newKeyStore(t, sql.OpenDB(fake)).Load(context.Background(), []string{"a", "pii"})
+		if !errors.Is(err, sqlite.ErrReadUncommitted) || states != nil {
+			t.Errorf("%s: %v, %v", name, states, err)
 		}
 	}
 }

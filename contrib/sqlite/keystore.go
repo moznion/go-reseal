@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	_ "embed"
+	"errors"
 	"fmt"
 	"math"
 	"strings"
@@ -35,15 +36,23 @@ func statements(file string) []string {
 // loadKeySets reads the named key sets with their generations in one
 // statement, and so in one snapshot; %s is the list of placeholders. A key
 // set without generations yields one row with NULL in the generation's
-// columns. The tables are named in main, so that temporary tables of the
+// columns. The first column is the connection's read_uncommitted setting.
+// The tables are named in main, so that temporary tables of the
 // same names on the connection do not stand in for them.
 const loadKeySets = `
-SELECT s.key_name, s.revision, s.lease_seconds,
+SELECT (SELECT read_uncommitted FROM pragma_read_uncommitted),
+       s.key_name, s.revision, s.lease_seconds,
        v.version, v.key_id, v.can_encrypt, v.can_decrypt, v.expires_at, v.max_encryptions
 FROM main.encryption_key_sets AS s
 LEFT JOIN main.encryption_key_versions AS v ON v.key_name = s.key_name
 WHERE s.key_name IN (%s)
 ORDER BY s.key_name, v.version`
+
+// ErrReadUncommitted reports a connection with PRAGMA read_uncommitted on.
+// In shared-cache mode it reads changes that another connection of the
+// process has not committed and may still roll back, so its answer confirms
+// nothing.
+var ErrReadUncommitted = errors.New("reseal/sqlite: the connection reads uncommitted data")
 
 // KeyStore reads the state of key sets from a SQLite file. It implements
 // managed.KeyMetadataStore and is safe for concurrent use.
@@ -66,7 +75,8 @@ func NewKeyStore(db *sql.DB) (*KeyStore, error) {
 // read of its own with one statement and ends it before it returns. A key
 // set that has no row, or whose rows hold values outside the ranges of
 // [KeySetSchema], is left out. Load fails with [ErrInvalidArgument] for a
-// name that is empty, not valid UTF-8 or contains a NUL character; other
+// name that is empty, not valid UTF-8 or contains a NUL character, and with
+// [ErrReadUncommitted] on a connection with read_uncommitted on; other
 // errors wrap the driver's error.
 func (s *KeyStore) Load(ctx context.Context, keyNames []string) ([]managed.KeySetState, error) {
 	if len(keyNames) == 0 {
@@ -92,9 +102,12 @@ func (s *KeyStore) Load(ctx context.Context, keyNames []string) ([]managed.KeySe
 	)
 	for rows.Next() {
 		var r keySetRow
-		if err := rows.Scan(&r.keyName, &r.revision, &r.lease,
+		if err := rows.Scan(&r.readUncommitted, &r.keyName, &r.revision, &r.lease,
 			&r.version, &r.keyID, &r.canEncrypt, &r.canDecrypt, &r.expiresAt, &r.maxEncryptions); err != nil {
 			return nil, fmt.Errorf("reseal/sqlite: load key sets: %w", err)
+		}
+		if !r.readUncommitted.Valid || r.readUncommitted.Int64 != 0 {
+			return nil, ErrReadUncommitted
 		}
 		name := r.keyName
 		st, ok := r.state(name)
@@ -132,15 +145,16 @@ func (s *KeyStore) Load(ctx context.Context, keyNames []string) ([]managed.KeySe
 
 // keySetRow is one row of loadKeySets.
 type keySetRow struct {
-	keyName        string
-	revision       int64
-	lease          sql.NullInt64
-	version        sql.NullInt64
-	keyID          sql.NullString
-	canEncrypt     sql.NullInt64
-	canDecrypt     sql.NullInt64
-	expiresAt      sql.NullInt64 // microseconds since 1970 in UTC
-	maxEncryptions sql.NullInt64
+	readUncommitted sql.NullInt64
+	keyName         string
+	revision        int64
+	lease           sql.NullInt64
+	version         sql.NullInt64
+	keyID           sql.NullString
+	canEncrypt      sql.NullInt64
+	canDecrypt      sql.NullInt64
+	expiresAt       sql.NullInt64 // microseconds since 1970 in UTC
+	maxEncryptions  sql.NullInt64
 }
 
 // maxLeaseSeconds is the longest lease that fits a time.Duration.
