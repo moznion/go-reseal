@@ -216,6 +216,20 @@ func waitFor(ctx context.Context, d time.Duration) bool {
 }
 
 func newEngine(ctx context.Context, cfg EngineConfig, now func() time.Time, wait func(context.Context, time.Duration) bool) (*Engine, error) {
+	e, err := prepareEngine(cfg, now, wait)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := e.refresh(ctx); err != nil {
+		return nil, err
+	}
+	e.start()
+	return e, nil
+}
+
+// prepareEngine validates cfg and returns an Engine that has read no state
+// and runs no background work yet.
+func prepareEngine(cfg EngineConfig, now func() time.Time, wait func(context.Context, time.Duration) bool) (*Engine, error) {
 	switch {
 	case cfg.Store == nil:
 		return nil, fmt.Errorf("%w: store is nil", ErrInvalidConfig)
@@ -245,21 +259,21 @@ func newEngine(ctx context.Context, cfg EngineConfig, now func() time.Time, wait
 		}
 		e.sets[name] = &keySet{name: name}
 	}
-	if _, err := e.refresh(ctx); err != nil {
-		return nil, err
-	}
-	// The background work runs on a context of its own: it must outlive
-	// the ctx of this call and end with Close.
+	return e, nil
+}
+
+// start begins the background work. It runs on a context of its own: it
+// must outlive the ctx of the first load and end with Close.
+func (e *Engine) start() {
 	e.ctx, e.cancel = context.WithCancel(context.Background())
-	if cfg.PollInterval > 0 {
+	if e.cfg.PollInterval > 0 {
 		e.polling.Add(1)
 		go e.poll()
 	}
-	if cfg.Notifier != nil {
+	if e.cfg.Notifier != nil {
 		e.polling.Add(1)
 		go e.listen()
 	}
-	return e, nil
 }
 
 // notify is the changed function of the Notifier: it asks the poller for a

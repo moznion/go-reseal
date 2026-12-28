@@ -301,6 +301,18 @@ jobs:
           spec/expect-violation.sh leaseFromAnswer leaseIsBounded 'leaseUntil: [0-9]+'
           spec/expect-violation.sh leaseAppliesOlder revisionNeverGoesBack 'wentBack: true'
           spec/expect-violation.sh leaseForgetsRefusal contradictionsStop 'sealedInConflict: true'
+      # Model-based test: the Engine replays runs of the lease model and must
+      # hold the model's state after every step. The repository carries a
+      # fixed set of traces for go test; these are new ones on every run.
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+      - name: Write traces of the lease model
+        run: spec/mbt-traces.sh "$RUNNER_TEMP/mbt-lease" 2000
+      - name: The Engine follows the traces of the lease model
+        env:
+          RESEAL_MBT_LEASE_DIR: ${{ runner.temp }}/mbt-lease
+        run: go test -race -count=1 -run TestEngineFollowsTheLeaseModel -v ./managed/
       - name: The budget model without limit binding lets another limit spend slots
         env:
           SPEC: spec/budget.qnt

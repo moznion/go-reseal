@@ -14,16 +14,27 @@
 // slot), and seals only if the state it checked is still the applied one,
 // still allows encryption and still has a lease.
 //
-// A Revision of the store can contradict the earlier ones, as a state that
-// drops a known generation or maps it to another real key does. The Engine does not
-// apply it, stops encryption, and remembers the highest Revision it has
-// seen: only a Revision above that one, without a contradiction, resumes.
+// A Revision of the store can be off the history of the key set, as a state
+// that maps a known generation to another real key is. Such a Revision and
+// any other one contradict each other. The Engine does not apply a Revision
+// that contradicts the applied one, stops encryption, and remembers the
+// highest Revision it has seen: only a Revision above that one, without a
+// contradiction, resumes. The first state an Engine reads has nothing to
+// contradict and is applied as it is: an Engine that starts cannot tell
+// whether it is off the history.
+//
+// The store can also answer with altered content for a Revision, as a
+// second writer of the store or a damaged replica would. Altered content is
+// off the history as well. When the Engine reads the applied Revision with
+// other content than the applied one, it cannot tell which is right: it
+// stops encryption until a higher Revision arrives without a contradiction.
 //
 // The module checks that no value is sealed
 //   - under a state other than the applied one,
 //   - under a state that does not allow encryption,
 //   - LEASE or more after the store was last read for the applied state,
-//   - while a Revision above the applied one is known to contradict it,
+//   - while a Revision above the applied one is known to contradict it, or
+//     after the applied Revision was read with other content,
 // that a contradicting Revision is never applied, and that the applied
 // Revision never goes back.
 //
@@ -46,18 +57,23 @@ module lease {
   // encryption.
   var storeRevision: int
   var writable: int -> bool
-  var contradicts: int -> bool   // the Revision contradicts earlier ones
+  var contradicts: int -> bool   // the Revision is off the history of the key set
   // The refresh in flight.
   var refresh: str        // "none", "sent" or "read"
   var refreshStart: int
   var readRevision: int
+  var readAltered: bool   // the answer carries altered content
   var readAt: int
   // The Engine.
   var applied: int        // applied Revision; 0 before the first refresh
   var leaseUntil: int
   var confirmedAt: int    // when the store was read for the applied state
+  var appliedAltered: bool // the applied state is altered content
   var highest: int        // highest Revision seen, applied or refused
   var conflict: bool      // a contradicting state was seen and not resolved
+  // What the Engine has seen, whatever its conflict flag says.
+  var refusedHighest: bool // the highest Revision seen was refused
+  var tampered: bool       // the applied Revision was read with other content
   // The writer.
   var writer: str         // "idle" or "waiting"
   var checked: int        // Revision the writer checked
@@ -71,6 +87,10 @@ module lease {
 
   action init = all {
     contradicts' = Map(1 -> false),
+    readAltered' = false,
+    appliedAltered' = false,
+    refusedHighest' = false,
+    tampered' = false,
     highest' = 0,
     conflict' = false,
     appliedBad' = false,
@@ -103,10 +123,14 @@ module lease {
     refresh' = refresh,
     refreshStart' = refreshStart,
     readRevision' = readRevision,
+    readAltered' = readAltered,
     readAt' = readAt,
   }
 
   action keepEngine = all {
+    appliedAltered' = appliedAltered,
+    refusedHighest' = refusedHighest,
+    tampered' = tampered,
     applied' = applied,
     leaseUntil' = leaseUntil,
     confirmedAt' = confirmedAt,
@@ -154,16 +178,22 @@ module lease {
     refresh' = "sent",
     refreshStart' = now,
     readRevision' = readRevision,
+    readAltered' = readAltered,
     readAt' = readAt,
     now' = now,
     keepStore, keepEngine, keepWriter, keepFlags,
   }
 
-  // The store is read: the current Revision, or an older one.
+  // The store is read: the current Revision, or an older one, with its
+  // content or with altered content.
   action read = all {
     refresh == "sent",
     nondet revision = oneOf(1.to(storeRevision))
-    readRevision' = revision,
+    nondet altered = oneOf(Set(false, true))
+    all {
+      readRevision' = revision,
+      readAltered' = altered,
+    },
     readAt' = now,
     refresh' = "read",
     refreshStart' = refreshStart,
@@ -175,24 +205,39 @@ module lease {
   action answer = all {
     refresh == "read",
     val until = if (FROM_START) refreshStart + LEASE else now + LEASE
-    val bad = contradicts.get(readRevision)
+    // The answer is the applied state again.
+    val sameContent = readRevision == applied and readAltered == appliedAltered
+    val offRead = contradicts.get(readRevision) or readAltered
+    val offApplied = contradicts.get(applied) or appliedAltered
+    // The answer contradicts the applied state: it is the applied Revision
+    // with other content, or one of the two is off the history. Before the
+    // first state is applied, nothing contradicts.
+    val bad = applied > 0 and not(sameContent) and (readRevision == applied or offRead or offApplied)
     // The floor below which nothing is accepted.
     val floor = if (REMEMBER) highest else applied
     val newer = readRevision > floor
-    val same = readRevision == floor and readRevision == applied and (not(conflict) or not(REMEMBER))
+    val same = readRevision == floor and sameContent and (not(conflict) or not(REMEMBER))
+    // The applied Revision, with other content, and nothing above it.
+    val otherContent = bad and readRevision == applied and readRevision == highest
     val accept = ((newer or same) and not(bad)) or (not(IGNORE_OLDER) and not(bad))
     all {
       applied' = if (accept) readRevision else applied,
+      appliedAltered' = if (accept) readAltered else appliedAltered,
+      refusedHighest' = if (readRevision > highest) bad
+                        else if (accept and readRevision >= highest) false
+                        else refusedHighest,
+      tampered' = if (accept and readRevision > applied) false else (tampered or otherContent),
       leaseUntil' = if (accept) until else leaseUntil,
       confirmedAt' = if (accept) readAt else confirmedAt,
       highest' = if (readRevision > highest) readRevision else highest,
-      conflict' = if (accept) false else (conflict or (bad and readRevision > applied)),
+      conflict' = if (accept) false else (conflict or (bad and readRevision > applied) or otherContent),
       wentBack' = (wentBack or (accept and readRevision < applied)),
       appliedBad' = (appliedBad or (accept and bad)),
     },
     refresh' = "none",
     refreshStart' = refreshStart,
     readRevision' = readRevision,
+    readAltered' = readAltered,
     readAt' = readAt,
     now' = now,
     keepStore, keepWriter,
@@ -208,14 +253,16 @@ module lease {
     refresh' = "none",
     refreshStart' = refreshStart,
     readRevision' = readRevision,
+    readAltered' = readAltered,
     readAt' = readAt,
     now' = now,
     keepStore, keepEngine, keepWriter, keepFlags,
   }
 
-  // A Revision above the applied one is known to contradict it. This is a
-  // fact about what the Engine has seen, independent of its conflict flag.
-  val refusedAbove = highest > applied and contradicts.get(highest)
+  // A Revision above the applied one is known to contradict it, or the
+  // applied Revision was read with other content. These are facts about
+  // what the Engine has seen, independent of its conflict flag.
+  val refusedAbove = (highest > applied and refusedHighest) or tampered
 
   val usable = and {
     applied > 0,

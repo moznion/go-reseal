@@ -572,6 +572,19 @@ or after the lease, that a contradicting state is never applied and stops
 encryption, and that the applied Revision never goes back. Four variants
 that drop one rule each must violate a property.
 
+The Engine is tested against that model (model-based testing):
+`TestEngineFollowsTheLeaseModel` replays runs of the model, which Quint
+writes as traces, on a `managed.Engine` with a store, a clock and a source
+of usage slots under its control, and compares what the Engine holds with
+the state of the model after every step. `go test` replays the traces in
+`managed/testdata/mbt`; CI writes new ones on every run. To write and
+replay your own:
+
+```sh
+spec/mbt-traces.sh /tmp/lease-traces 2000
+RESEAL_MBT_LEASE_DIR=/tmp/lease-traces go test -run TestEngineFollowsTheLeaseModel ./managed/
+```
+
 `quint verify` runs the Apalache model checker and needs Java; `mise.toml`
 pins Java and Node for it. The module `sealWithoutRecheck` omits the deadline
 check after `Consume`. `spec/expect-violation.sh` checks that it violates
