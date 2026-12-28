@@ -68,10 +68,13 @@ type UsageBudgetConfig struct {
 }
 
 const (
-	maxBlockSize  = 1 << 32
-	backoffBase   = 100 * time.Millisecond
-	backoffLimit  = 30 * time.Second
-	backoffShifts = 9 // backoffBase << 9 exceeds backoffLimit
+	maxBlockSize = 1 << 32
+	// maxEncryptions is the limit of AES-GCM with random nonces for one
+	// key. No real key has a higher one.
+	maxEncryptions = 1 << 32
+	backoffBase    = 100 * time.Millisecond
+	backoffLimit   = 30 * time.Second
+	backoffShifts  = 9 // backoffBase << 9 exceeds backoffLimit
 )
 
 // UsageBudget hands out usage slots of real keys within one process. Its
@@ -129,6 +132,11 @@ func newUsageBudget(cfg UsageBudgetConfig, now func() time.Time) (*UsageBudget, 
 // that the allocator refuses starts the back-off like any other failure, so
 // a caller with a wrong limit can delay the first grant of the key.
 //
+// A limit above 2^32 is refused, and so is a block that would bring the
+// slots this process received for the key above its limit: the allocator
+// keeps the total over all processes, but a broken one does not get past
+// the limit through this budget.
+//
 // It returns ErrUsageUnavailable when no slot can be granted, ErrClosed after
 // Close, and the context's error when ctx ends while waiting. The errors
 // never contain what the allocator reported. A slot that was taken is never
@@ -136,6 +144,9 @@ func newUsageBudget(cfg UsageBudgetConfig, now func() time.Time) (*UsageBudget, 
 func (u *UsageBudget) Consume(ctx context.Context, req reseal.UsageRequest) error {
 	if req.KeyID == "" || req.MaxEncryptions == 0 {
 		return fmt.Errorf("%w: request without a key ID or a limit", ErrUsageUnavailable)
+	}
+	if req.MaxEncryptions > maxEncryptions {
+		return fmt.Errorf("%w: the declared limit exceeds 2^32", ErrUsageUnavailable)
 	}
 	b, err := u.budget(req.KeyID)
 	if err != nil {
@@ -298,6 +309,7 @@ type keyBudget struct {
 	retiredSignal chan struct{}
 
 	mu       sync.Mutex
+	granted  uint64        // every slot this process received for the key
 	inflight chan struct{} // non-nil while a request runs; closed when it ends
 	lastErr  error         // outcome of the last finished request
 	failures int
@@ -373,9 +385,26 @@ func (b *keyBudget) refill(size, limit uint64, background bool) (<-chan struct{}
 // request asks the allocator for one block and adds what was confirmed.
 func (b *keyBudget) request(size, limit uint64, done chan struct{}) {
 	defer b.owner.wg.Done()
-	granted, ok := b.allocate(size, limit)
+	var (
+		granted uint64
+		ok      bool
+	)
+	// Deferred, so that an allocator that ends the goroutine
+	// (runtime.Goexit) still ends the request: callers would otherwise
+	// wait for it until their contexts end, and no other would start.
+	defer func() { b.settle(granted, ok, limit, done) }()
+	granted, ok = b.allocate(size, limit)
+}
 
+// settle records the outcome of one request and releases who waits for it.
+func (b *keyBudget) settle(granted uint64, ok bool, limit uint64, done chan struct{}) {
 	b.mu.Lock()
+	// The allocator answers for the total over all processes. This
+	// process still refuses what cannot be right from where it stands:
+	// blocks that add up to more than the key's limit.
+	if ok && granted > limit-min(b.granted, limit) {
+		ok = false
+	}
 	switch {
 	case b.retired:
 		// Retired while the request ran: the block is discarded.
@@ -391,6 +420,7 @@ func (b *keyBudget) request(size, limit uint64, done chan struct{}) {
 		// The allocator accepted limit: bind the key to it before the
 		// slots become visible.
 		b.limit.Store(limit)
+		b.granted += granted
 		b.remaining.Add(int64(granted))
 	}
 	b.inflight = nil
