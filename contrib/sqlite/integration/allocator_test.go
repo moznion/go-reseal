@@ -146,6 +146,12 @@ func TestLimitIsSharedByConcurrentConnections(t *testing.T) {
 	notGranted(t, "after exhaustion", n, err)
 }
 
+// busy reports whether err is SQLite's answer to a file that stayed locked
+// for longer than the busy timeout.
+func busy(err error) bool {
+	return strings.Contains(err.Error(), "SQLITE_BUSY") || strings.Contains(err.Error(), "database is locked")
+}
+
 // Three pools on the same file, as three processes of one host have, each
 // with an Allocator of its own, allocate until the key is exhausted. The
 // grants add up to the limit exactly.
@@ -168,6 +174,12 @@ func TestProcessesShareOneFile(t *testing.T) {
 				defer wg.Done()
 				for {
 					n, err := a.Allocate(ctx, "k", limit, uint64((p*4+w)%7+1))
+					if err != nil && busy(err) {
+						// The file stayed locked for longer than the
+						// busy timeout. That is an error of the one
+						// request; like managed.UsageBudget, ask again.
+						continue
+					}
 					if err != nil {
 						if !errors.Is(err, sqlite.ErrNotGranted) {
 							t.Errorf("unexpected error: %v", err)
