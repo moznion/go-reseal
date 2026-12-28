@@ -80,6 +80,15 @@
 // out, a connection that broke and a commit whose outcome is unknown are all
 // reported as errors; managed.UsageBudget asks again with a new request
 // after its back-off.
+//
+// # Wrapped keys
+//
+// [WrappedKeyStore] keeps the wrapped form of real keys in the table of
+// [WrappedKeySchema]: what a key management service returned when it
+// encrypted a real key, as contrib/awskms uses it. It is optional, and one
+// place to keep wrapped keys among others: its Load has the signature such
+// a provider of real keys reads wrapped keys with. The table refuses to
+// delete a wrapped key, because it is the only copy of the real key.
 package mysql
 
 import (
