@@ -48,6 +48,11 @@
 // read, and commits. Set a busy timeout in the connection settings; without
 // one a request fails at once while another process writes.
 //
+// The connection must keep its journal on disk: the Allocator grants
+// nothing unless journal_mode is DELETE, TRUNCATE, PERSIST or WAL. With OFF
+// a commit is not atomic, and with MEMORY a crash in the middle of a commit
+// can corrupt the file.
+//
 // The Allocator does not repeat a failed transaction. A busy database and a
 // commit whose outcome is unknown are reported as errors; managed.UsageBudget
 // asks again with a new request after its back-off.
@@ -301,6 +306,17 @@ func (a *Allocator) Allocate(ctx context.Context, keyID string, maxEncryptions, 
 	}
 	if synchronous < 2 {
 		return 0, errors.New("reseal/sqlite: the connection does not write commits through to disk")
+	}
+	// Without a journal on disk a commit is not atomic, and a crash in
+	// the middle of one can leave the record corrupt.
+	var journal string
+	if err := conn.QueryRowContext(ctx, "PRAGMA main.journal_mode").Scan(&journal); err != nil {
+		return 0, fmt.Errorf("reseal/sqlite: read journal_mode: %w", err)
+	}
+	switch strings.ToLower(journal) {
+	case "delete", "truncate", "persist", "wal":
+	default:
+		return 0, errors.New("reseal/sqlite: the connection keeps no journal on disk: journal_mode must be DELETE, TRUNCATE, PERSIST or WAL")
 	}
 
 	// The transaction is the connection's, so BEGIN, the statements and
