@@ -1,6 +1,6 @@
 module github.com/moznion/go-reseal/contrib/awskms
 
-go 1.25
+go 1.26
 
 require (
 	github.com/aws/aws-sdk-go-v2 v1.51.2

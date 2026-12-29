@@ -4,7 +4,7 @@
 // version of either module.
 module github.com/moznion/go-reseal/contrib/mysql/integration
 
-go 1.25.0
+go 1.26.0
 
 require (
 	github.com/go-sql-driver/mysql v1.11.0

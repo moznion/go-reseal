@@ -21,8 +21,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 1.24 is the minimum version declared in go.mod.
-        go: ["1.24.x", "stable"]
+        # 1.26 is the minimum version declared in go.mod.
+        go: ["1.26.x", "stable"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -98,9 +98,9 @@ jobs:
       - name: Tests with the race detector
         run: go test -count=1 -race ./...
       # The module declares the Go version of the reseal module.
-      - name: Tests with Go 1.25
+      - name: Tests with Go 1.26
         env:
-          GOTOOLCHAIN: go1.25.0
+          GOTOOLCHAIN: go1.26.0
         run: go test -count=1 ./...
       - name: go.mod is tidy
         run: |

@@ -2,7 +2,7 @@
 
 `reseal` encrypts byte strings per purpose and keeps old values readable
 across key rotations. It converts one value at a time and is independent of
-where the value is stored: database columns, caches, queues or files. The core depends only on the Go standard library (Go 1.24 or later).
+where the value is stored: database columns, caches, queues or files. The core depends only on the Go standard library (Go 1.26 or later).
 
 > **Status: before the first release.** No version is tagged and the API
 > can still change. The design and the code have not been reviewed by
@@ -243,8 +243,7 @@ the key is enabled for writing, with the same limit the ledger declares. Each
 allocation runs in a short transaction of its own and counts only after its
 commit succeeded.
 
-- The module requires Go 1.25 or later; the core and `managed` require
-  Go 1.24.
+- The module requires Go 1.26 or later, as the core and `managed` do.
 - Triggers refuse to lower `allocated`, to change the key ID of a row, to
   delete a row and to truncate the table: a record that goes back hands out
   slots twice. They guard against mistakes, not against a role that may

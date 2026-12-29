@@ -81,7 +81,7 @@ Core は ID の業務上の正しさを判断できない。信頼するアプ�
 
 #### v1 のバイト仕様
 
-Core は Go 1.24 以上を対象とし、方式 0x01 の生成と復号を一元管理する。32 バイトの鍵で aes.NewCipher を呼び、cipher.NewGCMWithRandomNonce に渡す。Seal/Open の nonce 引数は空。Seal が返す nonce 付き出力をそのままヘッダーに続ける。未知の形式・方式・世代 0・長さ不正は拒否する。
+Core は Go 1.26 以上を対象とし、方式 0x01 の生成と復号を一元管理する。32 バイトの鍵で aes.NewCipher を呼び、cipher.NewGCMWithRandomNonce に渡す。Seal/Open の nonce 引数は空。Seal が返す nonce 付き出力をそのままヘッダーに続ける。未知の形式・方式・世代 0・長さ不正は拒否する。
 
 AAD は次の順に連結する。固定の ASCII 文字列 reseal/v1、Scope.ID の UTF-8 バイト長（uint16 BE）、Scope.ID、鍵集合名の同形式の長さ、鍵集合名、格納する 6 バイトのヘッダー。ID と名前は各 1〜65535 バイト、UTF-8 の完全一致、終端 NUL なし、暗黙の正規化なし。不正な UTF-8 を含む ID と名前は拒否する。実鍵 ID は AAD に含めない。ヘッダー以外は信頼済み設定から組み立てる。保存先の名前だけの変更は同じ ID を保てるが、ID・鍵集合名の変更は旧設定で読み新設定で再暗号化する。
 
