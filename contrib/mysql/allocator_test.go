@@ -45,8 +45,10 @@ func openDB(t *testing.T) *sql.DB {
 	})
 	t.Setenv("RESEAL_TEST_DATABASE", name)
 	db := connect(t, nil)
-	if _, err := db.Exec(mysql.Schema); err != nil {
-		t.Fatal(err)
+	for _, statement := range mysql.Schema {
+		if _, err := db.Exec(statement); err != nil {
+			t.Fatal(err)
+		}
 	}
 	return db
 }
@@ -531,5 +533,77 @@ func TestRandomRequestsMatchTheModel(t *testing.T) {
 				t.Fatalf("seed %d, step %d: %q recorded %d, model %d of %d", seed, step, id, got, m.allocated, m.limit)
 			}
 		}
+	}
+}
+
+// The triggers refuse every statement that would let the record of a real
+// key go back, and leave the statements of the Allocator and the
+// administrator alone.
+func TestRecordNeverGoesBack(t *testing.T) {
+	db := openDB(t)
+	a := newAllocator(t, db)
+	addKey(t, db, "k", 10)
+	if n, err := a.Allocate(context.Background(), "k", 10, 7); err != nil || n != 7 {
+		t.Fatalf("got %d, %v", n, err)
+	}
+	for name, stmt := range map[string]string{
+		"lower allocated":      "UPDATE encryption_key_usage SET allocated = 0 WHERE key_id = 'k'",
+		"lower by one":         "UPDATE encryption_key_usage SET allocated = allocated - 1 WHERE key_id = 'k'",
+		"rename":               "UPDATE encryption_key_usage SET key_id = 'k2' WHERE key_id = 'k'",
+		"delete":               "DELETE FROM encryption_key_usage WHERE key_id = 'k'",
+		"delete all":           "DELETE FROM encryption_key_usage",
+		"replace":              "REPLACE INTO encryption_key_usage (key_id, max_encryptions) VALUES ('k', 10)",
+		"upsert":               "INSERT INTO encryption_key_usage (key_id, max_encryptions) VALUES ('k', 10) ON DUPLICATE KEY UPDATE allocated = 0",
+		"limit below the used": "UPDATE encryption_key_usage SET max_encryptions = 6 WHERE key_id = 'k'",
+	} {
+		if _, err := db.Exec(stmt); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	if got := allocated(t, db, "k"); got != 7 {
+		t.Fatalf("recorded %d, want 7", got)
+	}
+	// What the administrator and the Allocator do still works.
+	for _, stmt := range []string{
+		"UPDATE encryption_key_usage SET enabled = 0 WHERE key_id = 'k'",
+		"UPDATE encryption_key_usage SET enabled = 1 WHERE key_id = 'k'",
+		"UPDATE encryption_key_usage SET allocated = 8 WHERE key_id = 'k'",
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+	if n, err := a.Allocate(context.Background(), "k", 10, 7); err != nil || n != 2 {
+		t.Fatalf("got %d, %v, want the 2 that are left", n, err)
+	}
+}
+
+// A read-only server, as a replica is configured, records nothing: its
+// record can be behind the source's.
+func TestReadOnlyServerGrantsNothing(t *testing.T) {
+	db := openDB(t)
+	a := newAllocator(t, db)
+	addKey(t, db, "k", 10)
+	for _, variable := range []string{"read_only", "super_read_only"} {
+		if _, err := db.Exec("SET GLOBAL " + variable + " = ON"); err != nil {
+			t.Fatal(err)
+		}
+		n, err := a.Allocate(context.Background(), "k", 10, 5)
+		// OFF for super_read_only leaves read_only on; clear both.
+		for _, clear := range []string{"super_read_only", "read_only"} {
+			if _, err := db.Exec("SET GLOBAL " + clear + " = OFF"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// With super_read_only the server itself refuses the locking read.
+		if n != 0 || err == nil || (variable == "read_only" && !errors.Is(err, mysql.ErrNotPrimary)) {
+			t.Fatalf("%s: got %d, %v, want ErrNotPrimary", variable, n, err)
+		}
+	}
+	if got := allocated(t, db, "k"); got != 0 {
+		t.Fatalf("recorded %d, want 0", got)
+	}
+	if n, err := a.Allocate(context.Background(), "k", 10, 5); err != nil || n != 5 {
+		t.Fatalf("got %d, %v", n, err)
 	}
 }

@@ -24,7 +24,9 @@
 --
 -- The triggers guard against mistakes, not against the tables' owner.
 -- TRUNCATE fires no trigger: give the administrator's account no DROP
--- privilege on encryption_key_versions, and the writers SELECT only.
+-- privilege on either table, and the writers SELECT only. The foreign key
+-- protects encryption_key_sets from TRUNCATE only while foreign_key_checks
+-- is on.
 --
 -- The file holds one statement per section; the sections are divided by
 -- lines that hold "-- statement" only.

@@ -73,9 +73,10 @@ type KeyStore struct {
 
 var _ managed.KeyMetadataStore = (*KeyStore)(nil)
 
-// NewKeyStore returns a KeyStore that reads through db. db must connect to
-// the source server with autocommit on and an isolation level of READ
-// COMMITTED or above, and every connection must use the
+// NewKeyStore returns a KeyStore that reads through db. db must be a pool
+// that is used for nothing else and connect to the source server with
+// autocommit on and an isolation level of READ COMMITTED or above, and
+// every connection must use the
 // default database that holds the tables the administrator maintains; see
 // the package documentation.
 func NewKeyStore(db *sql.DB) (*KeyStore, error) {
@@ -86,7 +87,9 @@ func NewKeyStore(db *sql.DB) (*KeyStore, error) {
 }
 
 // Load returns the current state of the named key sets, read with one
-// statement outside any transaction. A key set that has no row, or whose
+// statement in a read-only READ COMMITTED transaction of its own: whatever
+// was left on the connection, the statement reads a new snapshot of
+// committed data. A key set that has no row, or whose
 // rows hold values outside the ranges of [KeySetSchema], is left out. Load
 // fails with [ErrNotPrimary] when the server is read-only, with
 // [ErrNoAutocommit] when the connection does not autocommit, with
@@ -106,7 +109,14 @@ func (s *KeyStore) Load(ctx context.Context, keyNames []string) ([]managed.KeySe
 		args[i] = []byte(name)
 	}
 	query := fmt.Sprintf(loadKeySets, strings.TrimSuffix(strings.Repeat("?, ", len(args)), ", "))
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	// The level is set for this transaction, and the server refuses to
+	// set it while the connection has a transaction open.
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted, ReadOnly: true})
+	if err != nil {
+		return nil, fmt.Errorf("reseal/mysql: load key sets: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("reseal/mysql: load key sets: %w", err)
 	}

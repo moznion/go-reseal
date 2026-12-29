@@ -31,6 +31,7 @@ type ledgerDriver struct {
 	allocated int64
 	enabled   int64
 	missing   bool
+	readOnly  int64 // what the server reports about itself
 	selects   int
 	updates   int
 	commits   int
@@ -76,7 +77,7 @@ func (c *ledgerConn) QueryContext(_ context.Context, query string, args []driver
 	if c.d.missing {
 		return &ledgerRows{}, nil
 	}
-	return &ledgerRows{values: [][]driver.Value{{c.d.allocated, c.d.limit, c.d.enabled}}}, nil
+	return &ledgerRows{values: [][]driver.Value{{c.d.allocated, c.d.limit, c.d.enabled, c.d.readOnly}}}, nil
 }
 
 func (c *ledgerConn) ExecContext(_ context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
@@ -135,8 +136,10 @@ func (r ledgerResult) RowsAffected() (int64, error) {
 
 type ledgerRows struct{ values [][]driver.Value }
 
-func (r *ledgerRows) Columns() []string { return []string{"allocated", "max_encryptions", "enabled"} }
-func (r *ledgerRows) Close() error      { return nil }
+func (r *ledgerRows) Columns() []string {
+	return []string{"allocated", "max_encryptions", "enabled", "read_only"}
+}
+func (r *ledgerRows) Close() error { return nil }
 func (r *ledgerRows) Next(dest []driver.Value) error {
 	if len(r.values) == 0 {
 		return io.EOF
@@ -242,6 +245,18 @@ func TestFailuresRollBack(t *testing.T) {
 
 // A record that the table's constraints rule out is an error, and nothing is
 // added to it.
+// A server that reports itself read-only gets no update.
+func TestReadOnlyServerIsRefused(t *testing.T) {
+	d := &ledgerDriver{limit: 100, enabled: 1, readOnly: 1}
+	n, err := ledgerAllocator(t, d).Allocate(context.Background(), "k", 100, 10)
+	if n != 0 || !errors.Is(err, mysql.ErrNotPrimary) {
+		t.Fatalf("got %d, %v, want ErrNotPrimary", n, err)
+	}
+	if d.updates != 0 || d.commits != 0 || d.rollbacks != 1 || d.allocated != 0 {
+		t.Fatalf("%d updates, %d commits, %d rollbacks, recorded %d", d.updates, d.commits, d.rollbacks, d.allocated)
+	}
+}
+
 func TestRecordOutOfRangeIsAnError(t *testing.T) {
 	for name, d := range map[string]*ledgerDriver{
 		"limit 0":                {limit: 0, enabled: 1},

@@ -662,11 +662,12 @@ func TestReadUncommittedIsRefusedOnMySQL(t *testing.T) {
 
 // fakeDB answers every query with rows, or fails with err.
 type fakeDB struct {
-	rows    [][]driver.Value
-	err     error
-	rowsErr error
-	queries atomic.Int64
-	last    atomic.Value // the last query's text and arguments
+	rows              [][]driver.Value
+	err               error
+	rowsErr           error
+	queries           atomic.Int64
+	begins, rollbacks atomic.Int64
+	last              atomic.Value // the last query's text and arguments
 }
 
 type query struct {
@@ -682,7 +683,24 @@ type fakeConn struct{ db *fakeDB }
 func (c *fakeConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("not supported") }
 func (c *fakeConn) Close() error                        { return nil }
 func (c *fakeConn) Begin() (driver.Tx, error) {
-	return nil, errors.New("the store must not open a transaction")
+	return nil, errors.New("the store must name the isolation level of its transaction")
+}
+
+// The store reads in a read-only READ COMMITTED transaction of its own.
+func (c *fakeConn) BeginTx(_ context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	if sql.IsolationLevel(opts.Isolation) != sql.LevelReadCommitted || !opts.ReadOnly {
+		return nil, errors.New("unexpected transaction options")
+	}
+	c.db.begins.Add(1)
+	return fakeTx{c.db}, nil
+}
+
+type fakeTx struct{ db *fakeDB }
+
+func (fakeTx) Commit() error { return errors.New("the store must not commit") }
+func (t fakeTx) Rollback() error {
+	t.db.rollbacks.Add(1)
+	return nil
 }
 func (c *fakeConn) QueryContext(_ context.Context, text string, args []driver.NamedValue) (driver.Rows, error) {
 	c.db.queries.Add(1)
@@ -848,5 +866,58 @@ func TestDriverErrors(t *testing.T) {
 		if name != "bad type" && !errors.Is(err, cause) {
 			t.Errorf("%s: the cause is lost: %v", name, err)
 		}
+	}
+}
+
+// The store's pool was used for something else, and the connection came
+// back with an isolation level for its next transaction only, which the
+// session's setting does not show. The store names the level of its own
+// transaction, so its read does not see the administrator's open switch.
+func TestPendingIsolationLevelDoesNotReachTheRead(t *testing.T) {
+	db := openKeyDB(t)
+	exec(t, db, addSet, "pii")
+	exec(t, db, addVersion, "pii", 1, "k1", true, true, expiry, 10)
+	exec(t, db, addVersion, "pii", 2, "k2", false, true, expiry, 10)
+	committed := one(t, newKeyStore(t, db), "pii")
+
+	shared := connect(t, nil)
+	shared.SetMaxOpenConns(1)
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, q := range []string{
+		"UPDATE encryption_key_versions SET can_encrypt = 0 WHERE key_name = 'pii' AND version = 1",
+		"UPDATE encryption_key_versions SET can_encrypt = 1 WHERE key_name = 'pii' AND version = 2",
+	} {
+		if _, err := tx.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(t, shared, "SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED")
+	states, err := newKeyStore(t, shared).Load(context.Background(), []string{"pii"})
+	if err != nil || !sameStates(states, []managed.KeySetState{committed}) {
+		t.Fatalf("got %+v, %v, want the committed state %+v", states, err, committed)
+	}
+}
+
+// A transaction that somebody left open on a connection of the store's pool
+// has a snapshot of its own. The store does not read from it: the Load on
+// that connection fails.
+func TestOpenTransactionOnTheConnectionFailsTheLoad(t *testing.T) {
+	db := openKeyDB(t)
+	exec(t, db, addSet, "pii")
+	exec(t, db, addVersion, "pii", 1, "k1", true, true, expiry, 10)
+
+	shared := connect(t, nil)
+	shared.SetMaxOpenConns(1)
+	exec(t, shared, "START TRANSACTION WITH CONSISTENT SNAPSHOT")
+	exec(t, db, "UPDATE encryption_key_versions SET can_decrypt = 0, can_encrypt = 0 WHERE key_name = 'pii' AND version = 1")
+	current := one(t, newKeyStore(t, db), "pii")
+
+	states, err := newKeyStore(t, shared).Load(context.Background(), []string{"pii"})
+	if err == nil && !sameStates(states, []managed.KeySetState{current}) {
+		t.Fatalf("read the old snapshot: %+v, want %+v or an error", states, current)
 	}
 }

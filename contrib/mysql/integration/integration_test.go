@@ -156,7 +156,7 @@ func openDB(t *testing.T) *sql.DB {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	for _, statement := range append([]string{mysql.Schema}, mysql.KeySetSchema...) {
+	for _, statement := range append(append([]string{}, mysql.Schema...), mysql.KeySetSchema...) {
 		if _, err := db.Exec(statement); err != nil {
 			t.Fatal(err)
 		}

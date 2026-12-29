@@ -14,9 +14,19 @@
 //
 // The table must be an InnoDB table on a server that enforces CHECK
 // constraints (MySQL 8.0.16 or later). Connect the Allocator to the source
-// server, never to a replica. A commit must be on disk before the server
-// acknowledges it (innodb_flush_log_at_trx_commit = 1 and sync_binlog = 1):
-// otherwise a crash loses allocations whose slots were already handed out.
+// server, never to a replica: it refuses a server that reports read_only,
+// super_read_only or innodb_read_only with [ErrNotPrimary], and a writable
+// replica cannot be told from the source. A commit must be on disk before
+// the server acknowledges it (innodb_flush_log_at_trx_commit = 1 and
+// sync_binlog = 1): otherwise a crash loses allocations whose slots were
+// already handed out.
+//
+// A COMMIT that was sent does not end with the request's context: the
+// driver waits for the server's answer. Set a read timeout in the
+// connection settings (readTimeout in the DSN of go-sql-driver/mysql), so
+// that a server that stops answering does not hold the request, and
+// managed.UsageBudget's Close with it, for as long as the connection
+// lives.
 //
 // # Strict SQL mode
 //
@@ -35,9 +45,12 @@
 //
 // # Trust boundary
 //
-// The Allocator runs UPDATE on the table directly, so its database account
-// can also lower allocated within the table's constraints. The table has no
-// protection against its own writers. Run the Allocator only in a component
+// The Allocator runs UPDATE on the table directly. The triggers of [Schema]
+// refuse the statements that would hand out slots a second time by mistake:
+// lowering allocated, changing the key ID of a row and deleting a row, also
+// with REPLACE. TRUNCATE fires no trigger: give no account the DROP
+// privilege on the table. The triggers do not stop an account that may drop
+// them, or that raises allocated to block a key. Run the Allocator only in a component
 // that is trusted with the usage record — the process that holds the keys, or
 // an allocation service — and give no other account write access to the
 // table. A pool of its own does not separate privileges; it only keeps a
@@ -52,11 +65,15 @@
 // and a managed.Engine reads it at start and with every refresh.
 //
 // The KeyStore only reads. Give its account SELECT on the two tables and
-// nothing else. It reads with one statement and relies on autocommit, so
-// that no read reuses the snapshot of an earlier one; a connection without
-// autocommit is refused with [ErrNoAutocommit]. A connection with the
-// isolation level READ UNCOMMITTED would read a switch the administrator
-// has not committed; it is refused with [ErrReadUncommitted]. Connect it to
+// nothing else, and a pool that is used for nothing else. It reads with one
+// statement in a read-only READ COMMITTED transaction of its own, so that
+// the read neither reuses the snapshot of a transaction somebody left open
+// on the connection nor runs at an isolation level somebody set for the
+// next transaction; a connection that has a transaction open fails the
+// Load. A connection without autocommit is refused with [ErrNoAutocommit],
+// and one whose isolation level is READ UNCOMMITTED, which would read a
+// switch the administrator has not committed, with [ErrReadUncommitted]:
+// such settings show that the pool is not the KeyStore's own. Connect it to
 // the source server: an answer from a replica can be behind. It refuses a
 // server that reports read_only, super_read_only or innodb_read_only with
 // [ErrNotPrimary]; run every replica with read_only on, because a writable
@@ -68,8 +85,9 @@
 // The triggers of [KeySetSchema] increase a key set's revision with every
 // change and refuse to change the real key of a generation, to delete a
 // generation or a key set, and to lower a revision. TRUNCATE fires no
-// trigger: give the administrator's account no DROP privilege on the
-// generations' table. A restore of the database to an older state lowers
+// trigger: give the administrator's account no DROP privilege on either
+// table. The foreign key protects the key sets' table from TRUNCATE only
+// while foreign_key_checks is on. A restore of the database to an older state lowers
 // revisions all the same; after one, give every key set a revision above
 // the highest one the writers have seen before they refresh again. If the
 // restore also set back the usage record, raising revisions does not
@@ -110,12 +128,14 @@ import (
 	"math"
 )
 
-// Schema is the DDL of the table the Allocator uses, one statement. Run it
-// once when the database is set up; the Allocator never creates or alters
-// the table.
-//
 //go:embed schema.sql
-var Schema string
+var schema string
+
+// Schema is the DDL of the table the Allocator uses, with the triggers that
+// keep its record from going back: one statement per element, to be run in
+// order, once, when the database is set up. The Allocator never creates or
+// alters the table.
+var Schema = statements(schema)
 
 // Error classes of this package, for use with [errors.Is].
 var (
@@ -138,9 +158,11 @@ const (
 
 // lockRow locks the row of the key by its primary key and reads the record.
 // The grant is computed from what this statement read, and holds because
-// the lock is kept until the commit.
+// the lock is kept until the commit. The last column tells whether the
+// server that answers is read-only, as a replica is.
 const lockRow = `
-SELECT allocated, max_encryptions, enabled
+SELECT allocated, max_encryptions, enabled,
+       (@@global.read_only OR @@global.super_read_only OR @@global.innodb_read_only)
 FROM encryption_key_usage
 WHERE key_id = ?
 FOR UPDATE`
@@ -181,8 +203,9 @@ func NewAllocator(db *sql.DB) (*Allocator, error) {
 // then lost.
 //
 // It returns ErrNotGranted when the key is unknown, disabled or exhausted, or
-// when the limits differ. Other errors wrap the driver's error and can
-// contain connection or SQL details.
+// when the limits differ, and [ErrNotPrimary] when the server is read-only.
+// Other errors wrap the driver's error and can contain connection or SQL
+// details.
 func (a *Allocator) Allocate(ctx context.Context, keyID string, maxEncryptions, size uint64) (uint64, error) {
 	if keyID == "" || len(keyID) > maxKeyID {
 		return 0, fmt.Errorf("%w: key ID must be 1 to %d bytes", ErrInvalidArgument, maxKeyID)
@@ -204,12 +227,17 @@ func (a *Allocator) Allocate(ctx context.Context, keyID string, maxEncryptions, 
 	// After a successful Commit this is a no-op.
 	defer func() { _ = tx.Rollback() }()
 
-	var allocated, limit, enabled int64
-	switch err := tx.QueryRowContext(ctx, lockRow, id).Scan(&allocated, &limit, &enabled); {
+	var allocated, limit, enabled, readOnly int64
+	switch err := tx.QueryRowContext(ctx, lockRow, id).Scan(&allocated, &limit, &enabled, &readOnly); {
 	case errors.Is(err, sql.ErrNoRows):
 		return 0, fmt.Errorf("%w: key is unknown", ErrNotGranted)
 	case err != nil:
 		return 0, fmt.Errorf("reseal/mysql: lock: %w", err)
+	}
+	// A replica's record can be behind the source's, and what is written
+	// to it does not reach the other writers.
+	if readOnly != 0 {
+		return 0, ErrNotPrimary
 	}
 	if limit < 1 || limit > maxLimit || allocated < 0 || allocated > limit || (enabled != 0 && enabled != 1) {
 		return 0, errors.New("reseal/mysql: the usage record of the key is out of range")
