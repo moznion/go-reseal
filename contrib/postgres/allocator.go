@@ -37,7 +37,8 @@
 // the setting. The Allocator and the KeyStore therefore use a table only
 // when it is a permanent one: a temporary table of the same name on their
 // connection, or an unlogged table, which a crash empties, is answered like
-// a table without rows. Use pools that run no other statements, and revoke
+// a table without rows. The WrappedKeyStore fails with [ErrNotPermanent]
+// for such a table. Use pools that run no other statements, and revoke
 // TEMPORARY on the database from their roles.
 //
 // # Notifications

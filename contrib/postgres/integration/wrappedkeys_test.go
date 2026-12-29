@@ -281,3 +281,49 @@ func (p pinned) Driver() driver.Driver { return nil }
 type unclosed struct{ driver.Conn }
 
 func (unclosed) Close() error { return nil }
+
+// A temporary table of the same name comes before every schema of the
+// search_path and ends with its session; a crash empties an unlogged table.
+// The store neither reads a wrapped key from such a table nor stores the
+// only copy of a real key there.
+func TestWrappedKeysNeedAPermanentTable(t *testing.T) {
+	ctx := context.Background()
+	db, s := openWrappedKeys(t)
+	db.SetMaxOpenConns(1) // the temporary table belongs to this connection
+	if err := s.Add(ctx, "k1", []byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	refused := func(why string) {
+		t.Helper()
+		if got, err := s.Load(ctx, "k1"); !errors.Is(err, postgres.ErrNotPermanent) || got != nil {
+			t.Fatalf("%s: Load returned %x, %v", why, got, err)
+		}
+		if err := s.Add(ctx, "k2", []byte{2}); !errors.Is(err, postgres.ErrNotPermanent) {
+			t.Fatalf("%s: Add returned %v", why, err)
+		}
+		if err := s.Replace(ctx, "k1", []byte{1}, []byte{3}); !errors.Is(err, postgres.ErrNotPermanent) {
+			t.Fatalf("%s: Replace returned %v", why, err)
+		}
+	}
+	if _, err := db.Exec("CREATE TEMPORARY TABLE encryption_wrapped_keys (LIKE encryption_wrapped_keys INCLUDING DEFAULTS)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("INSERT INTO encryption_wrapped_keys (key_id, wrapping, wrapped_key) VALUES ('k1', 1, '\\x09')"); err != nil {
+		t.Fatal(err)
+	}
+	refused("a temporary table")
+	var rows int
+	if err := db.QueryRow("SELECT count(*) FROM pg_temp.encryption_wrapped_keys").Scan(&rows); err != nil || rows != 1 {
+		t.Fatalf("%d rows in the temporary table, %v: a wrapped key was stored there", rows, err)
+	}
+	if _, err := db.Exec("DROP TABLE pg_temp.encryption_wrapped_keys"); err != nil {
+		t.Fatal(err)
+	}
+	wrappedKeyIs(t, s, "k1", []byte{1})
+	noWrappedKey(t, s, "k2")
+
+	if _, err := db.Exec("ALTER TABLE encryption_wrapped_keys SET UNLOGGED"); err != nil {
+		t.Fatal(err)
+	}
+	refused("an unlogged table")
+}

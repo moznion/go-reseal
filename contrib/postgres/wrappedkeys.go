@@ -25,6 +25,12 @@ var (
 	// ErrWrappedKeyExists reports that a wrapped key is stored for the
 	// real key ID already. Add never replaces it.
 	ErrWrappedKeyExists = errors.New("reseal/postgres: the real key ID has a wrapped key")
+	// ErrNotPermanent reports that the connection resolves the table to a
+	// temporary or an unlogged one. A temporary table comes before every
+	// schema of the search_path and ends with its session, and a crash
+	// empties an unlogged table: a wrapped key stored there, the only copy
+	// of its real key, would be lost.
+	ErrNotPermanent = errors.New("reseal/postgres: the wrapped key table is not a permanent table")
 	// ErrWrappedKeyChanged reports that the newest wrapped key is not the
 	// one Replace was told to replace, or that none is stored.
 	ErrWrappedKeyChanged = errors.New("reseal/postgres: the stored wrapped key is another one")
@@ -63,19 +69,28 @@ func NewWrappedKeyStore(db *sql.DB) (*WrappedKeyStore, error) {
 }
 
 // Load returns the newest wrapped key of a real key ID. It fails with
-// [ErrNoWrappedKey] when none is stored and with [ErrInvalidArgument] for
-// an ID the table cannot hold; other errors wrap the driver's error.
+// [ErrNoWrappedKey] when none is stored, with [ErrNotPermanent] when the
+// table is not a permanent one and with [ErrInvalidArgument] for an ID the
+// table cannot hold; other errors wrap the driver's error.
 func (s *WrappedKeyStore) Load(ctx context.Context, keyID string) ([]byte, error) {
 	if err := checkWrappedKeyID(keyID); err != nil {
 		return nil, err
 	}
-	var wrapped []byte
-	err := s.db.QueryRowContext(ctx, "SELECT wrapped_key FROM encryption_wrapped_keys WHERE key_id = $1 ORDER BY wrapping DESC LIMIT 1", keyID).Scan(&wrapped)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrNoWrappedKey
-	}
+	// One row in every case: whether the table is permanent, and the
+	// newest wrapped key or NULL.
+	var (
+		permanent sql.NullBool
+		wrapped   []byte
+	)
+	err := s.db.QueryRowContext(ctx, "SELECT "+permanentWrappedKeys+", (SELECT wrapped_key FROM encryption_wrapped_keys WHERE key_id = $1 ORDER BY wrapping DESC LIMIT 1)", keyID).Scan(&permanent, &wrapped)
 	if err != nil {
 		return nil, fmt.Errorf("reseal/postgres: load a wrapped key: %w", err)
+	}
+	if !permanent.Bool {
+		return nil, ErrNotPermanent
+	}
+	if len(wrapped) == 0 {
+		return nil, ErrNoWrappedKey
 	}
 	return wrapped, nil
 }
@@ -119,10 +134,16 @@ func (s *WrappedKeyStore) Replace(ctx context.Context, keyID string, old, replac
 	return s.insert(ctx, "replace a wrapped key", ErrWrappedKeyChanged, "INSERT INTO encryption_wrapped_keys (key_id, wrapping, wrapped_key) SELECT l.key_id, l.wrapping + 1, $3 FROM encryption_wrapped_keys AS l WHERE l.key_id = $1 AND l.wrapped_key = $2 AND NOT EXISTS (SELECT 1 FROM encryption_wrapped_keys AS n WHERE n.key_id = l.key_id AND n.wrapping > l.wrapping) ON CONFLICT DO NOTHING", keyID, old, replacement)
 }
 
+// permanentWrappedKeys is an expression that tells whether the name of the
+// table resolves to a permanent table on the connection that evaluates it.
+const permanentWrappedKeys = "(SELECT c.relpersistence = 'p' FROM pg_catalog.pg_class AS c WHERE c.oid = 'encryption_wrapped_keys'::pg_catalog.regclass)"
+
 // insert runs one INSERT in a transaction of its own and reports success
 // only after the commit: a wrapped key that was reported as stored is not
 // left in a transaction that can still be rolled back. When the statement
-// adds no row, nothing is committed and insert returns none.
+// adds no row, nothing is committed and insert returns none. It fails with
+// [ErrNotPermanent], and adds nothing, when the table is not a permanent
+// one.
 func (s *WrappedKeyStore) insert(ctx context.Context, what string, none error, query string, args ...any) error {
 	// One connection for the whole transaction. PostgreSQL has no level
 	// that reads uncommitted rows, so the connection needs no check.
@@ -137,6 +158,15 @@ func (s *WrappedKeyStore) insert(ctx context.Context, what string, none error, q
 	}
 	// After a commit this does nothing.
 	defer func() { _ = tx.Rollback() }()
+	// The transaction keeps the connection, so the INSERT resolves the
+	// name to the table this statement examined.
+	var permanent sql.NullBool
+	if err := tx.QueryRowContext(ctx, "SELECT "+permanentWrappedKeys).Scan(&permanent); err != nil {
+		return fmt.Errorf("reseal/postgres: %s: %w", what, err)
+	}
+	if !permanent.Bool {
+		return ErrNotPermanent
+	}
 	result, err := tx.ExecContext(ctx, query, args...)
 	if err != nil {
 		return fmt.Errorf("reseal/postgres: %s: %w", what, err)
