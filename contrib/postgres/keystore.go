@@ -32,12 +32,16 @@ var ErrNotPrimary = errors.New("reseal/postgres: the database is in recovery")
 // loadKeySets reads the named key sets ($1, a JSON array of names) with
 // their generations in one statement, and so in one snapshot. A key set
 // without generations yields one row with NULL in the generation's columns.
+// It returns no row unless both names resolve to permanent tables: a
+// temporary table comes before every schema of the search_path.
 const loadKeySets = `
 SELECT pg_is_in_recovery(), s.key_name, s.revision, s.lease_seconds,
        v.version, v.key_id, v.can_encrypt, v.can_decrypt, v.expires_at, v.max_encryptions
 FROM encryption_key_sets AS s
 LEFT JOIN encryption_key_versions AS v ON v.key_name = s.key_name
 WHERE s.key_name IN (SELECT jsonb_array_elements_text($1::jsonb))
+  AND (SELECT bool_and(c.relpersistence = 'p') FROM pg_catalog.pg_class AS c
+       WHERE c.oid IN ('encryption_key_sets'::pg_catalog.regclass, 'encryption_key_versions'::pg_catalog.regclass))
 ORDER BY s.key_name, v.version`
 
 // KeyStore reads the state of key sets from PostgreSQL. It implements
@@ -62,7 +66,8 @@ func NewKeyStore(db *sql.DB) (*KeyStore, error) {
 // Load returns the current state of the named key sets, read with one
 // statement outside any transaction of the caller. A key set that has no
 // row, or whose rows hold values outside the ranges of [KeySetSchema], is
-// left out. Load fails with [ErrNotPrimary] when the database is in
+// left out, and so is every key set when the connection resolves a table
+// to a temporary or unlogged one. Load fails with [ErrNotPrimary] when the database is in
 // recovery and with [ErrInvalidArgument] for a name PostgreSQL cannot
 // store; other errors wrap the driver's error.
 func (s *KeyStore) Load(ctx context.Context, keyNames []string) ([]managed.KeySetState, error) {

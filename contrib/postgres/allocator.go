@@ -18,6 +18,10 @@
 // ones. A commit must be on disk before the server acknowledges it: with
 // synchronous_commit set to off or local on a replicated server, a crash
 // or a fail-over loses allocations whose slots were already handed out.
+// With synchronous replication, a commit whose wait for the standby was
+// cancelled is acknowledged without the standby having it: do not let the
+// Allocator's role cancel its own statements, and treat a fail-over after
+// such a warning like one that lost allocations.
 //
 // # One table for all writers
 //
@@ -28,6 +32,13 @@
 // do not let the role create tables in a schema that comes earlier in the
 // path. Writers that resolve different schemas draw on separate records, and
 // the same real key is then used beyond its limit.
+//
+// A temporary table comes before every schema of the search_path, whatever
+// the setting. The Allocator and the KeyStore therefore use a table only
+// when it is a permanent one: a temporary table of the same name on their
+// connection, or an unlogged table, which a crash empties, is answered like
+// a table without rows. Use pools that run no other statements, and revoke
+// TEMPORARY on the database from their roles.
 //
 // # Notifications
 //
@@ -41,9 +52,11 @@
 //
 // # Trust boundary
 //
-// The Allocator runs UPDATE on the table directly, so its database role can
-// also lower allocated within the table's constraints. The table has no
-// protection against its own writers. Run the Allocator only in a component
+// The Allocator runs UPDATE on the table directly. The triggers of [Schema]
+// refuse the statements that would hand out slots a second time by mistake:
+// lowering allocated, changing the key ID of a row, deleting a row and
+// truncating the table. They do not stop a role that may disable or drop
+// them, or that raises allocated to block a key. Run the Allocator only in a component
 // that is trusted with the usage record — the process that holds the keys, or
 // an allocation service — and give no other role write access to the table.
 // A pool of its own does not separate privileges; it only keeps a business
@@ -59,7 +72,10 @@
 //
 // The KeyStore only reads. Give its role SELECT on the two tables and
 // nothing else. Connect it to the primary: an answer from a standby can be
-// behind and is refused with [ErrNotPrimary]. A connection pooler or proxy
+// behind and is refused with [ErrNotPrimary]. Only a server in recovery is
+// recognized that way: a logical replica, and a server that was promoted
+// while the primary still runs, answer like a primary, so keep both out of
+// the KeyStore's connection settings. A connection pooler or proxy
 // that answers from a cache must not sit in between. The note on the
 // search_path above applies to these tables as well.
 //
@@ -101,8 +117,9 @@ import (
 	"math"
 )
 
-// Schema is the DDL of the table the Allocator uses. Run it once when the
-// database is set up; the Allocator never creates or alters the table.
+// Schema is the DDL of the table the Allocator uses, with the triggers that
+// keep its record from going back. Run it once when the database is set up;
+// the Allocator never creates or alters the table.
 //
 //go:embed schema.sql
 var Schema string
@@ -114,7 +131,8 @@ var (
 	ErrInvalidArgument = errors.New("reseal/postgres: invalid argument")
 	// ErrNotGranted reports that the database granted nothing: the key has
 	// no row, is disabled, has reached its limit, or is recorded with a
-	// limit other than the declared one.
+	// limit other than the declared one, or the connection resolves the
+	// table to a temporary or unlogged one.
 	ErrNotGranted = errors.New("reseal/postgres: no usage slot granted")
 )
 
@@ -125,7 +143,9 @@ const maxLimit = 1 << 32
 // left of the limit, and returns the granted number. It returns no row when
 // the key is unknown, disabled or exhausted, or when the declared limit ($3)
 // is not the recorded one. The comparison reads the locked row, so it holds
-// for the grant.
+// for the grant. It also returns no row when the name resolves to a table
+// that is not permanent: a temporary table, which comes before every schema
+// of the search_path, or an unlogged one, which a crash empties.
 const allocate = `
 WITH grant_size AS (
     SELECT key_id, LEAST($2::bigint, max_encryptions - allocated) AS n
@@ -133,6 +153,8 @@ WITH grant_size AS (
     WHERE key_id = $1 AND enabled AND $2::bigint > 0
       AND max_encryptions = $3::bigint
       AND allocated < max_encryptions
+      AND (SELECT c.relpersistence FROM pg_catalog.pg_class AS c
+           WHERE c.oid = 'encryption_key_usage'::pg_catalog.regclass) = 'p'
     FOR UPDATE
 )
 UPDATE encryption_key_usage AS u
@@ -189,7 +211,7 @@ func (a *Allocator) Allocate(ctx context.Context, keyID string, maxEncryptions, 
 	var granted int64
 	switch err := tx.QueryRowContext(ctx, allocate, keyID, int64(size), int64(maxEncryptions)).Scan(&granted); {
 	case errors.Is(err, sql.ErrNoRows):
-		return 0, fmt.Errorf("%w: key is unknown, disabled or exhausted, or its limit differs", ErrNotGranted)
+		return 0, fmt.Errorf("%w: key is unknown, disabled or exhausted, its limit differs, or the table is not a permanent one", ErrNotGranted)
 	case err != nil:
 		return 0, fmt.Errorf("reseal/postgres: allocate: %w", err)
 	}

@@ -363,3 +363,79 @@ func TestSchemaConstraints(t *testing.T) {
 		t.Fatalf("got %d, %v, want 2^32", n, err)
 	}
 }
+
+// The triggers refuse every statement that would let the record of a real
+// key go back, and leave the statements of the Allocator and the
+// administrator alone.
+func TestRecordNeverGoesBack(t *testing.T) {
+	db := openDB(t)
+	a := newAllocator(t, db)
+	addKey(t, db, "k", 10)
+	if n, err := a.Allocate(context.Background(), "k", 10, 7); err != nil || n != 7 {
+		t.Fatalf("got %d, %v", n, err)
+	}
+	for name, stmt := range map[string]string{
+		"lower allocated":      "UPDATE encryption_key_usage SET allocated = 0 WHERE key_id = 'k'",
+		"lower by one":         "UPDATE encryption_key_usage SET allocated = allocated - 1 WHERE key_id = 'k'",
+		"rename":               "UPDATE encryption_key_usage SET key_id = 'k2' WHERE key_id = 'k'",
+		"delete":               "DELETE FROM encryption_key_usage WHERE key_id = 'k'",
+		"delete all":           "DELETE FROM encryption_key_usage",
+		"truncate":             "TRUNCATE encryption_key_usage",
+		"upsert":               "INSERT INTO encryption_key_usage (key_id, max_encryptions) VALUES ('k', 10) ON CONFLICT (key_id) DO UPDATE SET allocated = 0",
+		"limit below the used": "UPDATE encryption_key_usage SET max_encryptions = 6 WHERE key_id = 'k'",
+	} {
+		if _, err := db.Exec(stmt); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	if got := allocated(t, db, "k"); got != 7 {
+		t.Fatalf("recorded %d, want 7", got)
+	}
+	// What the administrator and the Allocator do still works.
+	for _, stmt := range []string{
+		"UPDATE encryption_key_usage SET enabled = false WHERE key_id = 'k'",
+		"UPDATE encryption_key_usage SET enabled = true WHERE key_id = 'k'",
+		"UPDATE encryption_key_usage SET allocated = 8 WHERE key_id = 'k'",
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+	if n, err := a.Allocate(context.Background(), "k", 10, 7); err != nil || n != 2 {
+		t.Fatalf("got %d, %v, want the 2 that are left", n, err)
+	}
+}
+
+// A temporary table comes before every schema of the search_path, and an
+// unlogged table loses its rows in a crash. Neither stands in for the
+// record: the Allocator grants nothing from them.
+func TestOnlyAPermanentTableIsTheRecord(t *testing.T) {
+	db := openDB(t)
+	db.SetMaxOpenConns(1) // the temporary table belongs to this connection
+	a := newAllocator(t, db)
+	addKey(t, db, "k", 10)
+	if _, err := db.Exec("CREATE TEMPORARY TABLE encryption_key_usage (LIKE encryption_key_usage INCLUDING ALL)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("INSERT INTO encryption_key_usage (key_id, max_encryptions) VALUES ('k', 10)"); err != nil {
+		t.Fatal(err)
+	}
+	n, err := a.Allocate(context.Background(), "k", 10, 5)
+	if n != 0 || !errors.Is(err, postgres.ErrNotGranted) {
+		t.Fatalf("with a temporary table: got %d, %v, want ErrNotGranted", n, err)
+	}
+	if _, err := db.Exec("DROP TABLE pg_temp.encryption_key_usage"); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := a.Allocate(context.Background(), "k", 10, 5); err != nil || n != 5 {
+		t.Fatalf("without it: got %d, %v", n, err)
+	}
+
+	if _, err := db.Exec("ALTER TABLE encryption_key_usage SET UNLOGGED"); err != nil {
+		t.Fatal(err)
+	}
+	n, err = a.Allocate(context.Background(), "k", 10, 5)
+	if n != 0 || !errors.Is(err, postgres.ErrNotGranted) || allocated(t, db, "k") != 5 {
+		t.Fatalf("with an unlogged table: got %d, %v, recorded %d", n, err, allocated(t, db, "k"))
+	}
+}

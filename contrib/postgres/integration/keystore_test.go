@@ -549,3 +549,28 @@ func TestRevisionFollowsTheWrittenSchema(t *testing.T) {
 		}
 	}
 }
+
+// A temporary table with the name of a key set table does not stand in for
+// it: the KeyStore returns no key set from such a connection.
+func TestTemporaryTableDoesNotShadowTheKeySets(t *testing.T) {
+	db := openKeyDB(t)
+	db.SetMaxOpenConns(1) // the temporary table belongs to this connection
+	exec(t, db, "INSERT INTO encryption_key_sets (key_name) VALUES ('pii')")
+	s := newKeyStore(t, db)
+	if states := load(t, s, "pii"); len(states) != 1 {
+		t.Fatalf("got %v", states)
+	}
+	for _, table := range []string{"encryption_key_sets", "encryption_key_versions"} {
+		exec(t, db, "CREATE TEMPORARY TABLE "+table+" (LIKE "+table+" INCLUDING DEFAULTS)")
+		if table == "encryption_key_sets" {
+			exec(t, db, "INSERT INTO encryption_key_sets (key_name, revision) VALUES ('pii', 99)")
+		}
+		if states := load(t, s, "pii"); len(states) != 0 {
+			t.Fatalf("with a temporary %s: got %v", table, states)
+		}
+		exec(t, db, "DROP TABLE pg_temp."+table)
+	}
+	if states := load(t, s, "pii"); len(states) != 1 || states[0].Revision != 1 {
+		t.Fatalf("without them: got %v", states)
+	}
+}
