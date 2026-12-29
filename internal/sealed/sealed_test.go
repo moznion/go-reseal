@@ -207,3 +207,23 @@ func TestOpenRejectsTampering(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 }
+
+// The key of 32 zero bytes is what a provider returns when it forgot the key
+// or its error. Nothing is sealed or opened under it.
+// Nothing new is sealed under it; the test vectors of the format, which use
+// it, stay readable.
+func TestSealingAEADRefusesTheZeroKey(t *testing.T) {
+	var zero [sealed.KeySize]byte
+	aead, err := sealed.NewSealingAEAD(&zero)
+	if aead != nil || classOf(t, err) != sealed.KeyUnavailable {
+		t.Fatalf("got %v, %v", aead, err)
+	}
+	if _, err := sealed.NewAEAD(&zero); err != nil {
+		t.Fatal(err)
+	}
+	one := zero
+	one[sealed.KeySize-1] = 1
+	if _, err := sealed.NewSealingAEAD(&one); err != nil {
+		t.Fatal(err)
+	}
+}

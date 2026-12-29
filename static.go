@@ -69,7 +69,10 @@ type KeyMetadata struct {
 // KeyProvider supplies key material by real key ID.
 //
 // Resolve must always return the same 32-byte key for the same ID, return an
-// error for an unknown ID, and be safe for concurrent use. The Engine calls
+// error for an unknown ID, and be safe for concurrent use. Nothing is
+// encrypted under a key of 32 zero bytes: it is what a provider returns
+// when it reports no error for a key it did not find, and Encrypt and
+// Reencrypt fail with ErrKeyUnavailable. The Engine calls
 // it for every operation that needs a key and does not cache the result.
 // Errors it returns are reported as ErrKeyUnavailable without their content.
 //

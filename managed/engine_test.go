@@ -1552,3 +1552,29 @@ func TestLimitsAreComparedBetweenTheStatesInEffect(t *testing.T) {
 		}
 	}
 }
+
+// zeroKeys is a KeyProvider with the mistake of returning no error for a key
+// it does not have.
+type zeroKeys struct{}
+
+func (zeroKeys) Resolve(context.Context, string) ([32]byte, error) { return [32]byte{}, nil }
+
+// A provider that returns the key of 32 zero bytes without an error does not
+// get a value sealed under it.
+func TestZeroKeyIsRefused(t *testing.T) {
+	store := newStore(state("pii", 1, row("pii", "k1", 1, true)))
+	slots := newCounter(map[string]int{"k1": 10})
+	e, err := managed.NewEngineWithClock(ctx, managed.EngineConfig{
+		Store: store, Keys: zeroKeys{}, Consume: slots.Consume, KeyNames: []string{"pii"},
+		LeaseDuration: lease, LoadTimeout: loadTimeout,
+	}, newClock().Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = e.Close() }()
+	out, err := e.Encrypt(ctx, email, []byte("v"))
+	wantIs(t, err, reseal.ErrKeyUnavailable)
+	if out != nil || slots.Used("k1") != 0 {
+		t.Fatalf("partial result, or %d slots used", slots.Used("k1"))
+	}
+}

@@ -138,9 +138,9 @@ func (e *Engine) lookup(scope Scope) (*keySet, error) {
 	return set, nil
 }
 
-// aead resolves the key and builds the scheme 0x01 AEAD. It re-checks ctx
-// because Resolve may wait.
-func (e *Engine) aead(ctx context.Context, keyID string) (cipher.AEAD, error) {
+// aead resolves the key and builds the scheme 0x01 AEAD, for sealing new
+// values or for opening only. It re-checks ctx because Resolve may wait.
+func (e *Engine) aead(ctx context.Context, keyID string, sealing bool) (cipher.AEAD, error) {
 	key, err := e.keys.Resolve(ctx, keyID)
 	defer clear(key[:])
 	if cerr := contextError(ctx); cerr != nil {
@@ -149,7 +149,11 @@ func (e *Engine) aead(ctx context.Context, keyID string) (cipher.AEAD, error) {
 	if err != nil {
 		return nil, errorf(ErrKeyUnavailable, "key provider failed")
 	}
-	aead, err := sealed.NewAEAD(&key)
+	build := sealed.NewAEAD
+	if sealing {
+		build = sealed.NewSealingAEAD
+	}
+	aead, err := build(&key)
 	if err != nil {
 		return nil, classified(err)
 	}
@@ -174,7 +178,7 @@ func (e *Engine) seal(ctx context.Context, scope Scope, set *keySet, plaintext [
 	if err := e.writeAllowed(ctx, meta); err != nil {
 		return nil, err
 	}
-	aead, err := e.aead(ctx, meta.KeyID)
+	aead, err := e.aead(ctx, meta.KeyID, true)
 	if err != nil {
 		return nil, err
 	}
@@ -204,7 +208,7 @@ func (e *Engine) open(ctx context.Context, scope Scope, set *keySet, ciphertext 
 	if err != nil {
 		return nil, err
 	}
-	aead, err := e.aead(ctx, meta.KeyID)
+	aead, err := e.aead(ctx, meta.KeyID, false)
 	if err != nil {
 		return nil, err
 	}

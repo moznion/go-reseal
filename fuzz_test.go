@@ -43,16 +43,16 @@ func FuzzDecoder(f *testing.F) {
 	clock := newClock()
 	keys := keysOf(map[string]byte{"k1": 0, "k2": 2})
 	budget := budgetOf(map[string]int{"k1": 1 << 40, "k2": 1 << 40})
-	old := mustEngine(f, clock, keys, budget, rw("pii", "k1", 1))
+	// Generation 1 has the key of the specification's test vector, 32 zero
+	// bytes. Nothing new is sealed under that key, so the vector is the
+	// seed of generation 1.
 	e := mustEngine(f, clock, keys, budget, ro("pii", "k1", 1), rw("pii", "k2", 2))
 
 	seeds := [][]byte{unhex(f, specCiphertextHex)}
 	for _, pt := range [][]byte{nil, []byte("a"), bytes.Repeat([]byte{0xFF}, 100)} {
-		for _, eng := range []*reseal.Engine{old, e} {
-			ct, err := eng.Encrypt(ctx, emailScope, pt)
-			noErr(f, err)
-			seeds = append(seeds, ct)
-		}
+		ct, err := e.Encrypt(ctx, emailScope, pt)
+		noErr(f, err)
+		seeds = append(seeds, ct)
 	}
 	for _, ct := range seeds {
 		f.Add(ct)

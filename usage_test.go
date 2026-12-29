@@ -628,3 +628,36 @@ func TestConcurrentUse(t *testing.T) {
 		t.Fatalf("consumed %d, want %d", budget.Consumed("k2"), 16*50*2)
 	}
 }
+
+// zeroKeys is a KeyProvider with the mistake of returning no error for a key
+// it does not have.
+type zeroKeys struct{}
+
+func (zeroKeys) Resolve(context.Context, string) ([32]byte, error) { return [32]byte{}, nil }
+
+// A provider that returns the key of 32 zero bytes without an error does not
+// get a value sealed under it.
+func TestZeroKeyIsRefused(t *testing.T) {
+	ctx := context.Background()
+	e, err := reseal.NewStaticWithClock(reseal.StaticConfig{
+		Metadata: []reseal.KeyMetadata{rw("pii", "k1", 1)}, Keys: zeroKeys{},
+		Consume: func(context.Context, reseal.UsageRequest) error { return nil },
+	}, newClock().Now)
+	noErr(t, err)
+	out, err := e.Encrypt(ctx, emailScope, []byte("v"))
+	wantErr(t, err, reseal.ErrKeyUnavailable)
+	if out != nil {
+		t.Fatal("partial result")
+	}
+	// Reencrypt opens with the old key and seals with the zero one.
+	keys := keysOf(map[string]byte{"k1": 1, "k2": 0})
+	budget := budgetOf(map[string]int{"k1": 10, "k2": 10})
+	ct, err := mustEngine(t, newClock(), keys, budget, rw("pii", "k1", 1)).Encrypt(ctx, emailScope, []byte("v"))
+	noErr(t, err)
+	before := budget.Calls()
+	out, err = mustEngine(t, newClock(), keys, budget, ro("pii", "k1", 1), rw("pii", "k2", 2)).Reencrypt(ctx, emailScope, ct)
+	wantErr(t, err, reseal.ErrKeyUnavailable)
+	if out != nil || budget.Calls() != before {
+		t.Fatal("partial result, or a slot was spent")
+	}
+}

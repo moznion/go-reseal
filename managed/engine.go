@@ -1048,9 +1048,9 @@ func (e *Engine) lookup(scope reseal.Scope) (*keySet, error) {
 	return set, nil
 }
 
-// aead resolves the key and builds the AEAD. It re-checks ctx because
-// Resolve may wait.
-func (e *Engine) aead(ctx context.Context, keyID string) (cipher.AEAD, error) {
+// aead resolves the key and builds the AEAD, for sealing new values or for
+// opening only. It re-checks ctx because Resolve may wait.
+func (e *Engine) aead(ctx context.Context, keyID string, sealing bool) (cipher.AEAD, error) {
 	key, err := e.cfg.Keys.Resolve(ctx, keyID)
 	defer clear(key[:])
 	if cerr := contextError(ctx); cerr != nil {
@@ -1059,7 +1059,11 @@ func (e *Engine) aead(ctx context.Context, keyID string) (cipher.AEAD, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: key provider failed", reseal.ErrKeyUnavailable)
 	}
-	aead, err := sealed.NewAEAD(&key)
+	build := sealed.NewAEAD
+	if sealing {
+		build = sealed.NewSealingAEAD
+	}
+	aead, err := build(&key)
 	return aead, classified(err)
 }
 
@@ -1096,7 +1100,7 @@ func (e *Engine) sealOnce(ctx context.Context, scope reseal.Scope, set *keySet, 
 	if err != nil {
 		return nil, err
 	}
-	aead, err := e.aead(ctx, meta.KeyID)
+	aead, err := e.aead(ctx, meta.KeyID, true)
 	if err != nil {
 		// Resolve may have waited, and Close may have ended it.
 		if e.closed.Load() {
@@ -1170,7 +1174,7 @@ func (e *Engine) open(ctx context.Context, scope reseal.Scope, set *keySet, ciph
 	if err != nil {
 		return nil, err
 	}
-	aead, err := e.aead(ctx, meta.KeyID)
+	aead, err := e.aead(ctx, meta.KeyID, false)
 	if err != nil {
 		if e.closed.Load() {
 			return nil, ErrClosed

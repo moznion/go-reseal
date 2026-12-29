@@ -10,6 +10,7 @@ package sealed
 import (
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/subtle"
 	"encoding/binary"
 	"fmt"
 	"unicode/utf8"
@@ -131,6 +132,19 @@ func BuildAAD(scopeID, keyName string, header []byte) []byte {
 // 1 to 65535 bytes of valid UTF-8. No normalization is applied.
 func ValidName(s string) bool {
 	return len(s) >= 1 && len(s) <= MaxNameSize && utf8.ValidString(s)
+}
+
+// NewSealingAEAD is NewAEAD for a key that seals new values. It refuses the
+// key of 32 zero bytes: that is what a provider returns when it forgot to
+// fill in the key or to report its error, and a value sealed under it is
+// readable by everyone. Opening is not restricted, so that the test
+// vectors of FORMAT.md, which use that key, stay readable.
+func NewSealingAEAD(key *[KeySize]byte) (cipher.AEAD, error) {
+	var zero [KeySize]byte
+	if subtle.ConstantTimeCompare(key[:], zero[:]) == 1 {
+		return nil, errorf(KeyUnavailable, "the key is all zero")
+	}
+	return NewAEAD(key)
 }
 
 // NewAEAD builds the AEAD of scheme 0x01 from key. It keeps no reference to
