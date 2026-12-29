@@ -155,7 +155,26 @@ write to the store happen after it and are not bounded by the deadline.
 
 ## Usage limit
 
-The standard scheme is AES-256-GCM with random nonces. One real key must not
+A generation seals with the scheme its row names in `KeyMetadata.Scheme`:
+
+| Scheme | Nonce | Values under one real key |
+|---|---|---|
+| `SchemeAES256GCM` (`0x01`, the scheme of a row that names none) | 96 random bits | At most 2^32 |
+| `SchemeXAES256GCM` (`0x02`) | 192 random bits | No limit needed |
+
+With `SchemeXAES256GCM` a row may leave `MaxEncryptions` 0. The `Engine`
+then calls `Consume` for no encryption of that generation, and a ledger of
+such rows needs no `Consume` and no usage allocator. A row that declares a
+limit all the same is counted like any other. A real key is used with one
+scheme: rows that share a `KeyID` name the same one, and the scheme of a
+generation never changes. To move a key set to another scheme, add a
+generation with a new real key and convert the stored values with
+`Reencrypt`. The key set stores of `contrib/postgres`, `contrib/mysql` and
+`contrib/sqlite` have no column for the scheme: the generations they return
+are of `SchemeAES256GCM`.
+
+The rest of this section is about rows with a limit. With AES-256-GCM and
+random 96-bit nonces, one real key must not
 encrypt more than 2^32 values in total, over every process, key set alias,
 restart and migration batch that uses it.
 
@@ -650,11 +669,12 @@ wrapped, err = store.Load(ctx, "pii-key-001")            // every process: the n
 | Bytes | Content |
 |---|---|
 | `[0:1]` | Format version, `0x01` |
-| `[1:2]` | Scheme ID, `0x01` = local AES-256-GCM |
+| `[1:2]` | Scheme ID, `0x01` = local AES-256-GCM, `0x02` = local XAES-256-GCM |
 | `[2:6]` | Key generation, unsigned 32-bit big endian, `0` reserved |
-| `[6:]` | 12-byte nonce, ciphertext, 16-byte tag |
+| `[6:]` | Nonce (12 bytes with scheme `0x01`, 24 with `0x02`), ciphertext, 16-byte tag |
 
-A ciphertext is 34 bytes longer than its plaintext. Bytes `[2:6]` stay in
+A ciphertext is 34 bytes longer than its plaintext with scheme `0x01` and
+46 bytes with scheme `0x02`. Bytes `[2:6]` stay in
 place across schemes, so maintenance jobs may select rotation candidates by
 generation. `Scope.ID`, `Scope.KeyName` and the header are authenticated
 as additional data.
@@ -670,7 +690,7 @@ Classify errors with `errors.Is`:
 |---|---|
 | `ErrInvalidConfig` | `NewStatic` rejected the configuration. |
 | `ErrInvalidScope` | Malformed `ID` or `KeyName`, or a `KeyName` not in the ledger. |
-| `ErrInvalidFormat` | Unknown format version or scheme, or generation 0. |
+| `ErrInvalidFormat` | Unknown format version or scheme, generation 0, or a scheme other than the one of the generation. |
 | `ErrInvalidLength` | Plaintext above 1 MiB, or an impossible ciphertext length. |
 | `ErrKeyUnavailable` | Read-only key set, unknown generation, decryption not allowed, or the `KeyProvider` failed. |
 | `ErrEncryptionExpired` | The encryption deadline of the current key was reached. |

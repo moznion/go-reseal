@@ -42,10 +42,11 @@ type KeySetState struct {
 	// Versions are the generations of the key set, under the rules of
 	// reseal.NewStatic: at most one row sets CanEncrypt and is the current
 	// generation; a set without one is read-only. A later Revision contains
-	// every generation of the earlier ones, each with the same KeyID; a
-	// retired generation stays as a row without permissions. A real key
-	// has one limit: rows of the same KeyID in different key sets declare
-	// the same MaxEncryptions, unless it is 0.
+	// every generation of the earlier ones, each with the same KeyID and
+	// the same Scheme; a retired generation stays as a row without
+	// permissions. A real key has one limit and one scheme: rows of the
+	// same KeyID in different key sets declare the same MaxEncryptions,
+	// unless it is 0, and the same Scheme.
 	Versions []reseal.KeyMetadata
 	// Lease, when positive, shortens the lease of this state below
 	// EngineConfig.LeaseDuration. It never lengthens it.
@@ -672,6 +673,7 @@ func (e *Engine) disputedSets(answered map[*keySet]*setState) map[*keySet]bool {
 // Rows without a limit declare nothing.
 func (e *Engine) disputedKeys(answered map[*keySet]*setState) map[string]struct{} {
 	declared := make(map[string]uint64)
+	schemes := make(map[string]reseal.Scheme)
 	var disputed map[string]struct{}
 	for _, set := range e.sets {
 		st := answered[set]
@@ -684,6 +686,14 @@ func (e *Engine) disputedKeys(answered map[*keySet]*setState) map[string]struct{
 			continue
 		}
 		for _, meta := range st.versions {
+			// A real key is used with one scheme.
+			if other, ok := schemes[meta.KeyID]; ok && other != meta.Scheme {
+				if disputed == nil {
+					disputed = make(map[string]struct{})
+				}
+				disputed[meta.KeyID] = struct{}{}
+			}
+			schemes[meta.KeyID] = meta.Scheme
 			if meta.MaxEncryptions == 0 {
 				continue
 			}
@@ -795,12 +805,13 @@ func (s *keySet) apply(next *setState, start time.Time, now func() time.Time, le
 }
 
 // contradicts reports whether st breaks the history of prev: a generation
-// that prev knows is missing in st or names another real key there. A
+// that prev knows is missing in st or names another real key or another
+// scheme there. A
 // generation that could disappear could come back with another key, and the
 // Engine would not notice.
 func (st *setState) contradicts(prev *setState) bool {
 	for version, old := range prev.versions {
-		if meta, ok := st.versions[version]; !ok || meta.KeyID != old.KeyID {
+		if meta, ok := st.versions[version]; !ok || meta.KeyID != old.KeyID || meta.Scheme != old.Scheme {
 			return true
 		}
 	}
@@ -816,7 +827,11 @@ func validate(in *KeySetState) (*setState, bool) {
 	st := &setState{revision: in.Revision, versions: make(map[uint32]reseal.KeyMetadata, len(in.Versions)), lease: in.Lease}
 	keyIDs := make(map[string]struct{}, len(in.Versions))
 	for _, meta := range in.Versions {
-		if meta.KeyName != in.KeyName || meta.KeyID == "" || meta.Version == 0 || meta.MaxEncryptions > sealed.MaxEncryptionsPerKey {
+		if meta.Scheme == 0 {
+			meta.Scheme = reseal.SchemeAES256GCM
+		}
+		if meta.KeyName != in.KeyName || meta.KeyID == "" || meta.Version == 0 || meta.MaxEncryptions > sealed.MaxEncryptionsPerKey ||
+			!sealed.ValidScheme(byte(meta.Scheme)) {
 			return nil, false
 		}
 		if _, dup := st.versions[meta.Version]; dup {
@@ -826,7 +841,9 @@ func validate(in *KeySetState) (*setState, bool) {
 			return nil, false
 		}
 		if meta.CanEncrypt {
-			if !meta.CanDecrypt || meta.ExpiresAt.IsZero() || meta.MaxEncryptions == 0 || st.current != 0 {
+			// Only scheme 0x02 seals without a limit.
+			unlimited := meta.MaxEncryptions == 0 && meta.Scheme != reseal.SchemeXAES256GCM
+			if !meta.CanDecrypt || meta.ExpiresAt.IsZero() || unlimited || st.current != 0 {
 				return nil, false
 			}
 			st.current = meta.Version
@@ -845,7 +862,7 @@ func (st *setState) equal(other *setState) bool {
 	}
 	for version, a := range st.versions {
 		b, ok := other.versions[version]
-		if !ok || a.KeyID != b.KeyID || a.CanEncrypt != b.CanEncrypt || a.CanDecrypt != b.CanDecrypt ||
+		if !ok || a.KeyID != b.KeyID || a.Scheme != b.Scheme || a.CanEncrypt != b.CanEncrypt || a.CanDecrypt != b.CanDecrypt ||
 			a.MaxEncryptions != b.MaxEncryptions || !a.ExpiresAt.Equal(b.ExpiresAt) {
 			return false
 		}
@@ -1002,8 +1019,12 @@ func (e *Engine) NeedsRotation(ctx context.Context, scope reseal.Scope, cipherte
 	}
 	set.mu.RLock()
 	defer set.mu.RUnlock()
-	if _, err := set.readable(e.now(), generation); err != nil {
+	meta, err := set.readable(e.now(), generation)
+	if err != nil {
 		return false, err
+	}
+	if scheme := sealed.SchemeOf(ciphertext); scheme != byte(meta.Scheme) {
+		return false, fmt.Errorf("%w: scheme ID 0x%02x is not the scheme of generation %d", reseal.ErrInvalidFormat, scheme, generation)
 	}
 	if set.state.current == 0 {
 		return false, fmt.Errorf("%w: key set has no encryption key", reseal.ErrKeyUnavailable)
@@ -1050,8 +1071,8 @@ func (e *Engine) lookup(scope reseal.Scope) (*keySet, error) {
 
 // aead resolves the key and builds the AEAD, for sealing new values or for
 // opening only. It re-checks ctx because Resolve may wait.
-func (e *Engine) aead(ctx context.Context, keyID string, sealing bool) (cipher.AEAD, error) {
-	key, err := e.cfg.Keys.Resolve(ctx, keyID)
+func (e *Engine) aead(ctx context.Context, meta reseal.KeyMetadata, sealing bool) (cipher.AEAD, error) {
+	key, err := e.cfg.Keys.Resolve(ctx, meta.KeyID)
 	defer clear(key[:])
 	if cerr := contextError(ctx); cerr != nil {
 		return nil, cerr
@@ -1059,11 +1080,11 @@ func (e *Engine) aead(ctx context.Context, keyID string, sealing bool) (cipher.A
 	if err != nil {
 		return nil, fmt.Errorf("%w: key provider failed", reseal.ErrKeyUnavailable)
 	}
-	build := sealed.NewAEAD
+	build := sealed.NewAEADOf
 	if sealing {
 		build = sealed.NewSealingAEAD
 	}
-	aead, err := build(&key)
+	aead, err := build(byte(meta.Scheme), &key)
 	return aead, classified(err)
 }
 
@@ -1100,7 +1121,7 @@ func (e *Engine) sealOnce(ctx context.Context, scope reseal.Scope, set *keySet, 
 	if err != nil {
 		return nil, err
 	}
-	aead, err := e.aead(ctx, meta.KeyID, true)
+	aead, err := e.aead(ctx, meta, true)
 	if err != nil {
 		// Resolve may have waited, and Close may have ended it.
 		if e.closed.Load() {
@@ -1117,18 +1138,21 @@ func (e *Engine) sealOnce(ctx context.Context, scope reseal.Scope, set *keySet, 
 	if _, _, err := e.check(ctx, set, state); err != nil {
 		return nil, err
 	}
-	if err := e.cfg.Consume(ctx, reseal.UsageRequest{KeyID: meta.KeyID, MaxEncryptions: meta.MaxEncryptions}); err != nil {
-		if e.closed.Load() {
-			return nil, ErrClosed
+	// Only a generation of scheme 0x02 has no limit, and then no slot.
+	if meta.MaxEncryptions != 0 {
+		if err := e.cfg.Consume(ctx, reseal.UsageRequest{KeyID: meta.KeyID, MaxEncryptions: meta.MaxEncryptions}); err != nil {
+			if e.closed.Load() {
+				return nil, ErrClosed
+			}
+			if cerr := contextError(ctx); cerr != nil {
+				return nil, cerr
+			}
+			// Likewise for a slot of a key that was replaced meanwhile.
+			if e.replaced(set, state) {
+				return nil, errStateChanged
+			}
+			return nil, fmt.Errorf("%w: generation %d", reseal.ErrUsageDenied, meta.Version)
 		}
-		if cerr := contextError(ctx); cerr != nil {
-			return nil, cerr
-		}
-		// Likewise for a slot of a key that was replaced meanwhile.
-		if e.replaced(set, state) {
-			return nil, errStateChanged
-		}
-		return nil, fmt.Errorf("%w: generation %d", reseal.ErrUsageDenied, meta.Version)
 	}
 	// Consume may have waited: the slot is spent. Under the read lock the
 	// state cannot be replaced, so the last check and the seal belong to
@@ -1174,7 +1198,12 @@ func (e *Engine) open(ctx context.Context, scope reseal.Scope, set *keySet, ciph
 	if err != nil {
 		return nil, err
 	}
-	aead, err := e.aead(ctx, meta.KeyID, false)
+	// A real key is used with one scheme. The comparison comes before the
+	// key is resolved: a value that names another scheme costs no request.
+	if scheme := sealed.SchemeOf(ciphertext); scheme != byte(meta.Scheme) {
+		return nil, fmt.Errorf("%w: scheme ID 0x%02x is not the scheme of generation %d", reseal.ErrInvalidFormat, scheme, generation)
+	}
+	aead, err := e.aead(ctx, meta, false)
 	if err != nil {
 		if e.closed.Load() {
 			return nil, ErrClosed

@@ -122,3 +122,36 @@ func TestDecryptIndependentVectors(t *testing.T) {
 		}
 	}
 }
+
+// Values of scheme 0x02 that another implementation of XAES-256-GCM sealed
+// with fixed nonces.
+func TestDecryptIndependentVectorsOfScheme2(t *testing.T) {
+	raw, err := os.ReadFile("testdata/v1_scheme02_vectors.json")
+	noErr(t, err)
+	var vectors []vector
+	noErr(t, json.Unmarshal(raw, &vectors))
+	if len(vectors) < 5 {
+		t.Fatalf("got %d vectors, want at least 5", len(vectors))
+	}
+	for _, v := range vectors {
+		var key oneKey
+		copy(key[:], unhex(t, v.KeyHex))
+		scope := reseal.Scope{ID: v.ID, KeyName: v.KeyName}
+		ct := unhex(t, v.CiphertextHex)
+		if ct[0] != 1 || ct[1] != 2 || generationOf(ct) != v.Generation {
+			t.Errorf("generation %d: header %x", v.Generation, ct[:6])
+		}
+		if got := hex.EncodeToString(reseal.BuildAAD(scope, ct[:6])); got != v.AADHex {
+			t.Errorf("generation %d: AAD %s, want %s", v.Generation, got, v.AADHex)
+		}
+		row := ro(v.KeyName, "vector-key", v.Generation)
+		row.Scheme = reseal.SchemeXAES256GCM
+		e, err := reseal.NewStatic(reseal.StaticConfig{Metadata: []reseal.KeyMetadata{row}, Keys: key})
+		noErr(t, err)
+		pt, err := e.Decrypt(context.Background(), scope, ct)
+		noErr(t, err)
+		if !bytes.Equal(pt, unhex(t, v.PlaintextHex)) {
+			t.Errorf("generation %d: plaintext %x, want %s", v.Generation, pt, v.PlaintextHex)
+		}
+	}
+}

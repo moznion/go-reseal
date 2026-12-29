@@ -88,8 +88,12 @@ func (e *Engine) NeedsRotation(ctx context.Context, scope Scope, ciphertext []by
 	if err != nil {
 		return false, err
 	}
-	if _, err := set.readable(generation); err != nil {
+	meta, err := set.readable(generation)
+	if err != nil {
 		return false, err
+	}
+	if scheme := sealed.SchemeOf(ciphertext); scheme != byte(meta.Scheme) {
+		return false, errorf(ErrInvalidFormat, "scheme ID 0x%02x is not the scheme of generation %d", scheme, generation)
 	}
 	current, err := set.writable()
 	if err != nil {
@@ -140,8 +144,9 @@ func (e *Engine) lookup(scope Scope) (*keySet, error) {
 
 // aead resolves the key and builds the scheme 0x01 AEAD, for sealing new
 // values or for opening only. It re-checks ctx because Resolve may wait.
-func (e *Engine) aead(ctx context.Context, keyID string, sealing bool) (cipher.AEAD, error) {
-	key, err := e.keys.Resolve(ctx, keyID)
+func (e *Engine) aead(ctx context.Context, meta KeyMetadata, sealing bool) (cipher.AEAD, error) {
+	scheme := byte(meta.Scheme)
+	key, err := e.keys.Resolve(ctx, meta.KeyID)
 	defer clear(key[:])
 	if cerr := contextError(ctx); cerr != nil {
 		return nil, cerr
@@ -149,11 +154,11 @@ func (e *Engine) aead(ctx context.Context, keyID string, sealing bool) (cipher.A
 	if err != nil {
 		return nil, errorf(ErrKeyUnavailable, "key provider failed")
 	}
-	build := sealed.NewAEAD
+	build := sealed.NewAEADOf
 	if sealing {
 		build = sealed.NewSealingAEAD
 	}
-	aead, err := build(&key)
+	aead, err := build(scheme, &key)
 	if err != nil {
 		return nil, classified(err)
 	}
@@ -178,7 +183,7 @@ func (e *Engine) seal(ctx context.Context, scope Scope, set *keySet, plaintext [
 	if err := e.writeAllowed(ctx, meta); err != nil {
 		return nil, err
 	}
-	aead, err := e.aead(ctx, meta.KeyID, true)
+	aead, err := e.aead(ctx, meta, true)
 	if err != nil {
 		return nil, err
 	}
@@ -186,11 +191,14 @@ func (e *Engine) seal(ctx context.Context, scope Scope, set *keySet, plaintext [
 	if err := e.writeAllowed(ctx, meta); err != nil {
 		return nil, err
 	}
-	if err := e.consume(ctx, UsageRequest{KeyID: meta.KeyID, MaxEncryptions: meta.MaxEncryptions}); err != nil {
-		if cerr := contextError(ctx); cerr != nil {
-			return nil, cerr
+	// Only a generation of scheme 0x02 has no limit, and then no slot.
+	if meta.MaxEncryptions != 0 {
+		if err := e.consume(ctx, UsageRequest{KeyID: meta.KeyID, MaxEncryptions: meta.MaxEncryptions}); err != nil {
+			if cerr := contextError(ctx); cerr != nil {
+				return nil, cerr
+			}
+			return nil, errorf(ErrUsageDenied, "generation %d", meta.Version)
 		}
-		return nil, errorf(ErrUsageDenied, "generation %d", meta.Version)
 	}
 	// Consume may have waited: the slot is spent, but sealing is refused.
 	if err := e.writeAllowed(ctx, meta); err != nil {
@@ -208,7 +216,12 @@ func (e *Engine) open(ctx context.Context, scope Scope, set *keySet, ciphertext 
 	if err != nil {
 		return nil, err
 	}
-	aead, err := e.aead(ctx, meta.KeyID, false)
+	// A real key is used with one scheme. The comparison comes before the
+	// key is resolved: a value that names another scheme costs no request.
+	if scheme := sealed.SchemeOf(ciphertext); scheme != byte(meta.Scheme) {
+		return nil, errorf(ErrInvalidFormat, "scheme ID 0x%02x is not the scheme of generation %d", scheme, generation)
+	}
+	aead, err := e.aead(ctx, meta, false)
 	if err != nil {
 		return nil, err
 	}

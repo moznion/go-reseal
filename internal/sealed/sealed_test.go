@@ -64,14 +64,17 @@ func TestParseHeader(t *testing.T) {
 		in   []byte
 		want sealed.Class
 	}{
-		"empty":             {nil, sealed.InvalidLength},
-		"5 bytes":           {valid[:5], sealed.InvalidLength},
-		"format 0":          {change(func(b []byte) []byte { b[0] = 0; return b }), sealed.InvalidFormat},
-		"format 2":          {change(func(b []byte) []byte { b[0] = 2; return b }), sealed.InvalidFormat},
-		"scheme 2":          {change(func(b []byte) []byte { b[1] = 2; return b }), sealed.InvalidFormat},
-		"generation 0":      {change(func(b []byte) []byte { b[4] = 0; return b }), sealed.InvalidFormat},
-		"33 bytes":          {valid[:33], sealed.InvalidLength},
-		"one byte too long": {append(bytes.Clone(valid), make([]byte, sealed.MaxPlaintextSize+1)...), sealed.InvalidLength},
+		"empty":    {nil, sealed.InvalidLength},
+		"5 bytes":  {valid[:5], sealed.InvalidLength},
+		"format 0": {change(func(b []byte) []byte { b[0] = 0; return b }), sealed.InvalidFormat},
+		"format 2": {change(func(b []byte) []byte { b[0] = 2; return b }), sealed.InvalidFormat},
+		"scheme 0": {change(func(b []byte) []byte { b[1] = 0; return b }), sealed.InvalidFormat},
+		"scheme 3": {change(func(b []byte) []byte { b[1] = 3; return b }), sealed.InvalidFormat},
+		// Scheme 0x02 has a longer nonce: 34 bytes hold no empty value.
+		"scheme 2, 34 bytes": {change(func(b []byte) []byte { b[1] = 2; return b }), sealed.InvalidLength},
+		"generation 0":       {change(func(b []byte) []byte { b[4] = 0; return b }), sealed.InvalidFormat},
+		"33 bytes":           {valid[:33], sealed.InvalidLength},
+		"one byte too long":  {append(bytes.Clone(valid), make([]byte, sealed.MaxPlaintextSize+1)...), sealed.InvalidLength},
 		// The format is checked before the length of the payload.
 		"unknown format, short": {[]byte{9, 1, 0, 0, 0, 1}, sealed.InvalidFormat},
 	} {
@@ -214,7 +217,7 @@ func TestOpenRejectsTampering(t *testing.T) {
 // it, stay readable.
 func TestSealingAEADRefusesTheZeroKey(t *testing.T) {
 	var zero [sealed.KeySize]byte
-	aead, err := sealed.NewSealingAEAD(&zero)
+	aead, err := sealed.NewSealingAEAD(sealed.SchemeAES256GCM, &zero)
 	if aead != nil || classOf(t, err) != sealed.KeyUnavailable {
 		t.Fatalf("got %v, %v", aead, err)
 	}
@@ -223,7 +226,69 @@ func TestSealingAEADRefusesTheZeroKey(t *testing.T) {
 	}
 	one := zero
 	one[sealed.KeySize-1] = 1
-	if _, err := sealed.NewSealingAEAD(&one); err != nil {
+	for _, scheme := range []byte{sealed.SchemeAES256GCM, sealed.SchemeXAES256GCM} {
+		if aead, err := sealed.NewSealingAEAD(scheme, &zero); aead != nil || classOf(t, err) != sealed.KeyUnavailable {
+			t.Fatalf("scheme %d: got %v, %v", scheme, aead, err)
+		}
+		if _, err := sealed.NewSealingAEAD(scheme, &one); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// Scheme 0x02 seals with a nonce of 24 bytes, names itself in the header
+// and is opened only by its own AEAD.
+func TestSealOpenScheme2(t *testing.T) {
+	aead, err := sealed.NewAEADOf(sealed.SchemeXAES256GCM, testKey)
+	if err != nil {
 		t.Fatal(err)
+	}
+	for _, plaintext := range [][]byte{nil, []byte("a"), bytes.Repeat([]byte{0xAB}, 4096), make([]byte, sealed.MaxPlaintextSize)} {
+		ct := sealed.Seal(aead, "scope", "name", 7, plaintext)
+		if len(ct) != len(plaintext)+sealed.HeaderSize+24+16 || ct[0] != 1 || ct[1] != sealed.SchemeXAES256GCM {
+			t.Fatalf("length %d for %d bytes, header %x", len(ct), len(plaintext), ct[:sealed.HeaderSize])
+		}
+		if g, err := sealed.ParseHeader(ct); err != nil || g != 7 || sealed.SchemeOf(ct) != sealed.SchemeXAES256GCM {
+			t.Fatalf("header: %d, %v", g, err)
+		}
+		got, err := sealed.Open(aead, "scope", "name", ct)
+		if err != nil || got == nil || !bytes.Equal(got, plaintext) {
+			t.Fatalf("opened %d bytes, %v", len(got), err)
+		}
+	}
+	if _, err := sealed.ParseHeader(append(sealed.Seal(aead, "s", "n", 1, make([]byte, sealed.MaxPlaintextSize)), 0)); classOf(t, err) != sealed.InvalidLength {
+		t.Fatalf("one byte too long: %v", err)
+	}
+	ct := sealed.Seal(aead, "scope", "name", 7, []byte("plaintext"))
+	if bytes.Equal(ct, sealed.Seal(aead, "scope", "name", 7, []byte("plaintext"))) {
+		t.Fatal("two values with the same nonce")
+	}
+	for i := range ct {
+		changed := bytes.Clone(ct)
+		changed[i] ^= 1
+		if pt, err := sealed.Open(aead, "scope", "name", changed); err == nil || pt != nil {
+			t.Fatalf("byte %d changed: opened", i)
+		}
+	}
+	for name, open := range map[string]func() ([]byte, error){
+		"other scope":    func() ([]byte, error) { return sealed.Open(aead, "scopf", "name", ct) },
+		"other key name": func() ([]byte, error) { return sealed.Open(aead, "scope", "nam", ct) },
+		"truncated":      func() ([]byte, error) { return sealed.Open(aead, "scope", "name", ct[:sealed.HeaderSize+39]) },
+		// The AEAD of the other scheme under the same key.
+		"scheme 1 AEAD": func() ([]byte, error) { return sealed.Open(newAEAD(t, testKey), "scope", "name", ct) },
+	} {
+		if pt, err := open(); err == nil || pt != nil {
+			t.Errorf("%s: opened", name)
+		}
+	}
+	// A value of scheme 0x01 is not opened by the AEAD of scheme 0x02, and
+	// neither is one whose scheme byte was changed to 0x02.
+	v1 := sealed.Seal(newAEAD(t, testKey), "scope", "name", 7, make([]byte, 64))
+	if _, err := sealed.Open(aead, "scope", "name", v1); classOf(t, err) != sealed.InvalidFormat {
+		t.Fatalf("a value of scheme 0x01: %v", err)
+	}
+	v1[1] = sealed.SchemeXAES256GCM
+	if _, err := sealed.Open(aead, "scope", "name", v1); classOf(t, err) != sealed.AuthenticationFailed {
+		t.Fatalf("a value of scheme 0x01 with the scheme byte changed: %v", err)
 	}
 }
