@@ -21,24 +21,31 @@ import (
 // can fail any of them — also the commit after it applied the grant: the
 // acknowledgment is lost, the record stays.
 type fileDriver struct {
-	mu          sync.Mutex
-	path        string // reported as the main database
-	attached    string // when set, reported as a second database
-	noMain      bool
-	noTable     bool
-	limit       int64
-	allocated   int64
-	enabled     int64
-	missing     bool
-	synchronous int64
-	ignoreSync  bool   // the PRAGMA does not change the setting
-	journal     string // the journal mode; empty stands for delete
-	affected    *int64
-	noCount     bool
-	fail        map[string]error // by the start of the statement, or "=" and the whole statement
+	mu              sync.Mutex
+	path            string // reported as the main database
+	attached        string // when set, reported as a second database
+	noMain          bool
+	noTable         bool
+	limit           int64
+	allocated       int64
+	enabled         int64
+	missing         bool
+	synchronous     int64
+	ignoreSync      bool // the PRAGMA does not change the setting
+	fullfsync       int64
+	ignoreFullfsync bool   // the PRAGMA does not change the setting
+	beginKeeps      bool   // a failing BEGIN has still started the transaction
+	journal         string // the journal mode; empty stands for delete
+	affected        *int64
+	noCount         bool
+	fail            map[string]error // by the start of the statement, or "=" and the whole statement
+
+	cancelOnBegin bool // BEGIN ends the context of the request
+	cancel        context.CancelFunc
 
 	log    []string
 	closed int
+	inTx   int // transactions open on connections that are not closed
 }
 
 func (d *fileDriver) Connect(context.Context) (driver.Conn, error) {
@@ -50,6 +57,12 @@ func (d *fileDriver) Connect(context.Context) (driver.Conn, error) {
 	return &fileConn{d: d}, nil
 }
 func (d *fileDriver) Driver() driver.Driver { return nil }
+
+func (d *fileDriver) open() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.inTx
+}
 
 func (d *fileDriver) count(prefix string) int {
 	d.mu.Lock()
@@ -75,6 +88,10 @@ func (c *fileConn) Close() error {
 	c.d.mu.Lock()
 	defer c.d.mu.Unlock()
 	c.d.closed++
+	if c.inTx {
+		c.inTx = false
+		c.d.inTx--
+	}
 	return nil
 }
 
@@ -103,6 +120,8 @@ func (c *fileConn) QueryContext(_ context.Context, query string, args []driver.N
 		return &fileRows{cols: 3, values: rows}, nil
 	case q == "PRAGMA synchronous":
 		return &fileRows{cols: 1, values: [][]driver.Value{{c.d.synchronous}}}, nil
+	case q == "PRAGMA fullfsync":
+		return &fileRows{cols: 1, values: [][]driver.Value{{c.d.fullfsync}}}, nil
 	case q == "PRAGMA main.journal_mode":
 		if c.inTx {
 			return nil, errors.New("the journal mode was read inside the transaction")
@@ -143,29 +162,42 @@ func (c *fileConn) ExecContext(_ context.Context, query string, args []driver.Na
 		c.d.allocated += c.pending
 		c.pending = 0
 	}
+	if q == "BEGIN IMMEDIATE" && c.d.beginKeeps && !c.inTx {
+		c.inTx = true
+		c.d.inTx++
+		if c.d.cancelOnBegin {
+			c.d.cancel()
+		}
+	}
 	for prefix, err := range c.d.fail {
 		if strings.HasPrefix(q, prefix) || prefix == "="+q {
 			return nil, err
 		}
 	}
 	switch {
-	case q == "PRAGMA synchronous = FULL":
+	case q == "PRAGMA synchronous = EXTRA":
 		if c.inTx {
 			return nil, errors.New("synchronous cannot change inside a transaction")
 		}
 		if !c.d.ignoreSync {
-			c.d.synchronous = 2
+			c.d.synchronous = 3
+		}
+	case q == "PRAGMA fullfsync = ON":
+		if !c.d.ignoreFullfsync {
+			c.d.fullfsync = 1
 		}
 	case q == "BEGIN IMMEDIATE":
 		if c.inTx {
 			return nil, errors.New("cannot start a transaction within a transaction")
 		}
 		c.inTx = true
+		c.d.inTx++
 	case q == "COMMIT" || q == "ROLLBACK":
 		if !c.inTx {
 			return nil, errors.New("no transaction is active")
 		}
 		c.inTx, c.pending = false, 0
+		c.d.inTx--
 	case strings.HasPrefix(q, "UPDATE main.encryption_key_usage"):
 		if !c.inTx || len(args) != 4 || args[1].Value != "k" {
 			return nil, errors.New("unexpected update")
@@ -279,7 +311,7 @@ func TestDriverDoubleGrants(t *testing.T) {
 	if n, err := a.Allocate(ctx, "k", 23, 10); err != nil || n != 10 {
 		t.Fatalf("got %d, %v", n, err)
 	}
-	want := []string{"PRAGMA database_list", "PRAGMA synchronous = FULL", "PRAGMA synchronous", "PRAGMA main.journal_mode", "BEGIN IMMEDIATE", "SELECT", "UPDATE", "COMMIT"}
+	want := []string{"PRAGMA database_list", "PRAGMA synchronous = EXTRA", "PRAGMA synchronous", "PRAGMA fullfsync = ON", "PRAGMA fullfsync", "PRAGMA main.journal_mode", "BEGIN IMMEDIATE", "SELECT", "UPDATE", "COMMIT"}
 	got := d.log[start:]
 	if len(got) != len(want) {
 		t.Fatalf("statements %q", got)
@@ -349,14 +381,19 @@ func TestFailuresRollBack(t *testing.T) {
 		begins, rollbacks int
 		closed            int
 	}{
-		"begin error":       {&fileDriver{limit: 100, enabled: 1, fail: map[string]error{"BEGIN": busy}}, 1, 0, 0},
+		// The roll-back after a failed BEGIN finds no transaction; the
+		// connection stays in the pool.
+		"begin error":       {&fileDriver{limit: 100, enabled: 1, fail: map[string]error{"BEGIN": busy}}, 1, 1, 0},
+		"set fullfsync":     {&fileDriver{limit: 100, enabled: 1, fail: map[string]error{"PRAGMA fullfsync = ON": busy}}, 0, 0, 0},
+		"read fullfsync":    {&fileDriver{limit: 100, enabled: 1, fail: map[string]error{"=PRAGMA fullfsync": busy}}, 0, 0, 0},
+		"fullfsync stays":   {&fileDriver{limit: 100, enabled: 1, ignoreFullfsync: true}, 0, 0, 0},
 		"select error":      {&fileDriver{limit: 100, enabled: 1, fail: map[string]error{"SELECT allocated": busy}}, 1, 1, 0},
 		"update error":      {&fileDriver{limit: 100, enabled: 1, fail: map[string]error{"UPDATE": busy}}, 1, 1, 0},
 		"no row changed":    {&fileDriver{limit: 100, enabled: 1, affected: &zero}, 1, 1, 0},
 		"two rows changed":  {&fileDriver{limit: 100, enabled: 1, affected: &two}, 1, 1, 0},
 		"unknown count":     {&fileDriver{limit: 100, enabled: 1, noCount: true}, 1, 1, 0},
 		"roll-back fails":   {&fileDriver{limit: 100, enabled: 1, fail: map[string]error{"UPDATE": busy, "ROLLBACK": busy}}, 1, 1, 1},
-		"set synchronous":   {&fileDriver{limit: 100, enabled: 1, fail: map[string]error{"PRAGMA synchronous = FULL": busy}}, 0, 0, 0},
+		"set synchronous":   {&fileDriver{limit: 100, enabled: 1, fail: map[string]error{"PRAGMA synchronous = EXTRA": busy}}, 0, 0, 0},
 		"read synchronous":  {&fileDriver{limit: 100, enabled: 1, fail: map[string]error{"=PRAGMA synchronous": busy}}, 0, 0, 0},
 		"synchronous stays": {&fileDriver{limit: 100, enabled: 1, synchronous: 1, ignoreSync: true}, 0, 0, 0},
 		"read journal mode": {&fileDriver{limit: 100, enabled: 1, fail: map[string]error{"PRAGMA main.journal_mode": busy}}, 0, 0, 0},
@@ -376,19 +413,56 @@ func TestFailuresRollBack(t *testing.T) {
 	}
 }
 
-// Only FULL (2) and EXTRA (3) write a commit through before it returns.
+// Only EXTRA (3) keeps a commit after a loss of power in every journal
+// mode: with FULL (2) a deleted journal can come back and undo it.
 func TestSynchronousLevel(t *testing.T) {
 	d := &fileDriver{limit: 100, enabled: 1}
 	a := mustBuild(t, d)
-	d.synchronous, d.ignoreSync = 0, true
-	if n, err := a.Allocate(ctx, "k", 100, 10); err == nil || n != 0 || d.count("BEGIN") != 0 {
-		t.Fatalf("got %d, %v with synchronous OFF", n, err)
-	}
-	for _, level := range []int64{2, 3} {
+	d.ignoreSync = true
+	for _, level := range []int64{0, 1, 2} {
 		d.synchronous = level
-		if n, err := a.Allocate(ctx, "k", 100, 10); err != nil || n != 10 {
-			t.Fatalf("synchronous %d: got %d, %v", level, n, err)
+		if n, err := a.Allocate(ctx, "k", 100, 10); err == nil || n != 0 || d.count("BEGIN") != 0 {
+			t.Fatalf("got %d, %v with synchronous %d", n, err, level)
 		}
+	}
+	d.synchronous = 3
+	if n, err := a.Allocate(ctx, "k", 100, 10); err != nil || n != 10 {
+		t.Fatalf("synchronous EXTRA: got %d, %v", n, err)
+	}
+}
+
+// A driver that stops waiting when the context ends can report an error for
+// a BEGIN IMMEDIATE that SQLite carried out. The transaction, and with it
+// the write lock of the file, must not go back to the pool.
+func TestFailedBeginLeavesNoTransaction(t *testing.T) {
+	interrupted := errors.New("interrupted (9)")
+	d := &fileDriver{limit: 100, enabled: 1, beginKeeps: true, fail: map[string]error{"BEGIN": interrupted}}
+	a := mustBuild(t, d)
+	if n, err := a.Allocate(ctx, "k", 100, 10); n != 0 || !errors.Is(err, interrupted) {
+		t.Fatalf("got %d, %v", n, err)
+	}
+	if d.count("ROLLBACK") != 1 || d.open() != 0 {
+		t.Fatalf("statements %q, %d transactions open", d.log, d.open())
+	}
+	d.mu.Lock()
+	d.fail, d.beginKeeps = nil, false
+	d.mu.Unlock()
+	if n, err := a.Allocate(ctx, "k", 100, 10); err != nil || n != 10 {
+		t.Fatalf("after the failure: got %d, %v", n, err)
+	}
+
+	// The roll-back fails as well and the context has ended: nothing is
+	// known about the connection, so it is thrown away.
+	d = &fileDriver{limit: 100, enabled: 1, beginKeeps: true, cancelOnBegin: true, fail: map[string]error{"BEGIN": interrupted, "ROLLBACK": interrupted}}
+	a = mustBuild(t, d)
+	ended, cancel := context.WithCancel(ctx)
+	defer cancel()
+	d.cancel = cancel
+	if n, err := a.Allocate(ended, "k", 100, 10); n != 0 || err == nil {
+		t.Fatalf("got %d, %v", n, err)
+	}
+	if d.closed != 1 {
+		t.Fatalf("%d connections closed, want the one whose transaction may be open", d.closed)
 	}
 }
 
