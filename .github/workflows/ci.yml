@@ -336,6 +336,17 @@ jobs:
       - name: The model without the re-check seals after the deadline
         run: |
           spec/expect-violation.sh sealWithoutRecheck noLateSeal 'lateSeals: [1-9]'
+      # A real key of scheme 0x02 without a limit: no Consume and no slot.
+      # sealsWithinAllotment is no property of the system; its violation
+      # shows that the model seals more values than the allotment holds.
+      - name: Simulate the model without a limit
+        run: $QUINT run spec/seal.qnt --main=sealUnlimited --invariant=safety --max-steps=40 --max-samples=20000
+      - name: Verify the model without a limit
+        run: $QUINT verify spec/seal.qnt --main=sealUnlimited --invariant=safety --max-steps=20
+      - name: The model without a limit seals without slots, and late without the re-check
+        run: |
+          spec/expect-violation.sh sealUnlimited sealsWithinAllotment 'seals: [3-9]'
+          spec/expect-violation.sh sealUnlimitedWithoutRecheck noLateSeal 'lateSeals: [1-9]'
       # spec/budget.qnt models managed.UsageBudget and its allocator.
       - name: Typecheck the budget model
         run: $QUINT typecheck spec/budget.qnt
@@ -405,5 +416,21 @@ jobs:
           spec/expect-violation.sh managedWithoutRecheck sealsUseTheAppliedState 'sealed(Stale|Revoked|Late) = TRUE'
           spec/expect-violation.sh managedKeepsSlot sealsHaveSlots 'sealedWithOtherSlot = TRUE'
           spec/expect-violation.sh managedLeaseFromAnswer sealsUseTheAppliedState 'sealedLate = TRUE'
+      # The same model with a real key of scheme 0x02 without a limit beside
+      # one with slots. neverSealsWithTheSecondKey is no property of the
+      # system; its violation shows that the model seals with the real key
+      # without a limit.
+      - name: Simulate the joined model with a real key without a limit
+        run: $QUINT run spec/managed.qnt --main=managedMixedLarge --invariant=safety --max-steps=40 --max-samples=200000
+      - name: Verify the joined model with a real key without a limit
+        run: $QUINT verify spec/managed.qnt --main=managedMixed --invariant=safety --backend=tlc
+      - name: The joined model with a real key without a limit reaches its seals and its broken variants violate their properties
+        env:
+          SPEC: spec/managed.qnt
+          BACKEND: tlc
+        run: |
+          spec/expect-violation.sh managedMixed neverSealsWithTheSecondKey 'sealedSecond = TRUE'
+          spec/expect-violation.sh managedMixedWithoutRecheck sealsUseTheAppliedState 'sealed(Stale|Revoked|Late) = TRUE'
+          spec/expect-violation.sh managedMixedKeepsSlot sealsHaveSlots 'sealedWithOtherSlot = TRUE'
           spec/expect-violation.sh managedLostUpdate withinRecord 'managed_allocated = '
           spec/expect-violation.sh managedMVP neverSealsWithTheSecondKey 'sealedSecond = TRUE'

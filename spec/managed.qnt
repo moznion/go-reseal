@@ -23,6 +23,10 @@
 // state was replaced, it starts over with the new one: the slot it took
 // stays spent and it takes another, of the new state's real key.
 //
+// A real key in UNLIMITED is one of scheme 0x02 whose generation declares
+// no limit: a writer takes no slot for it and no process asks the allocator
+// for one.
+//
 // Each process keeps slots per real key and asks the one allocator for a
 // block when it has none. The allocator records a block before it answers,
 // in one step, up to the limit of the key. An answer can be lost.
@@ -31,7 +35,11 @@
 //   - the slots taken plus the slots in memory never exceed what the
 //     allocator recorded, and the record never exceeds the limit,
 //   - every seal uses the real key of the slot its writer holds, so that no
-//     more values are sealed with a real key than slots of it were taken,
+//     more values are sealed with a real key than slots of it were taken;
+//     a seal with a real key without a limit holds no slot, also when the
+//     writer took one for the real key the key set had before,
+//   - no slot of a real key without a limit is ever recorded, kept in
+//     memory or taken,
 //   - no value is sealed under a state other than the applied one, under a
 //     state that does not allow encryption, or LEASE or more after the
 //     refresh that confirmed the applied state began to read the store.
@@ -53,6 +61,8 @@ module managed {
   const KEEP_SLOT: bool
   const ATOMIC: bool
   const FROM_START: bool
+  // The real keys of scheme 0x02 whose generations declare no limit.
+  const UNLIMITED: Set[int]
 
   pure val PROCS = Set(1, 2)
   pure val KEYS = Set(1, 2)
@@ -70,7 +80,7 @@ module managed {
   var refreshing: int -> bool
   var refreshStart: int -> int  // 0 while no refresh is in flight
   // The writer of each process.
-  var writer: int -> str        // "idle", "wantSlot" or "hasSlot"
+  var writer: int -> str        // "idle", "wantSlot" or "ready": it holds its slot or needs none
   var checked: int -> int       // Revision the writer checked
   var slotKey: int -> int       // real key of the slot the writer holds; 0 for none
   // The UsageBudget of each process.
@@ -240,11 +250,16 @@ module managed {
   // The real key of the state the writer checked.
   def wanted(p: int): int = keyOf.get(checked.get(p))
 
-  // The writer checks the applied state and starts to wait for a slot.
+  // What a writer does next for the real key of a Revision: it waits for a
+  // slot, or is ready at once when the key has no limit.
+  def phaseFor(revision: int): str = if (UNLIMITED.contains(keyOf.get(revision))) "ready" else "wantSlot"
+
+  // The writer checks the applied state and starts to wait for a slot,
+  // unless the real key needs none.
   action begin(p: int): bool = all {
     writer.get(p) == "idle",
     usable(p),
-    writer' = writer.set(p, "wantSlot"),
+    writer' = writer.set(p, phaseFor(applied.get(p))),
     checked' = checked.set(p, applied.get(p)),
     slotKey' = slotKey,
     now' = now,
@@ -261,7 +276,7 @@ module managed {
       remaining' = remaining.set((p, key), remaining.get((p, key)) - 1),
       taken' = taken.set(key, taken.get(key) + 1),
       sealedSecond' = sealedSecond,
-      writer' = writer.set(p, "hasSlot"),
+      writer' = writer.set(p, "ready"),
       slotKey' = slotKey.set(p, key),
       checked' = checked,
       request' = request,
@@ -281,7 +296,7 @@ module managed {
     checked.get(p) != applied.get(p),
     usable(p),
     checked' = checked.set(p, applied.get(p)),
-    writer' = if (KEEP_SLOT) writer else writer.set(p, "wantSlot"),
+    writer' = if (KEEP_SLOT) writer else writer.set(p, phaseFor(applied.get(p))),
     slotKey' = if (KEEP_SLOT) slotKey else slotKey.set(p, 0),
     now' = now,
     allocated' = allocated,
@@ -304,14 +319,14 @@ module managed {
   action seal(p: int): bool = {
     val key = wanted(p)
     all {
-      writer.get(p) == "hasSlot",
+      writer.get(p) == "ready",
       RECHECK implies stillGood(p),
       sealedSecond' = (sealedSecond or key == 2),
       taken' = taken,
       sealedStale' = (sealedStale or checked.get(p) != applied.get(p)),
       sealedRevoked' = (sealedRevoked or not(writable.get(checked.get(p)))),
       sealedLate' = (sealedLate or now >= confirmedAt.get(p) + LEASE),
-      sealedWithOtherSlot' = (sealedWithOtherSlot or slotKey.get(p) != key),
+      sealedWithOtherSlot' = (sealedWithOtherSlot or slotKey.get(p) != (if (UNLIMITED.contains(key)) 0 else key)),
       writer' = writer.set(p, "idle"),
       checked' = checked.set(p, 0),
       slotKey' = slotKey.set(p, 0),
@@ -455,8 +470,12 @@ module managed {
 
   // Every seal uses the real key of the slot its writer holds. A writer
   // gives its slot up with the seal, so no more values are sealed with a
-  // real key than slots of it were taken.
+  // real key than slots of it were taken. A seal with a real key without a
+  // limit holds no slot.
   val sealsHaveSlots = not(sealedWithOtherSlot)
+
+  // No slot of a real key without a limit exists anywhere.
+  val noSlotWithoutLimit = UNLIMITED.forall(key => allocated.get(key) == 0 and taken.get(key) == 0 and inMemory(key) == 0)
 
   // No value is sealed under a state other than the applied one, under one
   // that does not allow encryption, or LEASE or more after the refresh
@@ -472,6 +491,7 @@ module managed {
     withinRecord,
     withinLimit,
     sealsHaveSlots,
+    noSlotWithoutLimit,
     sealsUseTheAppliedState,
   }
 }
@@ -479,37 +499,64 @@ module managed {
 // The size a model checker explores in full: every state that two
 // processes, two Revisions, two real keys and a limit of two can reach.
 module managedMVP {
-  import managed(LEASE = 1, MAX_TIME = 2, MAX_REVISION = 2, LIMIT = 2, BLOCK = 1, RECHECK = true, KEEP_SLOT = false, ATOMIC = true, FROM_START = true).*
+  import managed(LEASE = 1, MAX_TIME = 2, MAX_REVISION = 2, LIMIT = 2, BLOCK = 1, RECHECK = true, KEEP_SLOT = false, ATOMIC = true, FROM_START = true, UNLIMITED = Set()).*
 }
 
 // A larger size for random simulation: longer leases, a roll-back to the
 // first real key, and blocks that do not divide the limit.
 module managedLarge {
-  import managed(LEASE = 2, MAX_TIME = 4, MAX_REVISION = 3, LIMIT = 3, BLOCK = 2, RECHECK = true, KEEP_SLOT = false, ATOMIC = true, FROM_START = true).*
+  import managed(LEASE = 2, MAX_TIME = 4, MAX_REVISION = 3, LIMIT = 3, BLOCK = 2, RECHECK = true, KEEP_SLOT = false, ATOMIC = true, FROM_START = true, UNLIMITED = Set()).*
 }
 
 // Deliberately broken variant: the writer does not check again before it
 // seals. Expected to violate sealsUseTheAppliedState.
 module managedWithoutRecheck {
-  import managed(LEASE = 1, MAX_TIME = 2, MAX_REVISION = 2, LIMIT = 2, BLOCK = 1, RECHECK = false, KEEP_SLOT = false, ATOMIC = true, FROM_START = true).*
+  import managed(LEASE = 1, MAX_TIME = 2, MAX_REVISION = 2, LIMIT = 2, BLOCK = 1, RECHECK = false, KEEP_SLOT = false, ATOMIC = true, FROM_START = true, UNLIMITED = Set()).*
 }
 
 // Deliberately broken variant: a writer that starts over with another real
 // key keeps the slot it took for the previous one. Expected to violate
 // sealsHaveSlots.
 module managedKeepsSlot {
-  import managed(LEASE = 1, MAX_TIME = 2, MAX_REVISION = 2, LIMIT = 2, BLOCK = 1, RECHECK = true, KEEP_SLOT = true, ATOMIC = true, FROM_START = true).*
+  import managed(LEASE = 1, MAX_TIME = 2, MAX_REVISION = 2, LIMIT = 2, BLOCK = 1, RECHECK = true, KEEP_SLOT = true, ATOMIC = true, FROM_START = true, UNLIMITED = Set()).*
 }
 
 // Deliberately broken variant: the allocator adds a block to the record it
 // read when the request was sent. Expected to violate withinRecord.
 module managedLostUpdate {
-  import managed(LEASE = 1, MAX_TIME = 2, MAX_REVISION = 2, LIMIT = 2, BLOCK = 1, RECHECK = true, KEEP_SLOT = false, ATOMIC = false, FROM_START = true).*
+  import managed(LEASE = 1, MAX_TIME = 2, MAX_REVISION = 2, LIMIT = 2, BLOCK = 1, RECHECK = true, KEEP_SLOT = false, ATOMIC = false, FROM_START = true, UNLIMITED = Set()).*
 }
 
 // Deliberately broken variant: a lease runs from the answer of the store.
 // Expected to violate sealsUseTheAppliedState: a value is sealed LEASE or
 // more after the refresh began.
 module managedLeaseFromAnswer {
-  import managed(LEASE = 1, MAX_TIME = 2, MAX_REVISION = 2, LIMIT = 2, BLOCK = 1, RECHECK = true, KEEP_SLOT = false, ATOMIC = true, FROM_START = false).*
+  import managed(LEASE = 1, MAX_TIME = 2, MAX_REVISION = 2, LIMIT = 2, BLOCK = 1, RECHECK = true, KEEP_SLOT = false, ATOMIC = true, FROM_START = false, UNLIMITED = Set()).*
+}
+
+// The second real key is one of scheme 0x02 without a limit: the key set
+// switches between a real key with slots and one without, in both
+// directions. The size a model checker explores in full.
+module managedMixed {
+  import managed(LEASE = 1, MAX_TIME = 2, MAX_REVISION = 2, LIMIT = 2, BLOCK = 1, RECHECK = true, KEEP_SLOT = false, ATOMIC = true, FROM_START = true, UNLIMITED = Set(2)).*
+}
+
+// The larger size for random simulation, with the first real key without a
+// limit: the key set starts without slots and can roll back to that.
+module managedMixedLarge {
+  import managed(LEASE = 2, MAX_TIME = 4, MAX_REVISION = 3, LIMIT = 3, BLOCK = 2, RECHECK = true, KEEP_SLOT = false, ATOMIC = true, FROM_START = true, UNLIMITED = Set(1)).*
+}
+
+// Deliberately broken variant: the writer does not check again before it
+// seals with a real key without a limit. Expected to violate
+// sealsUseTheAppliedState.
+module managedMixedWithoutRecheck {
+  import managed(LEASE = 1, MAX_TIME = 2, MAX_REVISION = 2, LIMIT = 2, BLOCK = 1, RECHECK = false, KEEP_SLOT = false, ATOMIC = true, FROM_START = true, UNLIMITED = Set(1, 2)).*
+}
+
+// Deliberately broken variant: a writer that starts over with the real key
+// without a limit keeps the slot it took for the previous one. Expected to
+// violate sealsHaveSlots.
+module managedMixedKeepsSlot {
+  import managed(LEASE = 1, MAX_TIME = 2, MAX_REVISION = 2, LIMIT = 2, BLOCK = 1, RECHECK = true, KEEP_SLOT = true, ATOMIC = true, FROM_START = true, UNLIMITED = Set(2)).*
 }

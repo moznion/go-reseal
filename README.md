@@ -828,7 +828,10 @@ taken, also when the key set switches to the other real key while a
 writer waits, and the rules of the lease. The TLC model checker explores
 every reachable state of a small size (`--backend=tlc`), and a simulation
 covers a larger one. Four variants that drop one rule each must violate a
-property.
+property. Further sizes make one of the real keys a key of scheme `0x02`
+without a limit: they check that no slot of it is ever recorded, kept or
+taken, and that a seal with it holds no slot, also when the writer took one
+for the real key the key set had before.
 
 The code is tested against the lease model and the budget model
 (model-based testing). Quint writes runs of a model as traces; a test makes the code take the same
@@ -855,6 +858,8 @@ check after `Consume`. `spec/expect-violation.sh` checks that it violates
 between the deadline checks, `Consume` and the seal, with several writers
 sharing one real key. It checks that seals never exceed granted slots, that
 slots never come back, and that nothing is sealed at or after the deadline.
+The module `sealUnlimited` is the same path for a real key of scheme `0x02`
+without a limit: no `Consume`, no slot, and the same deadline checks.
 
 `testdata/v1_vectors.json` holds ciphertexts produced independently of this
 implementation (`testdata/gen_vectors.rb`). They are compatibility data: keep
