@@ -243,13 +243,19 @@ the key is enabled for writing, with the same limit the ledger declares. Each
 allocation runs in a short transaction of its own and counts only after its
 commit succeeded.
 
-- The module requires Go 1.25 or later, as the core and `managed` do.
-- The allocator updates the table directly, so its database role can change
-  the usage record. Run it only in a component that is trusted with the
-  record, and give no other role write access to the table.
+- The module requires Go 1.25 or later; the core and `managed` require
+  Go 1.24.
+- Triggers refuse to lower `allocated`, to change the key ID of a row, to
+  delete a row and to truncate the table: a record that goes back hands out
+  slots twice. They guard against mistakes, not against a role that may
+  drop them. Run the allocator only in a component that is trusted with
+  the record, and give no other role write access to the table.
 - Every connection of every writer must resolve `encryption_key_usage` to
   the same table. Pin one schema as the `search_path` in the connection
   settings so that it also holds after a reconnect.
+- A temporary table comes before every schema of the `search_path`. The
+  allocator grants nothing when the name resolves to a temporary or an
+  unlogged table. Revoke `TEMPORARY` on the database from its role.
 - Its errors can contain connection details. `managed.UsageBudget` does not
   pass them on; log them where the allocator runs.
 - After a fail-over or a restore that may have lost committed allocations,
@@ -262,14 +268,20 @@ on MySQL (InnoDB, MySQL 8.0.16 or later):
 allocator, err := mysql.NewAllocator(usageDB) // a small pool of its own
 ```
 
-Create the table from `mysql.Schema` once, and one row per real key as
-above. The notes on the PostgreSQL allocator apply, with these differences:
+Run the statements of `mysql.Schema` in order, once, and create one row
+per real key as above. The notes on the PostgreSQL allocator apply, with these differences:
 
 - Key IDs are stored as bytes in `VARBINARY(255)`: they are compared
   exactly, and an ID longer than 255 bytes is refused.
 - Every connection of every writer must use the same default database. Name
   it in the DSN so that it also holds after a reconnect, and connect to the
-  source server, never to a replica.
+  source server, never to a replica. The allocator refuses a server that
+  reports `read_only`, `super_read_only` or `innodb_read_only`.
+- `TRUNCATE` fires no trigger. Give no account the `DROP` privilege on
+  the table.
+- A `COMMIT` that was sent does not end with the request's context. Set
+  `readTimeout` in the DSN, so that a server that stops answering does
+  not hold the request for as long as the connection lives.
 - A lock wait that timed out is an error of the one request. The allocator
   does not repeat it; `managed.UsageBudget` asks again after its back-off.
 
@@ -289,14 +301,22 @@ allocator, err := sqlite.NewAllocator(ctx, sqlite.Config{
 - The usage record lives in a file of its own. The allocator refuses a file
   that is also a database of the application (also through a link), an
   in-memory database and a connection with another database attached.
-- It never creates the file, the table or a row. Create them once from
-  `sqlite.Schema`; a missing or replaced file is an error, because a record
+- It never creates the file, the table or a row. Create them once with the
+  statements of `sqlite.Schema`, run in order; a missing or replaced file is an error, because a record
   that starts again from zero would hand out slots twice.
 - Every process on the host that uses a real key must open the same file.
   When several hosts or containers share a real key, use an allocator on a
   shared database.
-- Each allocation sets `synchronous` to `FULL` and runs in a
-  `BEGIN IMMEDIATE` transaction on one connection. Set a busy timeout in the
+- Triggers refuse to lower `allocated`, to change the key ID of a row, to
+  delete a row and to insert a row for a key that has one, also with
+  `OR REPLACE`.
+- Each allocation sets `synchronous` to `EXTRA` and `fullfsync` to `ON`
+  and runs in a `BEGIN IMMEDIATE` transaction on one connection. With
+  `FULL`, a loss of power right after a commit can bring a deleted journal
+  back and undo the commit.
+- Open the file with SQLite's file locking. With `nolock=1` in the DSN,
+  processes overwrite each other's allocations, and the allocator cannot
+  see that setting. Set a busy timeout in the
   DSN; a busy file is an error of the one request, and
   `managed.UsageBudget` asks again after its back-off.
 - The connection must keep its journal on disk: with a `journal_mode` other
@@ -404,7 +424,12 @@ one statement per `Load`.
   nobody else changed it, begin that transaction with
   `UPDATE encryption_key_sets SET revision = revision + 1 WHERE key_name = $1 AND revision = $2`
   and go on only when it updated a row.
-- An answer from a database in recovery, such as a standby, is refused.
+- An answer from a database in recovery, such as a standby, is refused. A
+  logical replica, and a server that was promoted while the primary still
+  runs, answer like a primary: keep both out of the store's connection
+  settings.
+- The store returns no key set when a table name resolves to a temporary
+  or an unlogged table.
 - Give the store's role `SELECT` on the two tables and nothing else, and
   write access to the administrator's role only.
 - After a restore of the database to an older state, give every key set a
@@ -418,7 +443,7 @@ The module `github.com/moznion/go-reseal/contrib/mysql` provides the same
 store on MySQL:
 
 ```go
-store, err := mysql.NewKeyStore(db) // connected to the source server
+store, err := mysql.NewKeyStore(db) // a pool used for nothing else, connected to the source server
 ```
 
 Run the statements of `mysql.KeySetSchema` in order, once. The tables, the
@@ -430,11 +455,14 @@ store, with these differences:
 - The store refuses a server that reports `read_only`, `super_read_only` or
   `innodb_read_only`. Run every replica with `read_only` on: a writable
   replica cannot be told from the source.
-- The store refuses a connection without autocommit, whose reads could come
-  from the snapshot of an earlier one, and a connection with the isolation
-  level `READ UNCOMMITTED`, which would read a switch that is not committed.
+- The store reads in a read-only `READ COMMITTED` transaction of its own,
+  so that it neither reuses the snapshot of a transaction left open on the
+  connection nor runs at an isolation level set for the next transaction.
+  It refuses a connection without autocommit and a connection with the
+  isolation level `READ UNCOMMITTED`.
 - `TRUNCATE` fires no trigger. Give the administrator's account no `DROP`
-  privilege on `encryption_key_versions`.
+  privilege on either table; the foreign key protects
+  `encryption_key_sets` only while `foreign_key_checks` is on.
 
 For the processes of one host, the module
 `github.com/moznion/go-reseal/contrib/sqlite` provides a store on a SQLite
@@ -732,8 +760,15 @@ store the application must survive.
 - The same key material always has the same `KeyID`, also under another
   `KeyName`.
 - `KeyProvider` returns the same key for the same ID and is safe for
-  concurrent use, as is `Consume`.
+  concurrent use, as is `Consume`. Nothing is encrypted under a key of 32
+  zero bytes, which a provider returns when it reports no error for a key
+  it did not find.
 - The usage limit described above.
+- A process that holds usage slots is not copied while it runs. A restored
+  snapshot of a virtual machine or a container, a clone or a checkpoint of
+  the process has the same slots in memory a second time, and both copies
+  spend them: the real key is then used beyond its record. Start copies
+  from an image taken before the process started.
 - Old ledgers, key IDs and recovery keys are kept together, and restoring
   from them is tested.
 
