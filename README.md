@@ -170,8 +170,9 @@ scheme: rows that share a `KeyID` name the same one, and the scheme of a
 generation never changes. To move a key set to another scheme, add a
 generation with a new real key and convert the stored values with
 `Reencrypt`. The key set stores of `contrib/postgres`, `contrib/mysql` and
-`contrib/sqlite` have no column for the scheme: the generations they return
-are of `SchemeAES256GCM`.
+`contrib/sqlite` read the scheme of a generation from the column `scheme`
+of `encryption_key_versions`: `1`, the default, or `2`. A current
+generation of scheme `2` may leave `max_encryptions` `NULL`.
 
 The rest of this section is about rows with a limit. With AES-256-GCM and
 random 96-bit nonces, one real key must not
@@ -435,8 +436,8 @@ generation in `encryption_key_versions`; the store only reads them, with
 one statement per `Load`.
 
 - Triggers increase the revision of a key set with every change of its rows
-  and refuse to lower it, to change the real key of a generation and to
-  delete a generation or a key set. To retire a generation, clear its
+  and refuse to lower it, to change the real key or the scheme of a
+  generation and to delete a generation or a key set. To retire a generation, clear its
   permissions.
 - To switch the current generation, clear `can_encrypt` of the old row and
   set it on the new one in one transaction. To change a key set only if
@@ -499,7 +500,7 @@ store, with these differences:
 - The triggers do not depend on `foreign_keys` or `recursive_triggers` of
   the administrator's connection. A key set is inserted once, and a
   statement with `OR REPLACE` that would give a generation another real key
-  or delete the current generation is refused.
+  or another scheme, or delete the current generation, is refused.
 - The store refuses a connection with `PRAGMA read_uncommitted` on, whether
   or not the connection uses a shared cache. In shared-cache mode it would
   read a switch that another connection of the process has not committed.

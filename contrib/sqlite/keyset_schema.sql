@@ -9,8 +9,8 @@
 --
 --   * the revision of a key set increases with every change of its rows and
 --     never goes back;
---   * the real key of a generation never changes, and a generation is never
---     deleted. To retire a generation, clear its permissions.
+--   * the real key and the scheme of a generation never change, and a
+--     generation is never deleted. To retire a generation, clear its permissions.
 --
 -- They do not depend on the settings of the administrator's connection:
 -- neither on foreign_keys nor on recursive_triggers. A statement with OR
@@ -57,9 +57,14 @@ CREATE TABLE encryption_key_versions (
     -- The limit of the real key, equal to max_encryptions of its row in
     -- encryption_key_usage.
     max_encryptions INTEGER CHECK (max_encryptions BETWEEN 1 AND 4294967296),
+    -- The scheme the generation seals with: 1 = AES-256-GCM, 2 =
+    -- XAES-256-GCM. Rows of the same key_id name the same scheme, also in
+    -- different key sets. A current generation of scheme 2 needs no limit;
+    -- without one its encryptions take no usage slot.
+    scheme INTEGER NOT NULL DEFAULT 1 CHECK (scheme IN (1, 2)),
     PRIMARY KEY (key_name, version),
     UNIQUE (key_name, key_id),
-    CHECK (can_encrypt = 0 OR (can_decrypt = 1 AND expires_at IS NOT NULL AND max_encryptions IS NOT NULL))
+    CHECK (can_encrypt = 0 OR (can_decrypt = 1 AND expires_at IS NOT NULL AND (max_encryptions IS NOT NULL OR scheme = 2)))
 ) STRICT, WITHOUT ROWID
 -- statement
 CREATE UNIQUE INDEX encryption_key_versions_current
@@ -92,10 +97,10 @@ CREATE TRIGGER encryption_key_versions_guard_insert BEFORE INSERT ON encryption_
 BEGIN
     SELECT RAISE(ABORT, 'reseal: the key set of the generation does not exist')
     WHERE NOT EXISTS (SELECT 1 FROM encryption_key_sets WHERE key_name = NEW.key_name);
-    SELECT RAISE(ABORT, 'reseal: the generation exists with another real key, or the real key with another generation')
+    SELECT RAISE(ABORT, 'reseal: the generation exists with another real key or another scheme, or the real key with another generation')
     WHERE EXISTS (SELECT 1 FROM encryption_key_versions
                   WHERE key_name = NEW.key_name
-                    AND ((version = NEW.version AND key_id <> NEW.key_id) OR (key_id = NEW.key_id AND version <> NEW.version)));
+                    AND ((version = NEW.version AND (key_id <> NEW.key_id OR scheme <> NEW.scheme)) OR (key_id = NEW.key_id AND version <> NEW.version)));
     SELECT RAISE(ABORT, 'reseal: the key set has another current generation; clear its can_encrypt first')
     WHERE NEW.can_encrypt = 1
       AND EXISTS (SELECT 1 FROM encryption_key_versions
@@ -104,8 +109,8 @@ END
 -- statement
 CREATE TRIGGER encryption_key_versions_guard_update BEFORE UPDATE ON encryption_key_versions
 BEGIN
-    SELECT RAISE(ABORT, 'reseal: the key set, the number and the real key of a generation cannot change')
-    WHERE NEW.key_name <> OLD.key_name OR NEW.version <> OLD.version OR NEW.key_id <> OLD.key_id;
+    SELECT RAISE(ABORT, 'reseal: the key set, the number, the real key and the scheme of a generation cannot change')
+    WHERE NEW.key_name <> OLD.key_name OR NEW.version <> OLD.version OR NEW.key_id <> OLD.key_id OR NEW.scheme <> OLD.scheme;
     SELECT RAISE(ABORT, 'reseal: the key set has another current generation; clear its can_encrypt first')
     WHERE NEW.can_encrypt = 1
       AND EXISTS (SELECT 1 FROM encryption_key_versions
