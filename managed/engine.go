@@ -147,6 +147,8 @@ type KeyNotifier interface {
 // together, and notifications that arrive during it lead to one Refresh.
 // A notification never puts a Refresh off: the delay ends at the latest
 // when the wait that was planned before the notification would have ended.
+// Notifications bring a Refresh forward at most once per second, so that
+// whoever may send them cannot make the Engine load without pause.
 // After a failed Refresh, notifications do not bring the next one forward:
 // it starts when the back-off ends.
 //
@@ -340,6 +342,11 @@ func notifyDelay() time.Duration {
 
 const notifyDelayMax = 100 * time.Millisecond
 
+// notifyInterval is the shortest time between two Refreshes that
+// notifications brought forward. It bounds the load a stream of
+// notifications puts on the store.
+const notifyInterval = time.Second
+
 // poll refreshes until Close. After a success it waits for 90% to 100% of
 // the poll interval; after a failure it waits for a back-off that grows
 // with consecutive failures and never exceeds the poll interval. Neither
@@ -348,7 +355,11 @@ const notifyDelayMax = 100 * time.Millisecond
 func (e *Engine) poll() {
 	defer e.polling.Done()
 	failures := 0
+	// notifiedAt is when the last Refresh that a notification brought
+	// forward started.
+	var notifiedAt time.Time
 	for {
+		byNotification := false
 		d := e.cfg.PollInterval - rand.N(e.cfg.PollInterval/10+1)
 		if failures > 0 {
 			d = min(backoff(failures-1), e.cfg.PollInterval)
@@ -370,7 +381,15 @@ func (e *Engine) poll() {
 			// it off: the delay ends with the planned wait at the
 			// latest. Notifications that arrive during the delay are
 			// answered by the Refresh that follows it.
-			delay := min(notifyDelay(), deadline.Sub(e.now()))
+			delay := notifyDelay()
+			// Whoever may send on the notifier's channel must not make
+			// the Engine load as fast as the store answers: notifications
+			// bring a Refresh forward once per notifyInterval.
+			if since := e.now().Sub(notifiedAt); !notifiedAt.IsZero() && since < notifyInterval {
+				delay = max(delay, notifyInterval-since)
+			}
+			delay = min(delay, deadline.Sub(e.now()))
+			byNotification = delay < deadline.Sub(e.now())
 			if failures > 0 {
 				// The store is failing: a notification does not cut the
 				// back-off short, or a stream of them would keep up the
@@ -400,6 +419,9 @@ func (e *Engine) poll() {
 			case <-e.notified:
 			default:
 			}
+		}
+		if byNotification {
+			notifiedAt = e.now()
 		}
 		if _, err := e.refresh(e.ctx); err != nil {
 			failures++
