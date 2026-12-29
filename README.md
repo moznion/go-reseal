@@ -618,7 +618,10 @@ decision, err := policy.Evaluate(managed.RotationState{
 - Use the allocator's record and its rate, not the number of encryptions:
   slots lost at restarts are gone too.
 - `policy.Generation` returns the ledger row of a new generation with the
-  policy's deadline and limit.
+  policy's scheme, deadline and limit.
+- A policy with `Scheme: reseal.SchemeXAES256GCM` may leave
+  `MaxEncryptions` 0. Then only the deadline is judged: `Allocated` and
+  `PeakRate` are not read, and no decision names the usage as a reason.
 - A state that cannot be true, such as more slots handed out than the
   policy allows, is an error: treat the key as not usable until the records
   and the policy agree.

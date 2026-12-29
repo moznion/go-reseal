@@ -53,6 +53,7 @@
 // allocator grants no more, but writers still spend the slots they
 // reserved; the judgement revokes none of them. The administrator's job
 // evaluates it with its own records and publishes the next generation
-// through the store. The policy never switches or stops anything itself,
+// through the store. A policy of scheme 0x02 may declare no limit; then
+// only the deadline is judged. The policy never switches or stops anything itself,
 // and the Engines enforce the limits of each generation whatever it says.
 package managed
