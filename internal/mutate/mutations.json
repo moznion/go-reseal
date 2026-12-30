@@ -484,6 +484,14 @@
     "run": "Identit"
   },
   {
+    "name": "sqlite identities: a claim is not written through to disk",
+    "module": "contrib/sqlite/integration",
+    "file": "contrib/sqlite/identity.go",
+    "old": "\tif err := durable(ctx, conn); err != nil {\n\t\treturn err\n\t}\n\ttx, err := conn.BeginTx",
+    "new": "\ttx, err := conn.BeginTx",
+    "run": "Identit"
+  },
+  {
     "name": "awskms: a key without a cache has no period",
     "module": "contrib/awskms",
     "file": "contrib/awskms/provider.go",
