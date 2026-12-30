@@ -542,7 +542,14 @@ keys, err := awskms.NewProvider(awskms.Config{
   encryption context `reseal:key_id`, which appears in CloudTrail; pairs of
   your own can be added with `Context`.
 - Disabling the KMS key or removing `kms:Decrypt` stops every process
-  within the cache period. A process does not use a key beyond it.
+  within the cache period. A process does not use a key beyond it. The
+  period counts from before the request to KMS, and an answer that arrives
+  after it is not used.
+- A key leaves the Provider's memory when its cache period ends, also when
+  nobody asks for it again. `MaxKeys` limits how many keys are held,
+  `Forget` erases the key of a retired real key, and `Purge` all of
+  them. Copies that were handed to an Engine are not reached, and Go does
+  not promise to overwrite freed memory.
 - The wrapped key is the only copy of the real key. Keep it for as long as
   a value encrypted with it must be readable.
 - The real keys do not change when the KMS key does, so no value is

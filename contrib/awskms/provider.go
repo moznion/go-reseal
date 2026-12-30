@@ -39,6 +39,21 @@
 // key it holds; where that is too long, revoke the key in the key set
 // store as well.
 //
+// The period of a key counts from before the request to KMS. An answer
+// that arrives after the period is not used: Resolve fails, and the callers
+// that waited for the request ask again. A Provider without a cache has no
+// period, and uses every answer.
+//
+// # Keys in memory
+//
+// The Provider erases a key from its memory when the cache period of the
+// key ends, also when nobody asks for the key again, and holds at most
+// Config.MaxKeys keys. [Provider.Forget] erases the key of a real key that
+// was retired, and [Provider.Purge] all of them. This covers the copies the
+// Provider keeps. The copies that Resolve returned belong to the callers,
+// and Go does not promise that memory which held a key is overwritten when
+// it is freed: a process that held a key can still contain it.
+//
 // # Permissions
 //
 // The permissions on the KMS key decide who can obtain and who can plant a
@@ -112,6 +127,9 @@ const (
 	// a request to KMS.
 	failureHold = time.Second
 	keySize     = 32
+	// DefaultMaxKeys is how many real keys a Provider keeps in memory when
+	// Config.MaxKeys is zero.
+	DefaultMaxKeys = 1024
 )
 
 // Decrypter is the part of the KMS client a Provider uses. *kms.Client
@@ -149,6 +167,11 @@ type Config struct {
 	// off: every Resolve calls Wrapped and KMS, or shares the result of a
 	// request that is in flight for the same real key.
 	CacheDuration time.Duration
+	// MaxKeys is how many real keys the Provider keeps in memory at most.
+	// Zero means DefaultMaxKeys. When a further key arrives, the key whose
+	// cache period ends first is erased; it is requested again when it is
+	// needed. Set it above the number of real keys the process uses.
+	MaxKeys int
 	// OnError, when set, receives the cause of every failed attempt to
 	// obtain a key. The cause can contain identifiers and request
 	// details of AWS: treat it as sensitive. It is called from the
@@ -168,9 +191,13 @@ type Provider struct {
 	now       func() time.Time
 	wall      func(time.Time) time.Time // the wall clock reading of an instant
 
-	mu      sync.Mutex
-	entries map[string]*entry
-	purges  uint64 // how often Purge ran
+	maxKeys int
+	after   func(time.Duration, func()) // runs a function later
+
+	mu       sync.Mutex
+	entries  map[string]*entry
+	purges   uint64 // how often Purge ran
+	sweeping bool   // a sweep is scheduled
 }
 
 var _ reseal.KeyProvider = (*Provider)(nil)
@@ -192,13 +219,20 @@ type request struct {
 	outcome int
 	key     [keySize]byte
 	purges  uint64 // how often Purge had run when the request began
+	dropped bool   // Forget ran for the real key after the request began
+	// The key is used before these times, as in an entry.
+	until, untilWall time.Time
 }
 
 const (
 	abandoned = iota // the caller's context ended
 	succeeded
 	failed
+	late // KMS answered after the cache period
 )
+
+// errLate is the cause OnError receives for an answer that came too late.
+var errLate = errors.New("decrypt: the answer arrived after the cache period of the request")
 
 // NewProvider returns a Provider. It calls neither Wrapped nor KMS; the
 // first Resolve of a real key does.
@@ -222,6 +256,13 @@ func NewProvider(cfg Config) (*Provider, error) {
 	if err := checkContext(cfg.Context); err != nil {
 		return nil, err
 	}
+	maxKeys := cfg.MaxKeys
+	switch {
+	case maxKeys < 0:
+		return nil, fmt.Errorf("%w: the number of keys in memory is negative", ErrInvalidArgument)
+	case maxKeys == 0:
+		maxKeys = DefaultMaxKeys
+	}
 	cache := cfg.CacheDuration
 	if cache == 0 {
 		cache = DefaultCacheDuration
@@ -232,8 +273,9 @@ func NewProvider(cfg Config) (*Provider, error) {
 	}
 	return &Provider{
 		client: cfg.Client, kmsKeyIDs: kmsKeyIDs, wrapped: cfg.Wrapped,
-		context: pairs, cache: cache, onError: cfg.OnError,
-		now: time.Now, wall: func(t time.Time) time.Time { return t.Round(0) }, entries: make(map[string]*entry),
+		context: pairs, cache: cache, onError: cfg.OnError, maxKeys: maxKeys,
+		after: func(d time.Duration, f func()) { time.AfterFunc(d, f) },
+		now:   time.Now, wall: func(t time.Time) time.Time { return t.Round(0) }, entries: make(map[string]*entry),
 	}, nil
 }
 
@@ -241,8 +283,13 @@ func NewProvider(cfg Config) (*Provider, error) {
 // key is within its cache period, and otherwise reads the wrapped key and
 // asks KMS. Callers that ask for the same real key while a request is in
 // flight wait for it and share its result, with or without a cache; after
-// a Purge they wait for it and make their own. For a second after a failure
-// it fails without a request.
+// a Purge or a Forget they wait for it and make their own. For a second
+// after a failure it fails without a request.
+//
+// A key it returns is within its cache period at that time: an answer of
+// KMS that took longer than the period fails the call, and a caller that
+// waited for such a request, or received its key after the period, asks
+// again.
 //
 // It fails with [ErrUnavailable], or with the error of ctx when ctx ended.
 func (p *Provider) Resolve(ctx context.Context, keyID string) ([keySize]byte, error) {
@@ -254,21 +301,24 @@ func (p *Provider) Resolve(ctx context.Context, keyID string) ([keySize]byte, er
 			return [keySize]byte{}, err
 		}
 		p.mu.Lock()
-		e := p.entries[keyID]
-		if e == nil {
-			e = &entry{}
-			p.entries[keyID] = e
-		}
 		now := p.now()
-		if e.hasKey && p.within(now, e) {
+		e := p.entries[keyID]
+		if e != nil && e.hasKey && p.within(now, e.until, e.untilWall) {
 			key := e.key
 			p.mu.Unlock()
 			return key, nil
 		}
+		// What is asked for is not in memory: the time to drop what
+		// nobody may use any more.
+		p.sweep(now)
+		if e = p.entries[keyID]; e == nil {
+			e = &entry{}
+			p.entries[keyID] = e
+		}
 		if r := e.pending; r != nil {
 			// A request from before a purge is not this caller's:
 			// the caller waits until it is over and asks again.
-			purged := r.purges != p.purges
+			purged := r.purges != p.purges || r.dropped
 			p.mu.Unlock()
 			select {
 			case <-r.done:
@@ -280,11 +330,17 @@ func (p *Provider) Resolve(ctx context.Context, keyID string) ([keySize]byte, er
 			}
 			switch r.outcome {
 			case succeeded:
+				// The period of the key may have ended while this
+				// caller was on its way here.
+				if p.cache > 0 && !p.within(p.now(), r.until, r.untilWall) {
+					continue
+				}
 				return r.key, nil
 			case failed:
 				return [keySize]byte{}, fmt.Errorf("%w: the key could not be unwrapped", ErrUnavailable)
 			}
-			// Its caller gave up: ask again.
+			// Its caller gave up, or the answer came too late: ask
+			// again.
 			continue
 		}
 		if !e.failedAt.IsZero() && now.Sub(e.failedAt) >= 0 && now.Sub(e.failedAt) < failureHold {
@@ -316,7 +372,7 @@ func (p *Provider) lead(ctx context.Context, keyID string, e *entry, r *request,
 		e.pending = nil
 		clear(e.key[:])
 		e.hasKey = false
-		if p.purges == r.purges {
+		if p.purges == r.purges && !r.dropped {
 			e.failedAt = p.now()
 		}
 		r.outcome = failed
@@ -329,25 +385,38 @@ func (p *Provider) lead(ctx context.Context, keyID string, e *entry, r *request,
 	e.pending = nil
 	clear(e.key[:])
 	e.hasKey = false
+	// The period counts from before the request: KMS allowed the key at
+	// some time after that.
+	until, untilWall := now.Add(p.cache), p.wall(now).Add(p.cache)
+	if cause == nil && p.cache > 0 && !p.within(p.now(), until, untilWall) {
+		// Nothing says that KMS still allows the key.
+		cause = errLate
+	}
+	current := p.purges == r.purges && !r.dropped
 	switch {
 	case cause == nil:
 		r.key, r.outcome = key, succeeded
-		if p.purges == r.purges {
+		r.until, r.untilWall = until, untilWall
+		if current {
 			e.failedAt = time.Time{}
+			e.until, e.untilWall = until, untilWall
 			if p.cache > 0 {
+				p.makeRoom(e)
 				e.key, e.hasKey = key, true
+				p.sweepLater()
 			}
-			// The period counts from before the request: KMS
-			// allowed the key at some time after that.
-			e.until, e.untilWall = now.Add(p.cache), p.wall(now).Add(p.cache)
 		}
+	case errors.Is(cause, errLate):
+		// The request says nothing about the key either: whoever waits
+		// asks again, and so does the next caller, without a hold.
+		r.outcome = late
 	case ctx.Err() != nil:
 		// The caller gave up; that says nothing about the key.
 		// Whoever waits asks again.
 		r.outcome = abandoned
 	default:
 		r.outcome = failed
-		if p.purges == r.purges {
+		if current {
 			e.failedAt = p.now()
 		}
 	}
@@ -359,7 +428,7 @@ func (p *Provider) lead(ctx context.Context, keyID string, e *entry, r *request,
 		return key, nil
 	}
 	clear(key[:])
-	if err := ctx.Err(); err != nil {
+	if err := ctx.Err(); err != nil && !errors.Is(cause, errLate) {
 		return [keySize]byte{}, err
 	}
 	if p.onError != nil {
@@ -413,12 +482,106 @@ func (p *Provider) unwrap(ctx context.Context, keyID string) ([keySize]byte, err
 	return key, nil
 }
 
-// within reports whether now is inside the cache period of e on the
-// monotonic clock and on the wall clock. The monotonic clock does not see a wall clock that was
+// within reports whether now is before both ends of a cache period: until on the
+// monotonic clock and untilWall on the wall clock. The monotonic clock does not see a wall clock that was
 // set back; the wall clock sees the time a suspended host was away, which
 // the monotonic clock of some systems does not count.
-func (p *Provider) within(now time.Time, e *entry) bool {
-	return now.Before(e.until) && p.wall(now).Before(e.untilWall)
+func (p *Provider) within(now, until, untilWall time.Time) bool {
+	return now.Before(until) && p.wall(now).Before(untilWall)
+}
+
+// sweep erases the keys whose cache period ended and forgets the real keys
+// the Provider knows nothing about any more. The caller holds p.mu.
+func (p *Provider) sweep(now time.Time) {
+	for keyID, e := range p.entries {
+		if e.hasKey && !p.within(now, e.until, e.untilWall) {
+			clear(e.key[:])
+			e.hasKey = false
+		}
+		held := !e.failedAt.IsZero() && now.Sub(e.failedAt) >= 0 && now.Sub(e.failedAt) < failureHold
+		if !e.hasKey && e.pending == nil && !held {
+			delete(p.entries, keyID)
+		}
+	}
+}
+
+// sweepLater schedules a sweep for the end of a cache period, so that a key
+// nobody asks for again does not stay in memory. The caller holds p.mu.
+func (p *Provider) sweepLater() {
+	if p.sweeping {
+		return
+	}
+	p.sweeping = true
+	p.after(p.cache, func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		p.sweeping = false
+		p.sweep(p.now())
+		for _, e := range p.entries {
+			if e.hasKey {
+				p.sweepLater()
+				return
+			}
+		}
+	})
+}
+
+// makeRoom erases keys, the one whose period ends first before the others,
+// until the key of e fits within the limit. The caller holds p.mu.
+func (p *Provider) makeRoom(e *entry) {
+	for {
+		held := 0
+		var first *entry
+		for _, other := range p.entries {
+			if other == e || !other.hasKey {
+				continue
+			}
+			held++
+			if first == nil || other.until.Before(first.until) {
+				first = other
+			}
+		}
+		if held < p.maxKeys {
+			return
+		}
+		clear(first.key[:])
+		first.hasKey = false
+	}
+}
+
+// HeldKeys reports how many real keys are in the Provider's memory. It
+// erases the keys whose cache period ended before it counts.
+func (p *Provider) HeldKeys() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.sweep(p.now())
+	n := 0
+	for _, e := range p.entries {
+		if e.hasKey {
+			n++
+		}
+	}
+	return n
+}
+
+// Forget erases the key of one real key from the Provider's cache and ends
+// the hold of an earlier failure, as Purge does for all of them: call it
+// when a real key is retired. The Provider asks KMS again if the key is
+// resolved afterwards.
+func (p *Provider) Forget(keyID string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e := p.entries[keyID]
+	if e == nil {
+		return
+	}
+	clear(e.key[:])
+	e.hasKey = false
+	if e.pending != nil {
+		e.pending.dropped = true
+		return
+	}
+	delete(p.entries, keyID)
 }
 
 // Purge erases the keys in the Provider's cache and ends the hold of an
@@ -435,12 +598,15 @@ func (p *Provider) Purge() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.purges++
-	for _, e := range p.entries {
+	for keyID, e := range p.entries {
 		clear(e.key[:])
 		e.hasKey = false
 		// Nor does a failure from before the purge hold back the
 		// request after it.
 		e.failedAt = time.Time{}
+		if e.pending == nil {
+			delete(p.entries, keyID)
+		}
 	}
 }
 
