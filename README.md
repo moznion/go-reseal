@@ -250,10 +250,13 @@ and works with any `database/sql` driver. For another database or service,
 implement `managed.KeyMetadataStore`, one method: `Load` returns the state
 of the named key sets from one consistent read of the place where it is
 maintained, not from a cache or a lagging replica, and leaves out a key set
-that does not exist. The place has to increase the `Revision` with every
-change of a key set, never lower it, and never give a generation another
-real key; the Engine refuses an answer that breaks this. The store on
-PostgreSQL:
+that does not exist. It returns when its context ends and is safe for
+concurrent use. The place has to increase the `Revision` with every change
+of a key set, never lower it, and never give a generation another real key.
+A generation that was returned once stays in every later state: to retire
+it, keep its row and clear both of its permissions. The Engine refuses an
+answer that breaks this, and stops encryption when a generation is missing
+or has another real key. The store on PostgreSQL:
 
 ```go
 store, err := postgres.NewKeyStore(db) // connected to the primary
