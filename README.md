@@ -19,7 +19,7 @@ go get github.com/moznion/go-reseal
 |---|---|
 | `Scope` | What a value is for (`ID`) and which key set protects it (`KeyName`). Both are authenticated. |
 | `KeyMetadata` | One ledger row: generation `Version` of key set `KeyName` is the real key `KeyID`. |
-| `KeyProvider` | Returns the 32-byte key for a `KeyID`. |
+| `KeyProvider` | Returns the 32-byte key for a `KeyID`. A `RevocableKeyProvider` also tells the Engine, immediately before a seal, whether the key is still allowed. |
 | `StaticConfig.Consume` | Grants one usage slot of a real key before each encryption. It receives a `UsageRequest` with the key ID and its declared limit. |
 | `Engine` | Built by `NewStatic` from the above. Never changes afterwards. |
 | `Cipher` | An `Engine` bound to one `Scope` by `Engine.For`. |
@@ -544,7 +544,10 @@ keys, err := awskms.NewProvider(awskms.Config{
 - Disabling the KMS key or removing `kms:Decrypt` stops every process
   within the cache period. A process does not use a key beyond it. The
   period counts from before the request to KMS, and an answer that arrives
-  after it is not used.
+  after it is not used. An encryption that waits for its usage slot beyond
+  the period is not sealed with the key from before the wait: the Engine
+  asks the Provider immediately before the seal and starts over with a new
+  request to KMS. A Provider without a cache has no period.
 - A key leaves the Provider's memory when its cache period ends, also when
   nobody asks for it again. `MaxKeys` limits how many keys are held,
   `Forget` erases the key of a retired real key, and `Purge` all of
@@ -867,6 +870,12 @@ sharing one real key. It checks that seals never exceed granted slots, that
 slots never come back, and that nothing is sealed at or after the deadline.
 The module `sealUnlimited` is the same path for a real key of scheme `0x02`
 without a limit: no `Consume`, no slot, and the same deadline checks.
+
+`spec/keyperiod.qnt` models a real key that a key management service
+allows for a period, as a `reseal.RevocableKeyProvider` gives it out:
+requests, late answers, the wait for a usage slot and the withdrawal of the
+key. It checks that nothing is sealed a period or more after the key was
+withdrawn; a variant without the check before the seal must violate that.
 
 `testdata/v1_vectors.json` holds ciphertexts produced independently of this
 implementation (`testdata/gen_vectors.rb`). They are compatibility data: keep

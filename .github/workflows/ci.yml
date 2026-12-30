@@ -347,6 +347,23 @@ jobs:
         run: |
           spec/expect-violation.sh sealUnlimited sealsWithinAllotment 'seals: [3-9]'
           spec/expect-violation.sh sealUnlimitedWithoutRecheck noLateSeal 'lateSeals: [1-9]'
+      # spec/keyperiod.qnt models the time for which a key of a
+      # reseal.RevocableKeyProvider is used. TLC explores every reachable
+      # state. noSealAfterWithdrawal is no property of the system; its
+      # violation shows that the model seals within the period.
+      - name: Typecheck the key period model
+        run: $QUINT typecheck spec/keyperiod.qnt
+      - name: Simulate the key period model
+        run: $QUINT run spec/keyperiod.qnt --main=keyperiodMVP --invariant=safety --max-steps=40 --max-samples=20000
+      - name: Verify the key period model
+        run: $QUINT verify spec/keyperiod.qnt --main=keyperiodMVP --invariant=safety --backend=tlc
+      - name: The key period model seals within the period, and after it without the last check
+        env:
+          SPEC: spec/keyperiod.qnt
+          BACKEND: tlc
+        run: |
+          spec/expect-violation.sh keyperiodMVP noSealAfterWithdrawal '_seals = 1'
+          spec/expect-violation.sh keyperiodWithoutRecheck noSealAfterThePeriod '_lateSeals = 1'
       # spec/budget.qnt models managed.UsageBudget and its allocator.
       - name: Typecheck the budget model
         run: $QUINT typecheck spec/budget.qnt

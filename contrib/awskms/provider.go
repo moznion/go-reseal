@@ -44,6 +44,14 @@
 // that waited for the request ask again. A Provider without a cache has no
 // period, and uses every answer.
 //
+// An encryption waits for its usage slot between resolving the key and
+// sealing. The Provider implements reseal.RevocableKeyProvider, so an
+// Engine asks it immediately before the seal whether the period of the key
+// has ended, and starts over with a new request to KMS when it has. The
+// time between that question and the seal, and the caller's write of the
+// value, are not bounded. Without a cache a key has no period: an
+// encryption that waits is sealed with the key from before the wait.
+//
 // # Keys in memory
 //
 // The Provider erases a key from its memory when the cache period of the
@@ -197,6 +205,7 @@ type Provider struct {
 	mu       sync.Mutex
 	entries  map[string]*entry
 	purges   uint64 // how often Purge ran
+	forgets  uint64 // how often Forget ran
 	sweeping bool   // a sweep is scheduled
 }
 
@@ -218,10 +227,18 @@ type request struct {
 	done    chan struct{}
 	outcome int
 	key     [keySize]byte
-	purges  uint64 // how often Purge had run when the request began
-	dropped bool   // Forget ran for the real key after the request began
-	// The key is used before these times, as in an entry.
+	dropped bool // Forget ran for the real key after the request began
+	period
+}
+
+// period is the time a key that Resolve returned may be used.
+type period struct {
+	// The key is used before these times, as in an entry. Without a cache
+	// there is no such time.
 	until, untilWall time.Time
+	// How often Purge and Forget had run when the key was requested, or
+	// taken from the cache.
+	purges, forgets uint64
 }
 
 const (
@@ -293,20 +310,52 @@ func NewProvider(cfg Config) (*Provider, error) {
 //
 // It fails with [ErrUnavailable], or with the error of ctx when ctx ended.
 func (p *Provider) Resolve(ctx context.Context, keyID string) ([keySize]byte, error) {
+	key, _, err := p.resolve(ctx, keyID)
+	return key, err
+}
+
+var _ reseal.RevocableKeyProvider = (*Provider)(nil)
+
+// ResolveRevocable returns the real key as Resolve does, and a function
+// that reports whether the Provider would still use that key: the cache
+// period of the key has not ended, and neither Purge nor Forget ran since
+// the key was requested. An Engine asks it immediately before it seals a
+// value, so that an encryption that waited for its usage slot beyond the
+// period is not sealed with the key from before the wait.
+//
+// Without a cache the key has no period, and the function reports true
+// until Purge or Forget runs.
+func (p *Provider) ResolveRevocable(ctx context.Context, keyID string) ([keySize]byte, func() bool, error) {
+	key, of, err := p.resolve(ctx, keyID)
+	if err != nil {
+		return key, nil, err
+	}
+	return key, func() bool {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if p.purges != of.purges || p.forgets != of.forgets {
+			return false
+		}
+		return p.cache <= 0 || p.within(p.now(), of.until, of.untilWall)
+	}, nil
+}
+
+func (p *Provider) resolve(ctx context.Context, keyID string) ([keySize]byte, period, error) {
+	fail := func(err error) ([keySize]byte, period, error) { return [keySize]byte{}, period{}, err }
 	if keyID == "" || !utf8.ValidString(keyID) {
-		return [keySize]byte{}, fmt.Errorf("%w: invalid real key ID", ErrUnavailable)
+		return fail(fmt.Errorf("%w: invalid real key ID", ErrUnavailable))
 	}
 	for {
 		if err := ctx.Err(); err != nil {
-			return [keySize]byte{}, err
+			return fail(err)
 		}
 		p.mu.Lock()
 		now := p.now()
 		e := p.entries[keyID]
 		if e != nil && e.hasKey && p.within(now, e.until, e.untilWall) {
-			key := e.key
+			key, of := e.key, period{e.until, e.untilWall, p.purges, p.forgets}
 			p.mu.Unlock()
-			return key, nil
+			return key, of, nil
 		}
 		// What is asked for is not in memory: the time to drop what
 		// nobody may use any more.
@@ -323,7 +372,7 @@ func (p *Provider) Resolve(ctx context.Context, keyID string) ([keySize]byte, er
 			select {
 			case <-r.done:
 			case <-ctx.Done():
-				return [keySize]byte{}, ctx.Err()
+				return fail(ctx.Err())
 			}
 			if purged {
 				continue
@@ -335,9 +384,9 @@ func (p *Provider) Resolve(ctx context.Context, keyID string) ([keySize]byte, er
 				if p.cache > 0 && !p.within(p.now(), r.until, r.untilWall) {
 					continue
 				}
-				return r.key, nil
+				return r.key, r.period, nil
 			case failed:
-				return [keySize]byte{}, fmt.Errorf("%w: the key could not be unwrapped", ErrUnavailable)
+				return fail(fmt.Errorf("%w: the key could not be unwrapped", ErrUnavailable))
 			}
 			// Its caller gave up, or the answer came too late: ask
 			// again.
@@ -345,12 +394,17 @@ func (p *Provider) Resolve(ctx context.Context, keyID string) ([keySize]byte, er
 		}
 		if !e.failedAt.IsZero() && now.Sub(e.failedAt) >= 0 && now.Sub(e.failedAt) < failureHold {
 			p.mu.Unlock()
-			return [keySize]byte{}, fmt.Errorf("%w: the last attempt failed", ErrUnavailable)
+			return fail(fmt.Errorf("%w: the last attempt failed", ErrUnavailable))
 		}
-		r := &request{done: make(chan struct{}), purges: p.purges}
+		r := &request{done: make(chan struct{}), period: period{purges: p.purges, forgets: p.forgets}}
 		e.pending = r
 		p.mu.Unlock()
-		return p.lead(ctx, keyID, e, r, now)
+		key, err := p.lead(ctx, keyID, e, r, now)
+		if err != nil {
+			return fail(err)
+		}
+		// The result of r is written; only this goroutine did.
+		return key, r.period, nil
 	}
 }
 
@@ -571,6 +625,7 @@ func (p *Provider) HeldKeys() int {
 func (p *Provider) Forget(keyID string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.forgets++
 	e := p.entries[keyID]
 	if e == nil {
 		return

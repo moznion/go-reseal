@@ -110,6 +110,28 @@ type KeyProvider interface {
 	Resolve(ctx context.Context, keyID string) ([32]byte, error)
 }
 
+// RevocableKeyProvider is a KeyProvider whose permission to use a key can
+// end: one that keeps a key for a limited time after a key management
+// service allowed it. An Engine uses ResolveRevocable instead of Resolve
+// when its KeyProvider implements this interface.
+//
+// Encrypt and Reencrypt wait between resolving the key and sealing, for as
+// long as Consume takes. They call usable immediately before the seal, with
+// the last check of the encryption deadline, and seal only when it reports
+// true. When it reports false they start over, with a new key and a new
+// usage slot, and fail with ErrKeyUnavailable when the keys of all attempts
+// lapse that way: an Engine of NewStatic makes two attempts, one of the
+// managed package three. Decrypt opens the value right after the key was resolved
+// and does not call usable.
+type RevocableKeyProvider interface {
+	KeyProvider
+	// ResolveRevocable returns the key as Resolve does, and a function
+	// that reports whether the provider still allows the use of the key it
+	// returned. The function must not block, must be safe for concurrent
+	// use, and never reports true again after it reported false.
+	ResolveRevocable(ctx context.Context, keyID string) (key [32]byte, usable func() bool, err error)
+}
+
 // StaticConfig is a key ledger injected at start-up.
 type StaticConfig struct {
 	// Metadata is the ledger. NewStatic copies it.
@@ -169,6 +191,7 @@ func (s *keySet) writable() (KeyMetadata, error) {
 type Engine struct {
 	sets    map[string]*keySet
 	keys    KeyProvider
+	revoke  RevocableKeyProvider // keys, when it implements the interface
 	consume func(ctx context.Context, req UsageRequest) error
 	now     func() time.Time
 }
@@ -271,5 +294,6 @@ func newStatic(cfg StaticConfig, now func() time.Time) (*Engine, error) {
 		set.versions[meta.Version] = meta
 		usedKeyIDs[setKey{meta.KeyName, meta.KeyID}] = struct{}{}
 	}
-	return &Engine{sets: sets, keys: cfg.Keys, consume: cfg.Consume, now: now}, nil
+	revoke, _ := cfg.Keys.(RevocableKeyProvider)
+	return &Engine{sets: sets, keys: cfg.Keys, revoke: revoke, consume: cfg.Consume, now: now}, nil
 }

@@ -1071,34 +1071,54 @@ func (e *Engine) lookup(scope reseal.Scope) (*keySet, error) {
 
 // aead resolves the key and builds the AEAD, for sealing new values or for
 // opening only. It re-checks ctx because Resolve may wait.
-func (e *Engine) aead(ctx context.Context, meta reseal.KeyMetadata, sealing bool) (cipher.AEAD, error) {
-	key, err := e.cfg.Keys.Resolve(ctx, meta.KeyID)
+//
+// usable reports whether the provider still allows the key; it is nil when
+// the provider sets no end to that.
+func (e *Engine) aead(ctx context.Context, meta reseal.KeyMetadata, sealing bool) (aead cipher.AEAD, usable func() bool, err error) {
+	var key [32]byte
+	if revoke, ok := e.cfg.Keys.(reseal.RevocableKeyProvider); ok && sealing {
+		key, usable, err = revoke.ResolveRevocable(ctx, meta.KeyID)
+	} else {
+		key, err = e.cfg.Keys.Resolve(ctx, meta.KeyID)
+	}
 	defer clear(key[:])
 	if cerr := contextError(ctx); cerr != nil {
-		return nil, cerr
+		return nil, nil, cerr
 	}
 	if err != nil {
-		return nil, fmt.Errorf("%w: key provider failed", reseal.ErrKeyUnavailable)
+		return nil, nil, fmt.Errorf("%w: key provider failed", reseal.ErrKeyUnavailable)
 	}
 	build := sealed.NewAEADOf
 	if sealing {
 		build = sealed.NewSealingAEAD
 	}
-	aead, err := build(byte(meta.Scheme), &key)
-	return aead, classified(err)
+	aead, err = build(byte(meta.Scheme), &key)
+	if err != nil {
+		return nil, nil, classified(err)
+	}
+	return aead, usable, nil
 }
 
 // sealAttempts bounds how often one call starts over because the state was
-// replaced while it waited. States change rarely; hitting the bound means
-// the store is switching continuously.
+// replaced, or the key provider's permission for the key ended, while it
+// waited. Both are rare; hitting the bound means the store is switching
+// continuously or the provider keeps withdrawing the key.
 const sealAttempts = 3
 
+// errKeyLapsed reports inside the package that the provider no longer
+// allowed the key when the value was about to be sealed.
+var errKeyLapsed = errors.New("reseal/managed: the key is no longer usable")
+
 func (e *Engine) seal(ctx context.Context, scope reseal.Scope, set *keySet, plaintext []byte) ([]byte, error) {
+	lapsed := false
 	for range sealAttempts {
 		out, err := e.sealOnce(ctx, scope, set, plaintext)
-		if !errors.Is(err, errStateChanged) {
+		if lapsed = errors.Is(err, errKeyLapsed); !lapsed && !errors.Is(err, errStateChanged) {
 			return out, err
 		}
+	}
+	if lapsed {
+		return nil, fmt.Errorf("%w: the key provider withdrew the key before the seal", reseal.ErrKeyUnavailable)
 	}
 	return nil, fmt.Errorf("%w: the key set state kept changing", reseal.ErrKeyUnavailable)
 }
@@ -1121,7 +1141,7 @@ func (e *Engine) sealOnce(ctx context.Context, scope reseal.Scope, set *keySet, 
 	if err != nil {
 		return nil, err
 	}
-	aead, err := e.aead(ctx, meta, true)
+	aead, usable, err := e.aead(ctx, meta, true)
 	if err != nil {
 		// Resolve may have waited, and Close may have ended it.
 		if e.closed.Load() {
@@ -1171,6 +1191,11 @@ func (e *Engine) sealOnce(ctx context.Context, scope reseal.Scope, set *keySet, 
 	if _, _, err := set.writable(e.now(), state); err != nil {
 		return nil, err
 	}
+	// Likewise for the provider's permission to use the key: the slot is
+	// spent, and the call starts over with a new key and a new slot.
+	if usable != nil && !usable() {
+		return nil, errKeyLapsed
+	}
 	return sealed.Seal(aead, scope.ID, scope.KeyName, meta.Version, plaintext), nil
 }
 
@@ -1203,7 +1228,7 @@ func (e *Engine) open(ctx context.Context, scope reseal.Scope, set *keySet, ciph
 	if scheme := sealed.SchemeOf(ciphertext); scheme != byte(meta.Scheme) {
 		return nil, fmt.Errorf("%w: scheme ID 0x%02x is not the scheme of generation %d", reseal.ErrInvalidFormat, scheme, generation)
 	}
-	aead, err := e.aead(ctx, meta, false)
+	aead, _, err := e.aead(ctx, meta, false)
 	if err != nil {
 		if e.closed.Load() {
 			return nil, ErrClosed
