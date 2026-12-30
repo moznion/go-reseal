@@ -8,7 +8,7 @@ trap 'rm -rf "$repo"' EXIT
 cd "$repo"
 git init -q
 mkdir -p .github/scripts contrib/a contrib/b/v2 contrib/c untracked
-cp "$scripts/release-check.sh" "$scripts/pin-modules.sh" .github/scripts/
+cp "$scripts/release-check.sh" "$scripts/pin-modules.sh" "$scripts/semver.sh" .github/scripts/
 root=github.com/moznion/go-reseal
 printf 'module %s\n\ngo 1.25\n' "$root" > go.mod
 printf 'module %s/contrib/a\n\ngo 1.25\n\nrequire %s v0.0.0\n\nreplace %s => ../..\n' "$root" "$root" "$root" > contrib/a/go.mod
@@ -44,12 +44,26 @@ accepts v1.2.3 "dir=. version=v1.2.3 major=1 prerelease="
 accepts v0.1.0 "dir=. version=v0.1.0 major=0 prerelease="
 accepts v1.0.0-rc.1 "dir=. version=v1.0.0-rc.1 major=1 prerelease=true"
 accepts contrib/b/v2/v2.0.1 "dir=contrib/b/v2 version=v2.0.1 major=2 prerelease="
+# A numeric identifier of a prerelease has no leading zero; one with a
+# letter or a hyphen may begin with a zero.
+accepts v1.2.3-0 "dir=. version=v1.2.3-0 major=1 prerelease=true"
+accepts v1.2.3-01a "dir=. version=v1.2.3-01a major=1 prerelease=true"
+accepts v1.2.3-0-1 "dir=. version=v1.2.3-0-1 major=1 prerelease=true"
+accepts v1.2.3-rc.0.10 "dir=. version=v1.2.3-rc.0.10 major=1 prerelease=true"
 
 refuses 1.2.3 "names no module version"
 refuses release-1 "names no module version"
 refuses v1.2 "not a semantic version"
 refuses v01.2.3 "not a semantic version"
 refuses v1.2.3+build "not a semantic version"
+refuses v1.2.3-01 "not a semantic version"
+refuses v1.2.3-rc.01 "not a semantic version"
+refuses v1.2.3-00 "not a semantic version"
+refuses v1.2.3-1.02.x "not a semantic version"
+refuses v1.2.3- "not a semantic version"
+refuses v1.2.3-rc..1 "not a semantic version"
+refuses v1.2.3-rc. "not a semantic version"
+refuses v1.2.3-rc_1 "not a semantic version"
 refuses 'v1.2.3;echo' "not a semantic version"
 refuses contrib/a/vnext "not a semantic version"
 refuses v2.0.0 "does not end in /v2"
@@ -73,9 +87,18 @@ got=$(cd contrib/c && go mod edit -json | jq -r '([.Require[] | .Path + "@" + .V
 if [ "$got" != "$want" ]; then
   echo "FAIL pin: contrib/c is '$got', want '$want'"; failures=$((failures + 1))
 fi
-if .github/scripts/pin-modules.sh 1.4.0 > /dev/null 2>&1; then
-  echo "FAIL pin: accepted 1.4.0"; failures=$((failures + 1))
+# A version that is refused changes no go.mod.
+pinned=$(cat go.mod contrib/*/go.mod contrib/b/v2/go.mod)
+for version in 1.4.0 v1.4 v1.4.0-01 v1.4.0-rc.01; do
+  if .github/scripts/pin-modules.sh "$version" > /dev/null 2>&1; then
+    echo "FAIL pin: accepted $version"; failures=$((failures + 1))
+  fi
+done
+if [ "$pinned" != "$(cat go.mod contrib/*/go.mod contrib/b/v2/go.mod)" ]; then
+  echo "FAIL pin: a refused version changed a go.mod"; failures=$((failures + 1))
 fi
+.github/scripts/pin-modules.sh v1.5.0-rc.1 > /dev/null
+accepts contrib/a/v1.5.0-rc.1 "dir=contrib/a version=v1.5.0-rc.1 major=1 prerelease=true"
 
 if [ "$failures" -ne 0 ]; then
   echo "$failures failures"

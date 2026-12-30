@@ -21,8 +21,9 @@ if [ "$#" -ne 1 ]; then
   exit 2
 fi
 version=$1
-semver='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
-if ! [[ $version =~ $semver ]]; then
+# shellcheck source=.github/scripts/semver.sh
+. "$(dirname "$0")/semver.sh"
+if ! semver_parse "$version"; then
   echo "$version is not a semantic version" >&2
   exit 1
 fi
