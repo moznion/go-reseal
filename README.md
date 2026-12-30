@@ -471,10 +471,10 @@ decision, err := policy.Evaluate(managed.RotationState{
 ```
 
 - `RotationStop`: the deadline has come (`RotationAgeReached`) or the
-  planned number of encryptions is reached (`RotationUsageReached`); switch
-  at once. From the deadline on every Engine refuses to encrypt. The
-  library does not count encryptions, so writers go on after the planned
-  number until the switch reaches them.
+  planned number of encryptions is reached or exceeded
+  (`RotationUsageReached`); switch at once. From the deadline on every
+  Engine refuses to encrypt. The library does not count encryptions, so
+  writers go on after the planned number until the switch reaches them.
 - `RotationPrepare`: the deadline, or the planned number at `PeakRate`, is
   within `PrepareWithin`. At 1000 per second a key of 10^9 lasts about
   11.6 days, far less than 90 days.

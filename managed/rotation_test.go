@@ -70,7 +70,6 @@ func TestRotationStateValidation(t *testing.T) {
 		"no activation":         func(s *managed.RotationState) { s.ActivatedAt = time.Time{} },
 		"no evaluation time":    func(s *managed.RotationState) { s.Now = time.Time{} },
 		"before the activation": func(s *managed.RotationState) { s.Now = activated.Add(-time.Nanosecond) },
-		"over the limit":        func(s *managed.RotationState) { s.Allocated = policy.MaxEncryptions + 1 },
 		"negative rate":         func(s *managed.RotationState) { s.PeakRate = -0.1 },
 		"rate not a number":     func(s *managed.RotationState) { s.PeakRate = math.NaN() },
 		"no generation":         func(s *managed.RotationState) { s.Generations = 0 },
@@ -110,6 +109,11 @@ func TestRotationBoundaries(t *testing.T) {
 
 		"both near":    {managed.RotationState{Now: expires.Add(-day), Allocated: 999_999_000, PeakRate: 1}, want{managed.RotationPrepare, []managed.RotationReason{managed.RotationAgeNear, managed.RotationUsageNear}}},
 		"both reached": {managed.RotationState{Now: expires, Allocated: 1_000_000_000, PeakRate: 1}, want{managed.RotationStop, []managed.RotationReason{managed.RotationAgeReached, managed.RotationUsageReached}}},
+		// Writers go on after the planned number, so an evaluation can find
+		// more than it without ever having found exactly it.
+		"one over":             {managed.RotationState{Now: activated, Allocated: 1_000_000_001}, want{managed.RotationStop, []managed.RotationReason{managed.RotationUsageReached}}},
+		"far over":             {managed.RotationState{Now: activated, Allocated: math.MaxUint64, PeakRate: 1000}, want{managed.RotationStop, []managed.RotationReason{managed.RotationUsageReached}}},
+		"over at the deadline": {managed.RotationState{Now: expires, Allocated: math.MaxUint64, PeakRate: 1}, want{managed.RotationStop, []managed.RotationReason{managed.RotationAgeReached, managed.RotationUsageReached}}},
 		// A reached limit is not also reported as near.
 		"reached and near": {managed.RotationState{Now: expires.Add(-day), Allocated: 1_000_000_000, PeakRate: 1}, want{managed.RotationStop, []managed.RotationReason{managed.RotationUsageReached}}},
 	} {
@@ -119,7 +123,11 @@ func TestRotationBoundaries(t *testing.T) {
 		if d.Action != tc.want.action || !reflect.DeepEqual(d.Reasons, tc.want.reasons) {
 			t.Errorf("%s: %v %v, want %v %v", name, d.Action, d.Reasons, tc.want.action, tc.want.reasons)
 		}
-		if !d.ExpiresAt.Equal(expires) || d.RemainingSlots != policy.MaxEncryptions-s.Allocated {
+		var remaining uint64
+		if s.Allocated < policy.MaxEncryptions {
+			remaining = policy.MaxEncryptions - s.Allocated
+		}
+		if !d.ExpiresAt.Equal(expires) || d.RemainingSlots != remaining || (remaining == 0 && d.ExhaustedIn != 0) {
 			t.Errorf("%s: %+v", name, d)
 		}
 	}
@@ -243,6 +251,18 @@ func TestRotationNames(t *testing.T) {
 	}
 }
 
+// randomCount draws a number of encryptions: mostly up to the planned one,
+// sometimes just over it or as far over it as the type allows.
+func randomCount(r *rand.Rand, planned uint64) uint64 {
+	switch r.IntN(8) {
+	case 0:
+		return planned + 1
+	case 1:
+		return math.MaxUint64
+	}
+	return uint64(r.IntN(int(planned) + 1))
+}
+
 // randomCase draws a valid policy and state with small numbers, so that the
 // boundaries are hit often.
 func randomCase(r *rand.Rand) (managed.RotationPolicy, managed.RotationState) {
@@ -255,7 +275,7 @@ func randomCase(r *rand.Rand) (managed.RotationPolicy, managed.RotationState) {
 	s := managed.RotationState{
 		ActivatedAt: activated,
 		Now:         activated.Add(time.Duration(r.IntN(30)) * time.Second),
-		Allocated:   uint64(r.IntN(int(p.MaxEncryptions) + 1)),
+		Allocated:   randomCount(r, p.MaxEncryptions),
 		PeakRate:    []float64{0, 0.5, 1, 3}[r.IntN(4)],
 		Generations: 1 + r.IntN(5),
 	}
@@ -274,8 +294,11 @@ func TestRotationProperties(t *testing.T) {
 			return false
 		}
 		age := s.Now.Sub(s.ActivatedAt)
-		remaining := p.MaxEncryptions - s.Allocated
-		expired, exhausted := age >= p.MaxAge, remaining == 0
+		expired, exhausted := age >= p.MaxAge, s.Allocated >= p.MaxEncryptions
+		var remaining uint64
+		if !exhausted {
+			remaining = p.MaxEncryptions - s.Allocated
+		}
 		ageNear := p.MaxAge-age <= p.PrepareWithin
 		// remaining / rate <= PrepareWithin, without a division.
 		usageNear := s.PeakRate > 0 && float64(remaining) <= s.PeakRate*p.PrepareWithin.Seconds()
@@ -301,7 +324,7 @@ func TestRotationProperties(t *testing.T) {
 			}
 		}
 		ok := d.Action == want && reflect.DeepEqual(d.Reasons, reasons) &&
-			d.RemainingSlots == remaining && d.ExpiresAt.Equal(s.ActivatedAt.Add(p.MaxAge)) &&
+			d.RemainingSlots == remaining && (!exhausted || d.ExhaustedIn == 0) && d.ExpiresAt.Equal(s.ActivatedAt.Add(p.MaxAge)) &&
 			d.MigrationDue == (s.Generations > p.TargetGenerations)
 		if !ok {
 			t.Logf("%+v %+v: %+v, want %v %v", p, s, d, want, reasons)
@@ -328,7 +351,7 @@ func TestRotationIsMonotonic(t *testing.T) {
 		}
 		later := s
 		later.Now = s.Now.Add(time.Duration(r.IntN(10)) * time.Second)
-		later.Allocated = s.Allocated + uint64(r.IntN(int(p.MaxEncryptions-s.Allocated)+1))
+		later.Allocated = max(s.Allocated, randomCount(r, p.MaxEncryptions))
 		after, err := p.Evaluate(later)
 		if err != nil {
 			return false
@@ -432,7 +455,8 @@ func TestRotationWithoutALimit(t *testing.T) {
 	if d.Action != managed.RotationStop || !reflect.DeepEqual(d.Reasons, []managed.RotationReason{managed.RotationUsageReached}) || d.RemainingSlots != 0 {
 		t.Fatalf("%+v", d)
 	}
-	if _, err := p.Evaluate(managed.RotationState{ActivatedAt: activated, Now: activated, Allocated: 101, Generations: 1}); !errors.Is(err, managed.ErrInvalidState) {
-		t.Fatalf("over the limit: %v", err)
+	d = evaluate(t, p, managed.RotationState{ActivatedAt: activated, Now: activated, Allocated: 101, Generations: 1})
+	if d.Action != managed.RotationStop || !reflect.DeepEqual(d.Reasons, []managed.RotationReason{managed.RotationUsageReached}) || d.RemainingSlots != 0 {
+		t.Fatalf("over the limit: %+v", d)
 	}
 }

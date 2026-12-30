@@ -231,13 +231,13 @@ RotationPolicy of managed takes as its configuration the maximum age, the maximu
 
 | Decision | Condition |
 |---|---|
-| Stop writing | The expiry was reached, or the planned number of encryptions was reached. The management process switches to the next generation at once |
+| Stop writing | The expiry was reached, or the planned number of encryptions was reached or exceeded. The management process switches to the next generation at once |
 | Prepare a switch | The time left until the expiry, or until the planned number is reached at the maximum rate, is no longer than the time needed for the preparation |
 | Continue | Neither of the above |
 
 What happens after "stop writing" depends on the reason. If the expiry was reached, every Engine refuses new encryptions. If the planned number was reached, the writers continue to encrypt until the switch reaches them.
 
-When the number of generations in production exceeds the target, the policy also reports, separately from the decision, that old generations need to be migrated. A state in which the records do not fit the configuration, such as more encryptions than planned, is an error.
+When the number of generations in production exceeds the target, the policy also reports, separately from the decision, that old generations need to be migrated. Records that cannot be true, such as an evaluation before the key was enabled, are an error. More encryptions than planned are not: the decision is then to stop writing.
 
 #### Who decides and who carries it out
 
