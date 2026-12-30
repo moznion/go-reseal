@@ -35,7 +35,8 @@ type Scope struct {
 // KeyProvider returns a key that sealed under another KeyID before, or
 // another key than the KeyID sealed with before. The check does not reach
 // other Engines, other processes or earlier runs, so the rule stays the
-// operator's to keep. Generate every real key as 32 bytes from a
+// operator's to keep: decrypt a stored value of the current generation before
+// a process begins to write. Generate every real key as 32 bytes from a
 // cryptographic random source, which makes two equal keys an error of the
 // configuration and not a matter of chance.
 type KeyMetadata struct {
@@ -83,27 +84,6 @@ type KeyProvider interface {
 	Resolve(ctx context.Context, keyID string) ([32]byte, error)
 }
 
-// RevocableKeyProvider is a KeyProvider whose permission to use a key can
-// end: one that keeps a key for a limited time after a key management
-// service allowed it. An Engine uses ResolveRevocable instead of Resolve
-// when its KeyProvider implements this interface.
-//
-// Encrypt and Reencrypt call usable immediately before the seal, with the
-// last check of the encryption deadline, and seal only when it reports
-// true. When it reports false they start over with a new key, and fail with
-// ErrKeyUnavailable when the keys of all attempts lapse that way: an Engine
-// of NewStatic makes two attempts, one of the managed package three.
-// Decrypt opens the value right after the key was resolved and does not
-// call usable.
-type RevocableKeyProvider interface {
-	KeyProvider
-	// ResolveRevocable returns the key as Resolve does, and a function
-	// that reports whether the provider still allows the use of the key it
-	// returned. The function must not block, must be safe for concurrent
-	// use, and never reports true again after it reported false.
-	ResolveRevocable(ctx context.Context, keyID string) (key [32]byte, usable func() bool, err error)
-}
-
 // StaticConfig is a key ledger injected at start-up.
 type StaticConfig struct {
 	// Metadata is the ledger. NewStatic copies it.
@@ -144,9 +124,8 @@ func (s *keySet) writable() (KeyMetadata, error) {
 // An Engine never changes after construction. To switch the encryption
 // generation, build a new Engine and new Ciphers from the new ledger.
 type Engine struct {
-	sets   map[string]*keySet
-	keys   KeyProvider
-	revoke RevocableKeyProvider // keys, when it implements the interface
+	sets map[string]*keySet
+	keys KeyProvider
 	// identity holds which key each real key ID sealed with.
 	identity sealed.KeyRegistry
 	now      func() time.Time
@@ -223,6 +202,5 @@ func newStatic(cfg StaticConfig, now func() time.Time) (*Engine, error) {
 		set.versions[meta.Version] = meta
 		usedKeyIDs[setKey{meta.KeyName, meta.KeyID}] = struct{}{}
 	}
-	revoke, _ := cfg.Keys.(RevocableKeyProvider)
-	return &Engine{sets: sets, keys: cfg.Keys, revoke: revoke, now: now, unbound: cfg.Unbound}, nil
+	return &Engine{sets: sets, keys: cfg.Keys, now: now, unbound: cfg.Unbound}, nil
 }

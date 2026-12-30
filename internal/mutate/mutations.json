@@ -205,239 +205,6 @@
     "new": "\tif _, _, err := set.writable(e.now(), state); err != nil {"
   },
   {
-    "name": "managed: the store of identities is not asked",
-    "module": ".",
-    "file": "managed/engine.go",
-    "old": "\tif e.cfg.Identities != nil {\n\t\tclaim, cancel",
-    "new": "\tif false {\n\t\tclaim, cancel"
-  },
-  {
-    "name": "managed: a store of identities that fails is ignored",
-    "module": ".",
-    "file": "managed/engine.go",
-    "old": "\t\tif err != nil || late {\n\t\t\treturn fmt.Errorf(\"%w: the identity of the real key is not confirmed\", reseal.ErrKeyUnavailable)\n\t\t}",
-    "new": "\t\t_, _ = err, late"
-  },
-  {
-    "name": "managed: a confirmation of an identity after LoadTimeout is used",
-    "module": ".",
-    "file": "managed/engine.go",
-    "old": "\t\tif err != nil || late {",
-    "new": "\t\tif err != nil || (late && false) {"
-  },
-  {
-    "name": "managed: an identity is remembered before the store confirms it",
-    "module": ".",
-    "file": "managed/engine.go",
-    "old": "\t// A contradiction this Engine can see needs no question to the store.\n\tif e.cfg.Identities != nil {",
-    "new": "\t_ = e.identity.Record(keyID, print)\n\tif e.cfg.Identities != nil {"
-  },
-  {
-    "name": "managed: a panic of the store of identities is not caught",
-    "module": ".",
-    "file": "managed/engine.go",
-    "old": "\t\tif recover() != nil {\n\t\t\terr = errors.New(\"the store of identities panicked\")\n\t\t}",
-    "new": ""
-  },
-  {
-    "name": "managed: the error of the store of identities is quoted",
-    "module": ".",
-    "file": "managed/engine.go",
-    "old": "return fmt.Errorf(\"%w: the identity of the real key is not confirmed\", reseal.ErrKeyUnavailable)",
-    "new": "return fmt.Errorf(\"%w: %v\", reseal.ErrKeyUnavailable, err)"
-  },
-  {
-    "name": "postgres identities: a temporary table confirms the claim",
-    "module": "contrib/postgres/integration",
-    "file": "contrib/postgres/identity.go",
-    "old": "\tif !permanent.Bool {\n\t\treturn ErrNotPermanent\n\t}\n\tif recorded != 1",
-    "new": "\tif recorded != 1",
-    "run": "Identit"
-  },
-  {
-    "name": "postgres identities: a conflict is accepted",
-    "module": "contrib/postgres/integration",
-    "file": "contrib/postgres/identity.go",
-    "old": "\tif recorded != 1 {\n\t\treturn managed.ErrKeyIdentityConflict\n\t}",
-    "new": "",
-    "run": "Identit"
-  },
-  {
-    "name": "postgres identities: one key under two real key IDs",
-    "module": "contrib/postgres/integration",
-    "file": "contrib/postgres/identity_schema.sql",
-    "old": "bytea NOT NULL UNIQUE CHECK",
-    "new": "bytea NOT NULL CHECK",
-    "run": "Identit"
-  },
-  {
-    "name": "postgres identities: an identity can be updated",
-    "module": "contrib/postgres/integration",
-    "file": "contrib/postgres/identity_schema.sql",
-    "old": "BEFORE UPDATE OR DELETE ON encryption_key_identities",
-    "new": "BEFORE DELETE ON encryption_key_identities",
-    "run": "Identit"
-  },
-  {
-    "name": "postgres identities: the table can be truncated",
-    "module": "contrib/postgres/integration",
-    "file": "contrib/postgres/identity_schema.sql",
-    "old": "BEFORE TRUNCATE ON encryption_key_identities",
-    "new": "BEFORE TRUNCATE ON encryption_key_identities\n    WHEN (false)",
-    "run": "Identit"
-  },
-  {
-    "name": "postgres identities: InSchema is ignored",
-    "module": "contrib/postgres/integration",
-    "file": "contrib/postgres/identity.go",
-    "old": "return &IdentityStore{db: db, claim: o.in(claimIdentity), read: o.in(readIdentity)}, nil",
-    "new": "_ = o\n\treturn &IdentityStore{db: db, claim: claimIdentity, read: readIdentity}, nil",
-    "run": "Identit"
-  },
-  {
-    "name": "postgres identities: the commit of a claim does not wait for the disk",
-    "module": "contrib/postgres/integration",
-    "file": "contrib/postgres/identity.go",
-    "old": "tx.QueryRowContext(ctx, prepare).Scan(&synchronous, &fsync, &recovery)",
-    "new": "tx.QueryRowContext(ctx, \"SELECT 'on', 'on', false\").Scan(&synchronous, &fsync, &recovery)",
-    "run": "Identit"
-  },
-  {
-    "name": "postgres identities: a claim is confirmed without its commit",
-    "module": "contrib/postgres/integration",
-    "file": "contrib/postgres/identity.go",
-    "old": "\tif err := tx.Commit(); err != nil {\n\t\treturn fmt.Errorf(\"reseal/postgres: claim a key identity: commit: %w\", err)\n\t}\n\treturn nil",
-    "new": "\treturn nil",
-    "run": "Identit"
-  },
-  {
-    "name": "mysql identities: a temporary table is used",
-    "module": "contrib/mysql",
-    "file": "contrib/mysql/identity.go",
-    "old": "\tif err := s.opts.usable(ctx, tx, \"encryption_key_identities\"); err != nil {\n\t\treturn err\n\t}",
-    "new": "",
-    "run": "Identit"
-  },
-  {
-    "name": "mysql identities: a claim is confirmed without its commit",
-    "module": "contrib/mysql",
-    "file": "contrib/mysql/identity.go",
-    "old": "\tcase recorded == 1:\n\t\tif err := tx.Commit(); err != nil {\n\t\t\treturn fmt.Errorf(\"reseal/mysql: claim a key identity: commit: %w\", err)\n\t\t}\n\t\treturn nil",
-    "new": "\tcase recorded == 1:\n\t\treturn nil",
-    "run": "Identit"
-  },
-  {
-    "name": "mysql identities: a commit that fails confirms the claim",
-    "module": "contrib/mysql",
-    "file": "contrib/mysql/identity.go",
-    "old": "\t\tif err := tx.Commit(); err != nil {\n\t\t\treturn fmt.Errorf(\"reseal/mysql: claim a key identity: commit: %w\", err)\n\t\t}",
-    "new": "\t\t_ = tx.Commit()",
-    "run": "Identit"
-  },
-  {
-    "name": "mysql identities: a server that can lose a commit confirms the claim",
-    "module": "contrib/mysql",
-    "file": "contrib/mysql/identity.go",
-    "old": "\tif durable != 1 {\n\t\treturn fmt.Errorf(\"%w: innodb_flush_log_at_trx_commit and sync_binlog must be 1\", ErrNotDurable)\n\t}",
-    "new": "\t_ = durable",
-    "run": "Identit"
-  },
-  {
-    "name": "mysql identities: a read-only server confirms the claim",
-    "module": "contrib/mysql",
-    "file": "contrib/mysql/identity.go",
-    "old": "\tif readOnly != 0 {\n\t\treturn ErrNotPrimary\n\t}\n\tif durable",
-    "new": "\tif durable",
-    "run": "Identit"
-  },
-  {
-    "name": "mysql identities: a conflict is accepted",
-    "module": "contrib/mysql",
-    "file": "contrib/mysql/identity.go",
-    "old": "\tcase rows > 0:\n\t\treturn managed.ErrKeyIdentityConflict",
-    "new": "\tcase rows > 0:\n\t\treturn nil",
-    "run": "Identit"
-  },
-  {
-    "name": "mysql identities: one key under two real key IDs",
-    "module": "contrib/mysql",
-    "file": "contrib/mysql/identity_schema.sql",
-    "old": "    UNIQUE KEY encryption_key_identities_fingerprint (fingerprint),\n",
-    "new": "",
-    "run": "Identit"
-  },
-  {
-    "name": "mysql identities: an identity can be deleted",
-    "module": "contrib/mysql",
-    "file": "contrib/mysql/identity_schema.sql",
-    "old": "BEFORE DELETE ON encryption_key_identities FOR EACH ROW\n    SIGNAL SQLSTATE '45000'",
-    "new": "BEFORE DELETE ON encryption_key_identities FOR EACH ROW\n    SIGNAL SQLSTATE '01000'",
-    "run": "Identit"
-  },
-  {
-    "name": "mysql identities: a short fingerprint is stored",
-    "module": "contrib/mysql",
-    "file": "contrib/mysql/identity_schema.sql",
-    "old": "CHECK (LENGTH(fingerprint) = 32)",
-    "new": "CHECK (LENGTH(fingerprint) <= 32)",
-    "run": "Identit"
-  },
-  {
-    "name": "sqlite identities: a conflict is accepted",
-    "module": "contrib/sqlite/integration",
-    "file": "contrib/sqlite/identity.go",
-    "old": "\tif recorded != 1 {\n\t\treturn managed.ErrKeyIdentityConflict\n\t}",
-    "new": "\t_ = recorded",
-    "run": "Identit"
-  },
-  {
-    "name": "sqlite identities: a claim is reported before its commit",
-    "module": "contrib/sqlite/integration",
-    "file": "contrib/sqlite/identity.go",
-    "old": "\tif err := tx.Commit(); err != nil {\n\t\treturn fmt.Errorf(\"reseal/sqlite: %s: %w\", what, err)\n\t}\n\treturn nil\n}",
-    "new": "\treturn nil\n}",
-    "run": "Identit"
-  },
-  {
-    "name": "sqlite identities: uncommitted rows are read",
-    "module": "contrib/sqlite/integration",
-    "file": "contrib/sqlite/identity.go",
-    "old": "conn, err := committedConn(ctx, s.db, what)",
-    "new": "conn, err := s.db.Conn(ctx)",
-    "run": "Identit"
-  },
-  {
-    "name": "sqlite identities: a temporary table confirms the claim",
-    "module": "contrib/sqlite/integration",
-    "file": "contrib/sqlite/identity.go",
-    "old": "\"SELECT count(*) FROM main.encryption_key_identities",
-    "new": "\"SELECT count(*) FROM encryption_key_identities",
-    "run": "Identit"
-  },
-  {
-    "name": "sqlite identities: INSERT OR REPLACE replaces an identity",
-    "module": "contrib/sqlite/integration",
-    "file": "contrib/sqlite/identity_schema.sql",
-    "old": "WHERE EXISTS (SELECT 1 FROM encryption_key_identities WHERE key_id = NEW.key_id OR fingerprint = NEW.fingerprint)",
-    "new": "WHERE false",
-    "run": "Identit"
-  },
-  {
-    "name": "sqlite identities: a claim is not written through to disk",
-    "module": "contrib/sqlite/integration",
-    "file": "contrib/sqlite/identity.go",
-    "old": "\tif err := durable(ctx, conn); err != nil {\n\t\treturn err\n\t}\n\ttx, err := conn.BeginTx",
-    "new": "\ttx, err := conn.BeginTx",
-    "run": "Identit"
-  },
-  {
-    "name": "awskms: a key without a cache has no period",
-    "module": "contrib/awskms",
-    "file": "contrib/awskms/provider.go",
-    "old": "\t\treturn p.within(p.now(), of.until, of.untilWall)",
-    "new": "\t\treturn p.cache <= 0 || p.within(p.now(), of.until, of.untilWall)"
-  },
-  {
     "name": "awskms: a late answer is used without a cache",
     "module": "contrib/awskms",
     "file": "contrib/awskms/provider.go",
@@ -476,16 +243,16 @@
     "name": "engine (linearizability): a value is sealed without a last check of the state",
     "module": ".",
     "file": "managed/engine.go",
-    "old": "\tif _, _, err := set.writable(e.now(), state); err != nil {\n\t\treturn nil, err\n\t}\n\t// Likewise for the provider's permission",
-    "new": "\t// Likewise for the provider's permission",
+    "old": "\tif _, _, err := set.writable(e.now(), state); err != nil {\n\t\treturn nil, err\n\t}\n\tout, err := sealed.Seal",
+    "new": "\tout, err := sealed.Seal",
     "run": "TestEncryptAndRefreshAreLinearizable"
   },
   {
     "name": "engine (linearizability): the last check does not pin the state",
     "module": ".",
     "file": "managed/engine.go",
-    "old": "\tif _, _, err := set.writable(e.now(), state); err != nil {\n\t\treturn nil, err\n\t}\n\t// Likewise for the provider's permission",
-    "new": "\tif _, _, err := set.writable(e.now(), nil); err != nil {\n\t\treturn nil, err\n\t}\n\t// Likewise for the provider's permission",
+    "old": "\tif _, _, err := set.writable(e.now(), state); err != nil {\n\t\treturn nil, err\n\t}\n\tout, err := sealed.Seal",
+    "new": "\tif _, _, err := set.writable(e.now(), nil); err != nil {\n\t\treturn nil, err\n\t}\n\tout, err := sealed.Seal",
     "run": "TestEncryptAndRefreshAreLinearizable"
   },
   {
@@ -631,5 +398,117 @@
     "old": "\t\t\t\tif !p.within(p.now(), r.until, r.untilWall) {",
     "new": "\t\t\t\tif p.cache > 0 && !p.within(p.now(), r.until, r.untilWall) {",
     "run": "TestWaitingCallerAsksAgainAfterThePeriod"
+  },
+  {
+    "name": "awskms: the key of a request that a Purge or a Forget overtook is used",
+    "module": "contrib/awskms",
+    "file": "contrib/awskms/provider.go",
+    "old": "\tif cause == nil && !current {\n\t\tcause = errOvertaken\n\t}\n",
+    "new": ""
+  },
+  {
+    "name": "managed: a real key ID may come with another key",
+    "module": ".",
+    "file": "managed/engine.go",
+    "old": "\t\tif err := e.identity.Check(meta.KeyID, &key); err != nil {\n\t\t\treturn nil, classified(err)\n\t\t}\n",
+    "new": ""
+  },
+  {
+    "name": "core: a real key ID may come with another key",
+    "module": ".",
+    "file": "engine.go",
+    "old": "\t\tif err := e.identity.Check(meta.KeyID, &key); err != nil {\n\t\t\treturn nil, classified(err)\n\t\t}\n",
+    "new": ""
+  },
+  {
+    "name": "postgres key sets: the answer of a standby is used",
+    "module": "contrib/postgres",
+    "file": "contrib/postgres/keystore.go",
+    "old": "\t\tif r.recovery {\n",
+    "new": "\t\tif false {\n"
+  },
+  {
+    "name": "postgres key sets: an invalid row leaves the rest of its key set",
+    "module": "contrib/postgres",
+    "file": "contrib/postgres/keystore.go",
+    "old": "\t\t\tbad[r.keyName] = true\n\t\t\tcontinue\n",
+    "new": "\t\t\tcontinue\n"
+  },
+  {
+    "name": "postgres key sets: InSchema is ignored",
+    "module": "contrib/postgres/integration",
+    "file": "contrib/postgres/keystore.go",
+    "old": "load: o.in(loadKeySets)",
+    "new": "load: options{}.in(loadKeySets + o.in(\"\"))"
+  },
+  {
+    "name": "postgres key sets: a revision can go back",
+    "module": "contrib/postgres/integration",
+    "file": "contrib/postgres/keyset_schema.sql",
+    "old": "    IF NEW.revision < OLD.revision THEN",
+    "new": "    IF false THEN"
+  },
+  {
+    "name": "postgres key sets: a changed lease keeps the revision",
+    "module": "contrib/postgres/integration",
+    "file": "contrib/postgres/keyset_schema.sql",
+    "old": "        NEW.revision := OLD.revision + 1;",
+    "new": "        NEW.revision := OLD.revision;"
+  },
+  {
+    "name": "postgres key sets: a generation can name another real key",
+    "module": "contrib/postgres/integration",
+    "file": "contrib/postgres/keyset_schema.sql",
+    "old": " OR NEW.key_id <> OLD.key_id THEN",
+    "new": " THEN"
+  },
+  {
+    "name": "postgres key sets: a generation can be deleted",
+    "module": "contrib/postgres/integration",
+    "file": "contrib/postgres/keyset_schema.sql",
+    "old": "    BEFORE UPDATE OR DELETE ON encryption_key_versions",
+    "new": "    BEFORE UPDATE ON encryption_key_versions"
+  },
+  {
+    "name": "postgres key sets: a changed generation keeps the revision",
+    "module": "contrib/postgres/integration",
+    "file": "contrib/postgres/keyset_schema.sql",
+    "old": "    AFTER INSERT OR UPDATE ON encryption_key_versions",
+    "new": "    AFTER INSERT ON encryption_key_versions"
+  },
+  {
+    "name": "postgres key sets: two current generations",
+    "module": "contrib/postgres/integration",
+    "file": "contrib/postgres/keyset_schema.sql",
+    "old": "CREATE UNIQUE INDEX encryption_key_versions_current",
+    "new": "CREATE INDEX encryption_key_versions_current"
+  },
+  {
+    "name": "postgres wrapped keys: a temporary table is read",
+    "module": "contrib/postgres/integration",
+    "file": "contrib/postgres/wrappedkeys.go",
+    "old": "\tif !permanent.Bool {\n\t\treturn nil, ErrNotPermanent",
+    "new": "\tif false {\n\t\treturn nil, ErrNotPermanent"
+  },
+  {
+    "name": "postgres wrapped keys: a write is reported without its commit",
+    "module": "contrib/postgres/integration",
+    "file": "contrib/postgres/wrappedkeys.go",
+    "old": "\tif err := tx.Commit(); err != nil {\n\t\treturn fmt.Errorf(\"reseal/postgres: %s: %w\", what, err)\n\t}\n",
+    "new": ""
+  },
+  {
+    "name": "postgres wrapped keys: the oldest one is loaded",
+    "module": "contrib/postgres/integration",
+    "file": "contrib/postgres/wrappedkeys.go",
+    "old": "ORDER BY wrapping DESC LIMIT 1",
+    "new": "ORDER BY wrapping LIMIT 1"
+  },
+  {
+    "name": "postgres wrapped keys: one can be changed or deleted",
+    "module": "contrib/postgres/integration",
+    "file": "contrib/postgres/wrapped_keys_schema.sql",
+    "old": "    BEFORE INSERT OR UPDATE OR DELETE ON encryption_wrapped_keys",
+    "new": "    BEFORE INSERT ON encryption_wrapped_keys"
   }
 ]
