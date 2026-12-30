@@ -133,6 +133,15 @@ jobs:
       - name: Allocator state fuzz (30s)
         working-directory: contrib/postgres/integration
         run: go test -run '^$' -fuzz '^FuzzAllocatorStates$' -fuzztime 30s .
+      # The last step that uses the server: it is killed without a shutdown
+      # while slots are allocated, and started again, three times. No slot
+      # that was handed out may be missing from the record afterwards.
+      - name: Kill the server while slots are allocated
+        working-directory: contrib/postgres/integration
+        env:
+          RESEAL_TEST_POSTGRES_CRASH: docker kill --signal=KILL ${{ job.services.postgres.id }}
+          RESEAL_TEST_POSTGRES_START: docker start ${{ job.services.postgres.id }}
+        run: go test -count=1 -run '^TestGrantsSurviveACrashOfTheServer$' -v .
       - name: Upload any crashing inputs
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -202,6 +211,14 @@ jobs:
       # the record.
       - name: Allocator state fuzz (30s)
         run: go test -run '^$' -fuzz '^FuzzAllocatorStates$' -fuzztime 30s .
+      # The last step that uses the server: it is killed without a shutdown
+      # while slots are allocated, and started again, three times. No slot
+      # that was handed out may be missing from the record afterwards.
+      - name: Kill the server while slots are allocated
+        env:
+          RESEAL_TEST_MYSQL_CRASH: docker kill --signal=KILL ${{ job.services.mysql.id }}
+          RESEAL_TEST_MYSQL_START: docker start ${{ job.services.mysql.id }}
+        run: go test -count=1 -run '^TestGrantsSurviveACrashOfTheServer$' -v .
       - name: Upload any crashing inputs
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
