@@ -53,19 +53,15 @@ func Example() {
 	if err != nil {
 		panic(err)
 	}
-	scope, err := reseal.Scope{ID: "account.email.v1", KeyName: "pii"}.BoundTo("user-42")
+	email, err := engine.For(reseal.Scope{ID: "account.email.v1", KeyName: "pii"}, "user")
 	if err != nil {
 		panic(err)
 	}
-	email, err := engine.For(scope)
+	ciphertext, err := email.Encrypt(ctx, []byte("alice@example.com"), "user-42")
 	if err != nil {
 		panic(err)
 	}
-	ciphertext, err := email.Encrypt(ctx, []byte("alice@example.com"))
-	if err != nil {
-		panic(err)
-	}
-	plaintext, err := email.Decrypt(ctx, ciphertext)
+	plaintext, err := email.Decrypt(ctx, ciphertext, "user-42")
 	if err != nil {
 		panic(err)
 	}

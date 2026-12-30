@@ -206,8 +206,8 @@ func newEngine(t testing.TB, store *fakeStore, names ...string) fixture {
 	clock := newClock()
 	keys := watch(engineKeys)
 	e, err := managed.NewEngineWithClock(context.Background(), managed.EngineConfig{
-		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
-		Store: store, Keys: keys, KeyNames: names,
+		NoMinRevisions: true,
+		Store:          store, Keys: keys, KeyNames: names,
 		LeaseDuration: lease, LoadTimeout: loadTimeout,
 	}, clock.Now)
 	if err != nil {
@@ -225,7 +225,7 @@ func generationOf(ct []byte) uint32 { return binary.BigEndian.Uint32(ct[1:5]) }
 
 func mustEncrypt(t testing.TB, e *managed.Engine, scope reseal.Scope, plaintext string) []byte {
 	t.Helper()
-	ct, err := e.Encrypt(ctx, scope, []byte(plaintext))
+	ct, err := encryptOn(ctx, e, scope, []byte(plaintext))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -234,7 +234,7 @@ func mustEncrypt(t testing.TB, e *managed.Engine, scope reseal.Scope, plaintext 
 
 func mustDecrypt(t testing.TB, e *managed.Engine, scope reseal.Scope, ct []byte, want string) {
 	t.Helper()
-	pt, err := e.Decrypt(ctx, scope, ct)
+	pt, err := decryptOn(ctx, e, scope, ct)
 	if err != nil || string(pt) != want {
 		t.Fatalf("got %q, %v, want %q", pt, err, want)
 	}
@@ -250,8 +250,8 @@ func refresh(t testing.TB, e *managed.Engine) {
 func TestEngineConfigValidation(t *testing.T) {
 	store := newStore(piiV1())
 	ok := managed.EngineConfig{
-		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
-		Store: store, Keys: engineKeys, KeyNames: []string{"pii"},
+		NoMinRevisions: true,
+		Store:          store, Keys: engineKeys, KeyNames: []string{"pii"},
 		LeaseDuration: lease, LoadTimeout: loadTimeout,
 	}
 	if _, err := managed.NewEngine(ctx, ok); err != nil {
@@ -286,8 +286,8 @@ func TestEngineConfigValidation(t *testing.T) {
 func TestInitialLoadMustConfirmEveryKeySet(t *testing.T) {
 	build := func(store *fakeStore, names ...string) error {
 		e, err := managed.NewEngine(ctx, managed.EngineConfig{
-			NoMinRevisions: true, Unbound: reseal.AllowUnbound,
-			Store: store, Keys: engineKeys, KeyNames: names,
+			NoMinRevisions: true,
+			Store:          store, Keys: engineKeys, KeyNames: names,
 			LeaseDuration: lease, LoadTimeout: loadTimeout,
 		})
 		if (e == nil) == (err == nil) {
@@ -306,8 +306,8 @@ func TestInitialLoadMustConfirmEveryKeySet(t *testing.T) {
 	cancel()
 	store := newStore(piiV1())
 	_, err := managed.NewEngine(canceled, managed.EngineConfig{
-		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
-		Store: store, Keys: engineKeys, KeyNames: []string{"pii"},
+		NoMinRevisions: true,
+		Store:          store, Keys: engineKeys, KeyNames: []string{"pii"},
 		LeaseDuration: lease, LoadTimeout: loadTimeout,
 	})
 	wantIs(t, err, context.Canceled)
@@ -360,7 +360,7 @@ func TestRoundTripAndScope(t *testing.T) {
 		}
 		mustDecrypt(t, f.e, email, ct, plaintext)
 	}
-	_, err := f.e.Encrypt(ctx, email, make([]byte, 1<<20+1))
+	_, err := encryptOn(ctx, f.e, email, make([]byte, 1<<20+1))
 	wantIs(t, err, reseal.ErrInvalidLength)
 
 	ct := mustEncrypt(t, f.e, email, "alice")
@@ -368,7 +368,7 @@ func TestRoundTripAndScope(t *testing.T) {
 		"other ID":      {ID: "account.phone.v1", KeyName: "pii"},
 		"other key set": {ID: "account.email.v1", KeyName: "audit"},
 	} {
-		if _, err := f.e.Decrypt(ctx, scope, ct); !errors.Is(err, reseal.ErrAuthenticationFailed) {
+		if _, err := decryptOn(ctx, f.e, scope, ct); !errors.Is(err, reseal.ErrAuthenticationFailed) {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
@@ -377,13 +377,13 @@ func TestRoundTripAndScope(t *testing.T) {
 		"empty key name":  {ID: "x", KeyName: ""},
 		"unknown key set": {ID: "x", KeyName: "billing"},
 	} {
-		if _, err := f.e.Encrypt(ctx, scope, nil); !errors.Is(err, reseal.ErrInvalidScope) {
+		if _, err := encryptOn(ctx, f.e, scope, nil); !errors.Is(err, reseal.ErrInvalidScope) {
 			t.Errorf("%s: encrypt: %v", name, err)
 		}
-		if _, err := f.e.Decrypt(ctx, scope, ct); !errors.Is(err, reseal.ErrInvalidScope) {
+		if _, err := decryptOn(ctx, f.e, scope, ct); !errors.Is(err, reseal.ErrInvalidScope) {
 			t.Errorf("%s: decrypt: %v", name, err)
 		}
-		if c, err := f.e.For(scope); !errors.Is(err, reseal.ErrInvalidScope) || c != nil {
+		if c, err := f.e.ForUnbound(scope); !errors.Is(err, reseal.ErrInvalidScope) || c != nil {
 			t.Errorf("%s: for: %v", name, err)
 		}
 	}
@@ -393,14 +393,14 @@ func TestRoundTripAndScope(t *testing.T) {
 		"format":       append([]byte{2}, ct[1:]...),
 		"generation 0": append([]byte{1, 0, 0, 0, 0}, ct[5:]...),
 	} {
-		_, err := f.e.Decrypt(ctx, email, in)
+		_, err := decryptOn(ctx, f.e, email, in)
 		if !errors.Is(err, reseal.ErrInvalidLength) && !errors.Is(err, reseal.ErrInvalidFormat) {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
 	unknown := bytes.Clone(ct)
 	unknown[4] = 9
-	_, err = f.e.Decrypt(ctx, email, unknown)
+	_, err = decryptOn(ctx, f.e, email, unknown)
 	wantIs(t, err, reseal.ErrKeyUnavailable)
 }
 
@@ -431,15 +431,15 @@ func TestSameFormatAsTheCore(t *testing.T) {
 		want, _ := hex.DecodeString(v.Plaintext)
 		ct, _ := hex.DecodeString(v.Ciphertext)
 		e, err := managed.NewEngine(ctx, managed.EngineConfig{
-			NoMinRevisions: true, Unbound: reseal.AllowUnbound,
-			Store:    newStore(state(v.KeyName, 1, reseal.KeyMetadata{KeyName: v.KeyName, KeyID: "vector", Version: v.Generation, Status: reseal.KeyDecryptOnly})),
-			Keys:     keys{"vector": key},
-			KeyNames: []string{v.KeyName}, LeaseDuration: lease, LoadTimeout: loadTimeout,
+			NoMinRevisions: true,
+			Store:          newStore(state(v.KeyName, 1, reseal.KeyMetadata{KeyName: v.KeyName, KeyID: "vector", Version: v.Generation, Status: reseal.KeyDecryptOnly})),
+			Keys:           keys{"vector": key},
+			KeyNames:       []string{v.KeyName}, LeaseDuration: lease, LoadTimeout: loadTimeout,
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
-		got, err := e.Decrypt(ctx, reseal.Scope{ID: v.ID, KeyName: v.KeyName}, ct)
+		got, err := decryptOn(ctx, e, reseal.Scope{ID: v.ID, KeyName: v.KeyName}, ct)
 		if err != nil || !bytes.Equal(got, want) {
 			t.Fatalf("vector %d: %x, %v", i, got, err)
 		}
@@ -447,18 +447,17 @@ func TestSameFormatAsTheCore(t *testing.T) {
 
 	f := newEngine(t, newStore(piiV1()), "pii")
 	static, err := reseal.NewStatic(reseal.StaticConfig{
-		Unbound:  reseal.AllowUnbound,
 		Metadata: []reseal.KeyMetadata{row("pii", "k1", 1, true)}, Keys: engineKeys,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	fromStatic, err := static.Encrypt(ctx, email, []byte("from static"))
+	fromStatic, err := encryptOn(ctx, static, email, []byte("from static"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	mustDecrypt(t, f.e, email, fromStatic, "from static")
-	got, err := static.Decrypt(ctx, email, mustEncrypt(t, f.e, email, "from managed"))
+	got, err := decryptOn(ctx, static, email, mustEncrypt(t, f.e, email, "from managed"))
 	if err != nil || string(got) != "from managed" {
 		t.Fatalf("%q, %v", got, err)
 	}
@@ -472,19 +471,19 @@ func TestLeaseBoundary(t *testing.T) {
 
 	f.clock.Advance(lease - time.Nanosecond)
 	mustDecrypt(t, f.e, email, mustEncrypt(t, f.e, email, "just before"), "just before")
-	if rotate, err := f.e.NeedsRotation(ctx, email, ct); err != nil || rotate {
+	if rotate, err := needsRotationOn(ctx, f.e, email, ct); err != nil || rotate {
 		t.Fatalf("%v, %v", rotate, err)
 	}
 
 	f.clock.Advance(time.Nanosecond)
 	used := f.keys.Calls("k1")
-	_, err := f.e.Encrypt(ctx, email, []byte("at the end"))
+	_, err := encryptOn(ctx, f.e, email, []byte("at the end"))
 	wantIs(t, err, managed.ErrLeaseExpired)
-	_, err = f.e.Decrypt(ctx, email, ct)
+	_, err = decryptOn(ctx, f.e, email, ct)
 	wantIs(t, err, managed.ErrLeaseExpired)
-	_, err = f.e.Reencrypt(ctx, email, ct)
+	_, err = reencryptOn(ctx, f.e, email, ct)
 	wantIs(t, err, managed.ErrLeaseExpired)
-	_, err = f.e.NeedsRotation(ctx, email, ct)
+	_, err = needsRotationOn(ctx, f.e, email, ct)
 	wantIs(t, err, managed.ErrLeaseExpired)
 	if f.keys.Calls("k1") != used {
 		t.Fatal("a refused operation reached the key provider")
@@ -509,7 +508,7 @@ func TestLeaseRunsFromTheStartOfTheLoad(t *testing.T) {
 	f.clock.Advance(lease - 4*time.Second - time.Nanosecond)
 	mustEncrypt(t, f.e, email, "v")
 	f.clock.Advance(time.Nanosecond)
-	_, err := f.e.Encrypt(ctx, email, nil)
+	_, err := encryptOn(ctx, f.e, email, nil)
 	wantIs(t, err, managed.ErrLeaseExpired)
 }
 
@@ -542,7 +541,7 @@ func TestWhatDoesNotExtendTheLease(t *testing.T) {
 		// The state confirmed earlier keeps working until its own lease ends.
 		mustEncrypt(t, f.e, email, "v")
 		f.clock.Advance(before.LeaseUntil.Sub(f.clock.Now()))
-		if _, err := f.e.Encrypt(ctx, email, nil); !errors.Is(err, managed.ErrLeaseExpired) {
+		if _, err := encryptOn(ctx, f.e, email, nil); !errors.Is(err, managed.ErrLeaseExpired) {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
@@ -553,8 +552,8 @@ func TestWhatDoesNotExtendTheLease(t *testing.T) {
 func TestLateLoadIsDiscarded(t *testing.T) {
 	store := newStore(piiV1())
 	e, err := managed.NewEngine(ctx, managed.EngineConfig{
-		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
-		Store: store, Keys: engineKeys, KeyNames: []string{"pii"},
+		NoMinRevisions: true,
+		Store:          store, Keys: engineKeys, KeyNames: []string{"pii"},
 		LeaseDuration: time.Hour, LoadTimeout: 5 * time.Millisecond,
 	})
 	if err != nil {
@@ -593,14 +592,14 @@ func TestLeaseOfTheState(t *testing.T) {
 	f.clock.Advance(30*time.Second - time.Nanosecond)
 	mustEncrypt(t, f.e, email, "v")
 	f.clock.Advance(time.Nanosecond)
-	_, err := f.e.Encrypt(ctx, email, nil)
+	_, err := encryptOn(ctx, f.e, email, nil)
 	wantIs(t, err, managed.ErrLeaseExpired)
 
 	long := piiV1()
 	long.Lease = time.Hour
 	g := newEngine(t, newStore(long), "pii")
 	g.clock.Advance(lease)
-	_, err = g.e.Encrypt(ctx, email, nil)
+	_, err = encryptOn(ctx, g.e, email, nil)
 	wantIs(t, err, managed.ErrLeaseExpired)
 }
 
@@ -621,10 +620,10 @@ func TestSwitchAndRollBack(t *testing.T) {
 	}
 	mustDecrypt(t, f.e, email, old, "old")
 	mustDecrypt(t, f.e, email, fresh, "new")
-	if rotate, err := f.e.NeedsRotation(ctx, email, old); err != nil || !rotate {
+	if rotate, err := needsRotationOn(ctx, f.e, email, old); err != nil || !rotate {
 		t.Fatalf("%v, %v", rotate, err)
 	}
-	moved, err := f.e.Reencrypt(ctx, email, old)
+	moved, err := reencryptOn(ctx, f.e, email, old)
 	if err != nil || generationOf(moved) != 2 {
 		t.Fatal(err)
 	}
@@ -656,11 +655,11 @@ func TestRevocation(t *testing.T) {
 	f.store.put(state("pii", 2, row("pii", "k1", 1, false), row("pii", "k2", 2, false)))
 	refresh(t, f.e)
 	used := f.keys.Calls("k2")
-	_, err := f.e.Encrypt(ctx, email, nil)
+	_, err := encryptOn(ctx, f.e, email, nil)
 	wantIs(t, err, reseal.ErrKeyUnavailable)
-	_, err = f.e.Reencrypt(ctx, email, v2)
+	_, err = reencryptOn(ctx, f.e, email, v2)
 	wantIs(t, err, reseal.ErrKeyUnavailable)
-	_, err = f.e.NeedsRotation(ctx, email, v2)
+	_, err = needsRotationOn(ctx, f.e, email, v2)
 	wantIs(t, err, reseal.ErrKeyUnavailable)
 	// Reencrypt resolved the key once, to open the value.
 	if f.keys.Calls("k2") != used+1 {
@@ -671,12 +670,12 @@ func TestRevocation(t *testing.T) {
 	unreadable.Status = reseal.KeyDisabled
 	f.store.put(state("pii", 3, row("pii", "k1", 1, false), unreadable))
 	refresh(t, f.e)
-	_, err = f.e.Decrypt(ctx, email, v2)
+	_, err = decryptOn(ctx, f.e, email, v2)
 	wantIs(t, err, reseal.ErrKeyUnavailable)
 
 	// A generation that was never in the state is unknown.
 	g := newEngine(t, newStore(piiV1()), "pii")
-	_, err = g.e.Decrypt(ctx, email, v2)
+	_, err = decryptOn(ctx, g.e, email, v2)
 	wantIs(t, err, reseal.ErrKeyUnavailable)
 }
 
@@ -713,7 +712,7 @@ func TestConflictingStateStopsEncryption(t *testing.T) {
 	if !after.Conflict || !after.LeaseUntil.Equal(before.LeaseUntil) || after.Revision != 1 {
 		t.Fatalf("%+v", after)
 	}
-	_, err := f.e.Encrypt(ctx, email, nil)
+	_, err := encryptOn(ctx, f.e, email, nil)
 	wantIs(t, err, reseal.ErrKeyUnavailable)
 	mustDecrypt(t, f.e, email, ct, "v")
 
@@ -721,7 +720,7 @@ func TestConflictingStateStopsEncryption(t *testing.T) {
 	// two answers was right is unknown.
 	f.store.put(piiV1())
 	wantIs(t, f.e.Refresh(ctx), managed.ErrStoreUnavailable)
-	_, err = f.e.Encrypt(ctx, email, nil)
+	_, err = encryptOn(ctx, f.e, email, nil)
 	wantIs(t, err, reseal.ErrKeyUnavailable)
 
 	f.store.put(piiV2(2))
@@ -755,10 +754,10 @@ func TestRemappedGenerationIsRefused(t *testing.T) {
 		if after.Revision != 1 || after.CurrentVersion != 1 || !after.Conflict || !after.LeaseUntil.Equal(before.LeaseUntil) {
 			t.Fatalf("%s: %+v", name, after)
 		}
-		_, err := f.e.Encrypt(ctx, email, nil)
+		_, err := encryptOn(ctx, f.e, email, nil)
 		wantIs(t, err, reseal.ErrKeyUnavailable)
 		mustDecrypt(t, f.e, email, old, "old")
-		if rotate, err := f.e.NeedsRotation(ctx, email, old); err != nil || rotate {
+		if rotate, err := needsRotationOn(ctx, f.e, email, old); err != nil || rotate {
 			t.Fatalf("%s: %v, %v", name, rotate, err)
 		}
 
@@ -809,7 +808,7 @@ func TestRemappedReadableGenerationIsRefused(t *testing.T) {
 	if got, _ := f.e.Status("pii"); got.Revision != 2 || !got.Conflict {
 		t.Fatalf("%+v", got)
 	}
-	_, err := f.e.Encrypt(ctx, email, nil)
+	_, err := encryptOn(ctx, f.e, email, nil)
 	wantIs(t, err, reseal.ErrKeyUnavailable)
 	mustDecrypt(t, f.e, email, old, "old")
 
@@ -817,7 +816,7 @@ func TestRemappedReadableGenerationIsRefused(t *testing.T) {
 	// one is no contradiction.
 	f.store.put(state("pii", 4, retired("pii", "k1", 1), row("pii", "k2", 2, false), row("pii", "k3", 3, true)))
 	refresh(t, f.e)
-	_, err = f.e.Decrypt(ctx, email, old)
+	_, err = decryptOn(ctx, f.e, email, old)
 	wantIs(t, err, reseal.ErrKeyUnavailable)
 	if generationOf(mustEncrypt(t, f.e, email, "v")) != 3 {
 		t.Fatal("did not switch")
@@ -840,7 +839,7 @@ func TestDroppedGenerationIsRefused(t *testing.T) {
 	if after.Revision != 1 || !after.Conflict || !after.LeaseUntil.Equal(before.LeaseUntil) {
 		t.Fatalf("%+v", after)
 	}
-	_, err := f.e.Encrypt(ctx, email, nil)
+	_, err := encryptOn(ctx, f.e, email, nil)
 	wantIs(t, err, reseal.ErrKeyUnavailable)
 
 	// The generation comes back on another key: refused as a remap.
@@ -849,7 +848,7 @@ func TestDroppedGenerationIsRefused(t *testing.T) {
 	if got, _ := f.e.Status("pii"); got != after {
 		t.Fatalf("%+v", got)
 	}
-	_, err = f.e.Encrypt(ctx, email, nil)
+	_, err = encryptOn(ctx, f.e, email, nil)
 	wantIs(t, err, reseal.ErrKeyUnavailable)
 	mustDecrypt(t, f.e, email, old, "old")
 
@@ -900,7 +899,7 @@ func TestLeaseAlreadyOverWhenApplied(t *testing.T) {
 		if got, _ := f.e.Status("pii"); got.Revision != 2 {
 			t.Fatalf("%s: %+v", name, got)
 		}
-		_, err = f.e.Encrypt(ctx, email, nil)
+		_, err = encryptOn(ctx, f.e, email, nil)
 		if tc.ok != (err == nil) || (!tc.ok && !errors.Is(err, managed.ErrLeaseExpired)) {
 			t.Fatalf("%s: encrypt: %v", name, err)
 		}
@@ -915,8 +914,8 @@ func TestLeaseAlreadyOverWhenApplied(t *testing.T) {
 		store := newStore(short(1, true))
 		store.during = func() { clock.Advance(tc.took) }
 		e, err := managed.NewEngineWithClock(ctx, managed.EngineConfig{
-			NoMinRevisions: true, Unbound: reseal.AllowUnbound,
-			Store: store, Keys: engineKeys, KeyNames: []string{"pii"},
+			NoMinRevisions: true,
+			Store:          store, Keys: engineKeys, KeyNames: []string{"pii"},
 			LeaseDuration: lease, LoadTimeout: loadTimeout,
 		}, clock.Now)
 		if tc.ok != (err == nil) || tc.ok != (e != nil) || (!tc.ok && !errors.Is(err, managed.ErrStoreUnavailable)) {
@@ -983,7 +982,7 @@ func TestPartialAnswer(t *testing.T) {
 	}
 	mustEncrypt(t, f.e, audit, "v")
 	f.clock.Advance(time.Second)
-	_, err := f.e.Encrypt(ctx, audit, nil)
+	_, err := encryptOn(ctx, f.e, audit, nil)
 	wantIs(t, err, managed.ErrLeaseExpired)
 	mustEncrypt(t, f.e, email, "v")
 	if _, ok := f.e.Status("billing"); ok {
@@ -1002,9 +1001,9 @@ func TestDeadline(t *testing.T) {
 	f.clock.Advance(time.Minute - time.Nanosecond)
 	ct := mustEncrypt(t, f.e, email, "v")
 	f.clock.Advance(time.Nanosecond)
-	_, err := f.e.Encrypt(ctx, email, nil)
+	_, err := encryptOn(ctx, f.e, email, nil)
 	wantIs(t, err, reseal.ErrEncryptionExpired)
-	_, err = f.e.Reencrypt(ctx, email, ct)
+	_, err = reencryptOn(ctx, f.e, email, ct)
 	wantIs(t, err, reseal.ErrEncryptionExpired)
 	mustDecrypt(t, f.e, email, ct, "v")
 
@@ -1013,7 +1012,7 @@ func TestDeadline(t *testing.T) {
 // Encrypting and decrypting never call the store.
 func TestOperationsDoNotCallTheStore(t *testing.T) {
 	f := newEngine(t, newStore(piiV1()), "pii")
-	c, err := f.e.For(email)
+	c, err := f.e.ForUnbound(email)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1045,15 +1044,15 @@ func TestSwitchWhileTheOldKeyFails(t *testing.T) {
 	store := newStore(piiV1())
 	provider := &failingKeys{keys: engineKeys, fail: map[string]bool{"k1": true}}
 	e, err := managed.NewEngine(ctx, managed.EngineConfig{
-		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
-		Store: store, Keys: provider, KeyNames: []string{"pii"},
+		NoMinRevisions: true,
+		Store:          store, Keys: provider, KeyNames: []string{"pii"},
 		LeaseDuration: lease, LoadTimeout: loadTimeout,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	// Without a switch the failure is reported.
-	_, err = e.Encrypt(ctx, email, nil)
+	_, err = encryptOn(ctx, e, email, nil)
 	wantIs(t, err, reseal.ErrKeyUnavailable)
 	var once sync.Once
 	provider.during = func() {
@@ -1069,7 +1068,7 @@ func TestSwitchWhileTheOldKeyFails(t *testing.T) {
 	canceled, cancel := context.WithCancel(ctx)
 	provider.fail["k2"] = true
 	provider.during = cancel
-	_, err = e.Encrypt(canceled, email, nil)
+	_, err = encryptOn(canceled, e, email, nil)
 	wantIs(t, err, context.Canceled)
 }
 
@@ -1111,7 +1110,7 @@ func TestRevocationAndExpiryWhileResolvingTheKey(t *testing.T) {
 		f := newEngine(t, newStore(piiV1()), "pii")
 		var once sync.Once
 		f.keys.whileResolving(func(string) { once.Do(func() { tc.during(f) }) })
-		ct, err := f.e.Encrypt(ctx, email, []byte("v"))
+		ct, err := encryptOn(ctx, f.e, email, []byte("v"))
 		if !errors.Is(err, tc.want) || ct != nil {
 			t.Errorf("%s: %x, %v", name, ct, err)
 		}
@@ -1130,7 +1129,7 @@ func TestEndlessSwitchingIsBounded(t *testing.T) {
 		f.store.put(piiV2(revision))
 		refresh(t, f.e)
 	})
-	_, err := f.e.Encrypt(ctx, email, []byte("v"))
+	_, err := encryptOn(ctx, f.e, email, []byte("v"))
 	wantIs(t, err, reseal.ErrKeyUnavailable)
 	if revision != 4 {
 		t.Fatalf("%d attempts, want 3", revision-1)
@@ -1163,8 +1162,8 @@ func TestStateChangeWhileResolvingTheKey(t *testing.T) {
 	clock := newClock()
 	provider := &blockingKeys{keys: engineKeys}
 	e, err := managed.NewEngineWithClock(ctx, managed.EngineConfig{
-		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
-		Store: store, Keys: provider, KeyNames: []string{"pii"},
+		NoMinRevisions: true,
+		Store:          store, Keys: provider, KeyNames: []string{"pii"},
 		LeaseDuration: lease, LoadTimeout: loadTimeout,
 	}, clock.Now)
 	if err != nil {
@@ -1194,13 +1193,13 @@ func TestStateChangeWhileResolvingTheKey(t *testing.T) {
 			refresh(t, e)
 		})
 	}
-	_, err = e.Decrypt(ctx, email, old)
+	_, err = decryptOn(ctx, e, email, old)
 	wantIs(t, err, reseal.ErrKeyUnavailable)
 
 	provider.during = nil
 	const marker = "SECRET-key-provider"
 	provider.fail = errors.New(marker)
-	_, err = e.Encrypt(ctx, email, nil)
+	_, err = encryptOn(ctx, e, email, nil)
 	if !errors.Is(err, reseal.ErrKeyUnavailable) || strings.Contains(fmt.Sprintf("%v %#v", err, err), marker) {
 		t.Fatalf("%#v", err)
 	}
@@ -1223,8 +1222,8 @@ func TestStoreDetailsAreNotExposed(t *testing.T) {
 		s := newStore(piiV1())
 		setup(s)
 		_, err = managed.NewEngine(ctx, managed.EngineConfig{
-			NoMinRevisions: true, Unbound: reseal.AllowUnbound,
-			Store: s, Keys: engineKeys, KeyNames: []string{"pii"},
+			NoMinRevisions: true,
+			Store:          s, Keys: engineKeys, KeyNames: []string{"pii"},
 			LeaseDuration: lease, LoadTimeout: loadTimeout,
 		})
 		if !errors.Is(err, managed.ErrStoreUnavailable) || strings.Contains(fmt.Sprintf("%v %#v", err, err), marker) {
@@ -1239,13 +1238,13 @@ func TestEndedContext(t *testing.T) {
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
 	calls, used := f.store.Calls(), f.keys.Calls("k1")
-	_, err := f.e.Encrypt(canceled, email, nil)
+	_, err := encryptOn(canceled, f.e, email, nil)
 	wantIs(t, err, context.Canceled)
-	_, err = f.e.Decrypt(canceled, email, ct)
+	_, err = decryptOn(canceled, f.e, email, ct)
 	wantIs(t, err, context.Canceled)
-	_, err = f.e.Reencrypt(canceled, email, ct)
+	_, err = reencryptOn(canceled, f.e, email, ct)
 	wantIs(t, err, context.Canceled)
-	_, err = f.e.NeedsRotation(canceled, email, ct)
+	_, err = needsRotationOn(canceled, f.e, email, ct)
 	wantIs(t, err, context.Canceled)
 	wantIs(t, f.e.Refresh(canceled), context.Canceled)
 	if f.store.Calls() != calls || f.keys.Calls("k1") != used {
@@ -1259,8 +1258,8 @@ func TestEndedContext(t *testing.T) {
 func TestConcurrentSwitching(t *testing.T) {
 	store := newStore(piiV1())
 	e, err := managed.NewEngine(ctx, managed.EngineConfig{
-		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
-		Store: store, Keys: engineKeys, KeyNames: []string{"pii"},
+		NoMinRevisions: true,
+		Store:          store, Keys: engineKeys, KeyNames: []string{"pii"},
 		LeaseDuration: time.Hour, LoadTimeout: time.Minute,
 	})
 	if err != nil {
@@ -1285,7 +1284,7 @@ func TestConcurrentSwitching(t *testing.T) {
 			defer wg.Done()
 			for !stop.Load() {
 				before, want := epoch.Load(), applied.Load()
-				ct, err := e.Encrypt(ctx, email, []byte("v"))
+				ct, err := encryptOn(ctx, e, email, []byte("v"))
 				after := epoch.Load()
 				if err != nil {
 					t.Errorf("encrypt: %v", err)
@@ -1298,7 +1297,7 @@ func TestConcurrentSwitching(t *testing.T) {
 					t.Errorf("sealed with generation %d while %d was applied", g, want)
 					return
 				}
-				if _, err := e.Decrypt(ctx, email, ct); err != nil {
+				if _, err := decryptOn(ctx, e, email, ct); err != nil {
 					t.Errorf("decrypt: %v", err)
 					return
 				}
@@ -1344,15 +1343,15 @@ func (zeroKeys) Resolve(context.Context, string) ([32]byte, error) { return [32]
 func TestZeroKeyIsRefused(t *testing.T) {
 	store := newStore(state("pii", 1, row("pii", "k1", 1, true)))
 	e, err := managed.NewEngineWithClock(ctx, managed.EngineConfig{
-		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
-		Store: store, Keys: zeroKeys{}, KeyNames: []string{"pii"},
+		NoMinRevisions: true,
+		Store:          store, Keys: zeroKeys{}, KeyNames: []string{"pii"},
 		LeaseDuration: lease, LoadTimeout: loadTimeout,
 	}, newClock().Now)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = e.Close() }()
-	out, err := e.Encrypt(ctx, email, []byte("v"))
+	out, err := encryptOn(ctx, e, email, []byte("v"))
 	wantIs(t, err, reseal.ErrKeyUnavailable)
 	if out != nil {
 		t.Fatal("partial result")
@@ -1384,7 +1383,7 @@ func TestNothingIsSealedAfterClose(t *testing.T) {
 	for at := 1; ; at++ {
 		f := newEngine(t, newStore(piiV1()), "pii")
 		c := &closingContext{Context: ctx, at: at, close: func() { _ = f.e.Close() }}
-		out, err := f.e.Encrypt(c, email, []byte("v"))
+		out, err := encryptOn(c, f.e, email, []byte("v"))
 		if !c.fired {
 			// The call ended before its at-th check: every point was tried.
 			if err != nil || at == 1 {

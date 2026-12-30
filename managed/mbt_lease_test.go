@@ -152,8 +152,8 @@ func newLeaseDriver(t *testing.T) *leaseDriver {
 	}
 	d.base = d.clock.Now()
 	e, err := managed.NewUnloadedEngine(managed.EngineConfig{
-		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
-		Store: d.store, Keys: d, KeyNames: []string{"pii"},
+		NoMinRevisions: true,
+		Store:          d.store, Keys: d, KeyNames: []string{"pii"},
 		LeaseDuration: mbtLease * mbtUnit, LoadTimeout: mbtUnit,
 	}, d.clock.Now)
 	if err != nil {
@@ -270,7 +270,7 @@ func (d *leaseDriver) step(pre, post leaseModel) error {
 		done := make(chan mbtSealed, 1)
 		d.cancel, d.sealing = cancel, done
 		go func() {
-			ct, err := d.e.Encrypt(ctx, email, []byte("value"))
+			ct, err := encryptOn(ctx, d.e, email, []byte("value"))
 			done <- mbtSealed{ct, err}
 		}()
 		select {

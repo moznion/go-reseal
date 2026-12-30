@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/moznion/go-reseal"
 	"github.com/moznion/go-reseal/managed"
 )
 
@@ -64,8 +63,8 @@ func newPollingEngine(t testing.TB, store *fakeStore) (fixture, *fakeTimer) {
 	timer := newTimer()
 	keys := watch(engineKeys)
 	e, err := managed.NewEngineWithTimer(ctx, managed.EngineConfig{
-		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
-		Store: store, Keys: keys, KeyNames: []string{"pii"},
+		NoMinRevisions: true,
+		Store:          store, Keys: keys, KeyNames: []string{"pii"},
 		LeaseDuration: lease, LoadTimeout: loadTimeout, PollInterval: poll,
 	}, clock.Now, timer.wait)
 	if err != nil {
@@ -78,8 +77,8 @@ func newPollingEngine(t testing.TB, store *fakeStore) (fixture, *fakeTimer) {
 func TestPollIntervalValidation(t *testing.T) {
 	for name, interval := range map[string]time.Duration{"negative": -1, "equal to the lease": lease, "above the lease": lease + 1} {
 		e, err := managed.NewEngine(ctx, managed.EngineConfig{
-			NoMinRevisions: true, Unbound: reseal.AllowUnbound,
-			Store: newStore(piiV1()), Keys: engineKeys, KeyNames: []string{"pii"},
+			NoMinRevisions: true,
+			Store:          newStore(piiV1()), Keys: engineKeys, KeyNames: []string{"pii"},
 			LeaseDuration: lease, LoadTimeout: loadTimeout, PollInterval: interval,
 		})
 		if !errors.Is(err, managed.ErrInvalidConfig) || e != nil {
@@ -162,7 +161,7 @@ func TestPollingRetriesAfterFailure(t *testing.T) {
 	}
 	// The store is unreachable for longer than the lease: the Engine stops.
 	f.clock.Advance(lease)
-	_, err := f.e.Encrypt(ctx, email, nil)
+	_, err := encryptOn(ctx, f.e, email, nil)
 	wantIs(t, err, managed.ErrLeaseExpired)
 
 	f.store.set(func(s *fakeStore) { s.fail = nil })
@@ -182,8 +181,8 @@ func TestNoPollingByDefault(t *testing.T) {
 	timer := newTimer()
 	store := newStore(piiV1())
 	e, err := managed.NewEngineWithTimer(ctx, managed.EngineConfig{
-		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
-		Store: store, Keys: engineKeys, KeyNames: []string{"pii"},
+		NoMinRevisions: true,
+		Store:          store, Keys: engineKeys, KeyNames: []string{"pii"},
 		LeaseDuration: lease, LoadTimeout: loadTimeout,
 	}, time.Now, timer.wait)
 	if err != nil {
@@ -203,7 +202,7 @@ func TestNoPollingByDefault(t *testing.T) {
 func TestCloseStopsEverything(t *testing.T) {
 	f, timer := newPollingEngine(t, newStore(piiV1()))
 	timer.next(t)
-	c, err := f.e.For(email)
+	c, err := f.e.ForUnbound(email)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -231,17 +230,17 @@ func TestCloseStopsEverything(t *testing.T) {
 	}
 
 	used := f.keys.Calls("k1")
-	_, err = f.e.Encrypt(ctx, email, nil)
-	wantIs(t, err, managed.ErrClosed)
-	_, err = f.e.Decrypt(ctx, email, ct)
-	wantIs(t, err, managed.ErrClosed)
-	_, err = f.e.Reencrypt(ctx, email, ct)
-	wantIs(t, err, managed.ErrClosed)
-	_, err = f.e.NeedsRotation(ctx, email, ct)
-	wantIs(t, err, managed.ErrClosed)
+	// Through the Cipher from before Close: ForUnbound itself fails now, and
+	// a call that begins with it would not reach the operation.
 	_, err = c.Encrypt(ctx, nil)
 	wantIs(t, err, managed.ErrClosed)
-	_, err = f.e.For(email)
+	_, err = c.Decrypt(ctx, ct)
+	wantIs(t, err, managed.ErrClosed)
+	_, err = c.Reencrypt(ctx, ct)
+	wantIs(t, err, managed.ErrClosed)
+	_, err = c.NeedsRotation(ctx, ct)
+	wantIs(t, err, managed.ErrClosed)
+	_, err = f.e.ForUnbound(email)
 	wantIs(t, err, managed.ErrClosed)
 	wantIs(t, f.e.Refresh(ctx), managed.ErrClosed)
 	if f.store.Calls() != calls || f.keys.Calls("k1") != used {
@@ -292,8 +291,8 @@ func TestCloseWaitsForALoadInFlight(t *testing.T) {
 func TestPollingWithTheRealTimer(t *testing.T) {
 	store := newStore(piiV1())
 	e, err := managed.NewEngine(ctx, managed.EngineConfig{
-		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
-		Store: store, Keys: engineKeys, KeyNames: []string{"pii"},
+		NoMinRevisions: true,
+		Store:          store, Keys: engineKeys, KeyNames: []string{"pii"},
 		LeaseDuration: time.Hour, LoadTimeout: time.Minute, PollInterval: 2 * time.Millisecond,
 	})
 	if err != nil {
@@ -330,8 +329,8 @@ func TestCloseWhileResolvingTheKey(t *testing.T) {
 		store := newStore(piiV1())
 		provider := &blockingKeys{keys: engineKeys}
 		e, err := managed.NewEngine(ctx, managed.EngineConfig{
-			NoMinRevisions: true, Unbound: reseal.AllowUnbound,
-			Store: store, Keys: provider, KeyNames: []string{"pii"},
+			NoMinRevisions: true,
+			Store:          store, Keys: provider, KeyNames: []string{"pii"},
 			LeaseDuration: lease, LoadTimeout: loadTimeout,
 		})
 		if err != nil {
@@ -346,21 +345,21 @@ func TestCloseWhileResolvingTheKey(t *testing.T) {
 		}
 
 		closeDuring()
-		pt, err := e.Decrypt(ctx, email, ct)
+		pt, err := decryptOn(ctx, e, email, ct)
 		if !errors.Is(err, managed.ErrClosed) || pt != nil {
 			t.Fatalf("%s: decrypt: %q, %v", name, pt, err)
 		}
 
 		// A new Engine for each operation: Close is final.
 		for op, call := range map[string]func(e *managed.Engine) (any, error){
-			"encrypt":   func(e *managed.Engine) (any, error) { return e.Encrypt(ctx, email, []byte("v")) },
-			"reencrypt": func(e *managed.Engine) (any, error) { return e.Reencrypt(ctx, email, ct) },
-			"rotation":  func(e *managed.Engine) (any, error) { return e.NeedsRotation(ctx, email, ct) },
+			"encrypt":   func(e *managed.Engine) (any, error) { return encryptOn(ctx, e, email, []byte("v")) },
+			"reencrypt": func(e *managed.Engine) (any, error) { return reencryptOn(ctx, e, email, ct) },
+			"rotation":  func(e *managed.Engine) (any, error) { return needsRotationOn(ctx, e, email, ct) },
 		} {
 			provider.during, provider.fail = nil, nil
 			e, err = managed.NewEngine(ctx, managed.EngineConfig{
-				NoMinRevisions: true, Unbound: reseal.AllowUnbound,
-				Store: store, Keys: provider, KeyNames: []string{"pii"},
+				NoMinRevisions: true,
+				Store:          store, Keys: provider, KeyNames: []string{"pii"},
 				LeaseDuration: lease, LoadTimeout: loadTimeout,
 			})
 			if err != nil {
@@ -463,8 +462,8 @@ func TestPollingFollowsAShortLease(t *testing.T) {
 			}
 			clock, timer := newClock(), newTimer()
 			e, err := managed.NewEngineWithTimer(ctx, managed.EngineConfig{
-				NoMinRevisions: true, Unbound: reseal.AllowUnbound,
-				Store: newStore(pii, audit), Keys: engineKeys, KeyNames: []string{"pii", "audit"},
+				NoMinRevisions: true,
+				Store:          newStore(pii, audit), Keys: engineKeys, KeyNames: []string{"pii", "audit"},
 				LeaseDuration: lease, LoadTimeout: loadTimeout, PollInterval: poll,
 			}, clock.Now, timer.wait)
 			if err != nil {
@@ -484,8 +483,8 @@ func TestPollingFollowsAShortLease(t *testing.T) {
 		store := newStore(short(1, 10*time.Second))
 		store.during = func() { clock.Advance(4 * time.Second) }
 		e, err := managed.NewEngineWithTimer(ctx, managed.EngineConfig{
-			NoMinRevisions: true, Unbound: reseal.AllowUnbound,
-			Store: store, Keys: engineKeys, KeyNames: []string{"pii"},
+			NoMinRevisions: true,
+			Store:          store, Keys: engineKeys, KeyNames: []string{"pii"},
 			LeaseDuration: lease, LoadTimeout: loadTimeout, PollInterval: poll,
 		}, clock.Now, timer.wait)
 		if err != nil {
@@ -526,8 +525,8 @@ func TestPollingFollowsAShortLease(t *testing.T) {
 		store := newStore(pii, audit)
 		clock, timer := newClock(), newTimer()
 		e, err := managed.NewEngineWithTimer(ctx, managed.EngineConfig{
-			NoMinRevisions: true, Unbound: reseal.AllowUnbound,
-			Store: store, Keys: engineKeys, KeyNames: []string{"pii", "audit"},
+			NoMinRevisions: true,
+			Store:          store, Keys: engineKeys, KeyNames: []string{"pii", "audit"},
 			LeaseDuration: lease, LoadTimeout: loadTimeout, PollInterval: poll,
 		}, clock.Now, timer.wait)
 		if err != nil {
@@ -603,8 +602,8 @@ func TestCallerRefreshReschedulesThePoller(t *testing.T) {
 		store := newStore(pii, audit)
 		clock, timer := newClock(), newTimer()
 		e, err := managed.NewEngineWithTimer(ctx, managed.EngineConfig{
-			NoMinRevisions: true, Unbound: reseal.AllowUnbound,
-			Store: store, Keys: engineKeys, KeyNames: []string{"pii", "audit"},
+			NoMinRevisions: true,
+			Store:          store, Keys: engineKeys, KeyNames: []string{"pii", "audit"},
 			LeaseDuration: lease, LoadTimeout: loadTimeout, PollInterval: poll,
 		}, clock.Now, timer.wait)
 		if err != nil {

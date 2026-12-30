@@ -34,8 +34,8 @@ func TestRealKeysKeepTheirIdentity(t *testing.T) {
 	keys := &mapKeys{keys: map[string][32]byte{"k1": {1}, "k2": {1}}}
 	store := newStore(piiV1())
 	e, err := managed.NewEngineWithClock(ctx, managed.EngineConfig{
-		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
-		Store: store, Keys: keys, KeyNames: []string{"pii"},
+		NoMinRevisions: true,
+		Store:          store, Keys: keys, KeyNames: []string{"pii"},
 		LeaseDuration: lease, LoadTimeout: loadTimeout,
 	}, newClock().Now)
 	if err != nil {
@@ -47,9 +47,9 @@ func TestRealKeysKeepTheirIdentity(t *testing.T) {
 	// Generation 2 names another real key ID with the same key.
 	store.put(piiV2(2))
 	refresh(t, e)
-	_, err = e.Encrypt(ctx, email, []byte("v"))
+	_, err = encryptOn(ctx, e, email, []byte("v"))
 	wantIs(t, err, reseal.ErrKeyUnavailable)
-	_, err = e.Reencrypt(ctx, email, v1)
+	_, err = reencryptOn(ctx, e, email, v1)
 	wantIs(t, err, reseal.ErrKeyUnavailable)
 	mustDecrypt(t, e, email, v1, "alice")
 
@@ -58,7 +58,7 @@ func TestRealKeysKeepTheirIdentity(t *testing.T) {
 	keys.set("k2", [32]byte{2})
 	v2 := mustEncrypt(t, e, email, "bob")
 	keys.set("k2", [32]byte{3})
-	_, err = e.Encrypt(ctx, email, []byte("v"))
+	_, err = encryptOn(ctx, e, email, []byte("v"))
 	wantIs(t, err, reseal.ErrKeyUnavailable)
 	keys.set("k2", [32]byte{2})
 	mustDecrypt(t, e, email, v2, "bob")

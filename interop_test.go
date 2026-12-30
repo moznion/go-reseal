@@ -11,11 +11,11 @@ import (
 // These two types are what a consuming code generator declares on its side.
 // Neither module imports the other; only application wiring sees both.
 type genCipher interface {
-	Encrypt(context.Context, []byte) ([]byte, error)
-	Decrypt(context.Context, []byte) ([]byte, error)
+	Encrypt(ctx context.Context, plaintext []byte, record ...string) ([]byte, error)
+	Decrypt(ctx context.Context, ciphertext []byte, record ...string) ([]byte, error)
 }
 
-type genBindCipher func(id, keyName string) (genCipher, error)
+type genBindCipher func(id, keyName string, record ...string) (genCipher, error)
 
 var _ genCipher = (*reseal.Cipher)(nil)
 
@@ -23,8 +23,8 @@ func bind(e *reseal.Engine) genBindCipher {
 	if e == nil {
 		return nil
 	}
-	return func(id, keyName string) (genCipher, error) {
-		c, err := e.For(reseal.Scope{ID: id, KeyName: keyName})
+	return func(id, keyName string, record ...string) (genCipher, error) {
+		c, err := e.For(reseal.Scope{ID: id, KeyName: keyName}, record...)
 		if err != nil {
 			return nil, err
 		}
@@ -39,7 +39,7 @@ func TestConsumerContract(t *testing.T) {
 	}
 	keys := keysOf(map[string]byte{"k1": 1, "k2": 2})
 	cfg := func(rows ...reseal.KeyMetadata) *reseal.Engine {
-		e, err := reseal.NewStatic(reseal.StaticConfig{Unbound: reseal.AllowUnbound, Metadata: rows, Keys: keys})
+		e, err := reseal.NewStatic(reseal.StaticConfig{Metadata: rows, Keys: keys})
 		noErr(t, err)
 		return e
 	}
@@ -50,49 +50,51 @@ func TestConsumerContract(t *testing.T) {
 	e := cfg(live(rw("pii", "k1", 1)), live(rw("billing", "k2", 1)))
 	b := bind(e)
 
-	email, err := b("account.email.v1", "pii")
+	email, err := b("account.email.v1", "pii", "user")
 	noErr(t, err)
 
-	// Direct API to bound API.
-	direct, err := e.Encrypt(ctx, emailScope, []byte("alice"))
+	// From a Scope that BoundTo built to the Cipher of the consumer.
+	record, err := emailScope.BoundTo("user-42")
 	noErr(t, err)
-	pt, err := email.Decrypt(ctx, direct)
+	direct, err := encryptOn(ctx, e, record, []byte("alice"))
+	noErr(t, err)
+	pt, err := email.Decrypt(ctx, direct, "user-42")
 	noErr(t, err)
 	if string(pt) != "alice" {
 		t.Fatalf("got %q", pt)
 	}
-	// Bound API to direct API.
-	bound, err := email.Encrypt(ctx, []byte("bob"))
+	// And back.
+	bound, err := email.Encrypt(ctx, []byte("bob"), "user-42")
 	noErr(t, err)
 	if len(bound) == 0 {
 		t.Fatal("ciphertext must not be empty")
 	}
-	pt, err = e.Decrypt(ctx, emailScope, bound)
+	pt, err = decryptOn(ctx, e, record, bound)
 	noErr(t, err)
 	if string(pt) != "bob" {
 		t.Fatalf("got %q", pt)
 	}
 	// Empty plaintext is valid and its ciphertext is not empty.
-	empty, err := email.Encrypt(ctx, nil)
+	empty, err := email.Encrypt(ctx, nil, "user-42")
 	noErr(t, err)
-	pt, err = email.Decrypt(ctx, empty)
+	pt, err = email.Decrypt(ctx, empty, "user-42")
 	noErr(t, err)
 	if len(empty) == 0 || pt == nil || len(pt) != 0 {
 		t.Fatal("empty plaintext must round-trip to an empty, non-nil slice")
 	}
 
 	// Another ID or another key set fails.
-	phone, err := b("account.phone.v1", "pii")
+	phone, err := b("account.phone.v1", "pii", "user")
 	noErr(t, err)
-	_, err = phone.Decrypt(ctx, bound)
+	_, err = phone.Decrypt(ctx, bound, "user-42")
 	wantErr(t, err, reseal.ErrAuthenticationFailed)
-	billing, err := b("account.email.v1", "billing")
+	billing, err := b("account.email.v1", "billing", "user")
 	noErr(t, err)
-	_, err = billing.Decrypt(ctx, bound)
+	_, err = billing.Decrypt(ctx, bound, "user-42")
 	wantErr(t, err, reseal.ErrAuthenticationFailed)
-	_, err = b("account.email.v1", "unknown")
+	_, err = b("account.email.v1", "unknown", "user")
 	wantErr(t, err, reseal.ErrInvalidScope)
-	_, err = b("", "pii")
+	_, err = b("", "pii", "user")
 	wantErr(t, err, reseal.ErrInvalidScope)
 
 	// Generation switch: rebuild the Engine and the binding. A value written
@@ -100,24 +102,24 @@ func TestConsumerContract(t *testing.T) {
 	// then read without the old key.
 	keys.keys["k3"] = fill(3)
 	next := cfg(ro("pii", "k1", 1), live(rw("pii", "k3", 2)))
-	nextEmail, err := next.For(emailScope)
+	nextEmail, err := next.For(emailScope, "user")
 	noErr(t, err)
-	pt, err = nextEmail.Decrypt(ctx, bound)
+	pt, err = nextEmail.Decrypt(ctx, bound, "user-42")
 	noErr(t, err)
 	if string(pt) != "bob" {
 		t.Fatalf("got %q", pt)
 	}
-	moved, err := nextEmail.Reencrypt(ctx, bound)
+	moved, err := nextEmail.Reencrypt(ctx, bound, "user-42")
 	noErr(t, err)
-	final, err := bind(cfg(live(rw("pii", "k3", 2))))("account.email.v1", "pii")
+	final, err := bind(cfg(live(rw("pii", "k3", 2))))("account.email.v1", "pii", "user")
 	noErr(t, err)
-	pt, err = final.Decrypt(ctx, moved)
+	pt, err = final.Decrypt(ctx, moved, "user-42")
 	noErr(t, err)
 	if string(pt) != "bob" {
 		t.Fatalf("got %q", pt)
 	}
 	// The binding made before the switch still refers to the old Engine.
-	old, err := email.Encrypt(ctx, []byte("late"))
+	old, err := email.Encrypt(ctx, []byte("late"), "user-42")
 	noErr(t, err)
 	if generationOf(old) != 1 {
 		t.Fatalf("generation %d, want 1", generationOf(old))

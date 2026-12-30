@@ -103,16 +103,11 @@ type EngineConfig struct {
 	// is not noticed by a process that starts afterwards. MinRevisions
 	// must then be empty.
 	NoMinRevisions bool
-	// Unbound says what the Engine does with a Scope that
-	// reseal.Scope.BoundTo did not build. The zero value,
-	// reseal.RefuseUnbound, refuses it: every value is then bound to its
-	// record.
-	Unbound reseal.UnboundScopes
 }
 
 // Engine converts values with key sets whose state it reads from a
-// KeyMetadataStore. It offers the operations of reseal.Engine and produces
-// and reads the same stored format.
+// KeyMetadataStore. It builds the same Ciphers as reseal.Engine, which produce
+// and read the same stored format.
 //
 // The lease says until when the state read from the store may be used. It
 // runs from the start of the Load that confirmed the state. Only Refresh
@@ -238,8 +233,6 @@ func prepareEngine(cfg EngineConfig, now func() time.Time, wait func(context.Con
 		return nil, fmt.Errorf("%w: poll interval must be shorter than the lease duration and not negative", ErrInvalidConfig)
 	case cfg.NoMinRevisions && len(cfg.MinRevisions) > 0:
 		return nil, fmt.Errorf("%w: min revisions are given together with no min revisions", ErrInvalidConfig)
-	case !cfg.Unbound.Valid():
-		return nil, fmt.Errorf("%w: unknown policy for unbound scopes", ErrInvalidConfig)
 	}
 	e := &Engine{cfg: cfg, now: now, wait: wait, sets: make(map[string]*keySet, len(cfg.KeyNames)), refreshing: make(chan struct{}, 1), wake: make(chan struct{}, 1)}
 	e.cfg.KeyNames = append([]string(nil), cfg.KeyNames...)
@@ -720,26 +713,8 @@ func (e *Engine) Status(keyName string) (KeySetStatus, bool) {
 	}, true
 }
 
-// For binds scope to the Engine and returns a Cipher that offers the same
-// four operations without a Scope argument. It fails with
-// reseal.ErrInvalidScope when the ID or KeyName is malformed or the Engine
-// does not serve the key set, and with ErrClosed after Close.
-func (e *Engine) For(scope reseal.Scope) (*Cipher, error) {
-	if _, err := e.lookup(scope); err != nil {
-		return nil, err
-	}
-	return &Cipher{engine: e, scope: scope}, nil
-}
-
-// Encrypt seals plaintext under scope with the current generation of its key
-// set, as reseal.Engine.Encrypt does.
-//
-// When a Refresh replaces the state while Encrypt waits for the key, Encrypt
-// starts over with the new state, also when the previous key could not be
-// resolved.
-//
-// Errors: those of reseal.Engine.Encrypt, and ErrLeaseExpired.
-func (e *Engine) Encrypt(ctx context.Context, scope reseal.Scope, plaintext []byte) ([]byte, error) {
+// encrypt is Cipher.Encrypt and UnboundCipher.Encrypt once the Scope is known.
+func (e *Engine) encrypt(ctx context.Context, scope reseal.Scope, plaintext []byte) ([]byte, error) {
 	set, err := e.lookup(scope)
 	if err != nil {
 		return nil, err
@@ -753,12 +728,8 @@ func (e *Engine) Encrypt(ctx context.Context, scope reseal.Scope, plaintext []by
 	return e.seal(ctx, scope, set, plaintext)
 }
 
-// Decrypt authenticates ciphertext under scope and returns the plaintext, as
-// reseal.Engine.Decrypt does. It works after the encryption deadline of the
-// key, but not after the lease has run out.
-//
-// Errors: those of reseal.Engine.Decrypt, and ErrLeaseExpired.
-func (e *Engine) Decrypt(ctx context.Context, scope reseal.Scope, ciphertext []byte) ([]byte, error) {
+// decrypt is Cipher.Decrypt and UnboundCipher.Decrypt once the Scope is known.
+func (e *Engine) decrypt(ctx context.Context, scope reseal.Scope, ciphertext []byte) ([]byte, error) {
 	set, err := e.lookup(scope)
 	if err != nil {
 		return nil, err
@@ -769,12 +740,8 @@ func (e *Engine) Decrypt(ctx context.Context, scope reseal.Scope, ciphertext []b
 	return e.open(ctx, scope, set, ciphertext)
 }
 
-// NeedsRotation reports whether ciphertext names a readable generation other
-// than the current one, as reseal.Engine.NeedsRotation does: a candidate
-// check on the unauthenticated header.
-//
-// Errors: those of reseal.Engine.NeedsRotation, and ErrLeaseExpired.
-func (e *Engine) NeedsRotation(ctx context.Context, scope reseal.Scope, ciphertext []byte) (bool, error) {
+// needsRotation is Cipher.NeedsRotation and UnboundCipher.NeedsRotation once the Scope is known.
+func (e *Engine) needsRotation(ctx context.Context, scope reseal.Scope, ciphertext []byte) (bool, error) {
 	set, err := e.lookup(scope)
 	if err != nil {
 		return false, err
@@ -797,11 +764,8 @@ func (e *Engine) NeedsRotation(ctx context.Context, scope reseal.Scope, cipherte
 	return generation != set.state.current, nil
 }
 
-// Reencrypt authenticates ciphertext under scope and seals its plaintext
-// again with the current generation, as reseal.Engine.Reencrypt does.
-//
-// Errors: those of Decrypt and Encrypt.
-func (e *Engine) Reencrypt(ctx context.Context, scope reseal.Scope, ciphertext []byte) ([]byte, error) {
+// reencrypt is Cipher.Reencrypt and UnboundCipher.Reencrypt once the Scope is known.
+func (e *Engine) reencrypt(ctx context.Context, scope reseal.Scope, ciphertext []byte) ([]byte, error) {
 	set, err := e.lookup(scope)
 	if err != nil {
 		return nil, err
@@ -817,17 +781,13 @@ func (e *Engine) Reencrypt(ctx context.Context, scope reseal.Scope, ciphertext [
 	return e.seal(ctx, scope, set, plaintext)
 }
 
-// lookup returns the key set of scope; sealing says whether the operation
-// encrypts.
+// lookup returns the key set of scope.
 func (e *Engine) lookup(scope reseal.Scope) (*keySet, error) {
 	if e.closed.Load() {
 		return nil, ErrClosed
 	}
 	if !sealed.ValidName(scope.ID) {
 		return nil, fmt.Errorf("%w: ID must be 1 to %d bytes of valid UTF-8", reseal.ErrInvalidScope, sealed.MaxNameSize)
-	}
-	if !e.cfg.Unbound.Allows(scope) {
-		return nil, fmt.Errorf("%w: the scope is not bound to a record: build it with BoundTo", reseal.ErrInvalidScope)
 	}
 	if !sealed.ValidName(scope.KeyName) {
 		return nil, fmt.Errorf("%w: key name must be 1 to %d bytes of valid UTF-8", reseal.ErrInvalidScope, sealed.MaxNameSize)
@@ -1010,33 +970,6 @@ func contextError(ctx context.Context) error {
 		return fmt.Errorf("managed: %w", context.DeadlineExceeded)
 	}
 	return fmt.Errorf("managed: %w", context.Canceled)
-}
-
-// Cipher is an Engine bound to one Scope. Create it with Engine.For. It
-// follows the state changes of its Engine.
-type Cipher struct {
-	engine *Engine
-	scope  reseal.Scope
-}
-
-// Encrypt is Engine.Encrypt with the bound Scope.
-func (c *Cipher) Encrypt(ctx context.Context, plaintext []byte) ([]byte, error) {
-	return c.engine.Encrypt(ctx, c.scope, plaintext)
-}
-
-// Decrypt is Engine.Decrypt with the bound Scope.
-func (c *Cipher) Decrypt(ctx context.Context, ciphertext []byte) ([]byte, error) {
-	return c.engine.Decrypt(ctx, c.scope, ciphertext)
-}
-
-// NeedsRotation is Engine.NeedsRotation with the bound Scope.
-func (c *Cipher) NeedsRotation(ctx context.Context, ciphertext []byte) (bool, error) {
-	return c.engine.NeedsRotation(ctx, c.scope, ciphertext)
-}
-
-// Reencrypt is Engine.Reencrypt with the bound Scope.
-func (c *Cipher) Reencrypt(ctx context.Context, ciphertext []byte) ([]byte, error) {
-	return c.engine.Reencrypt(ctx, c.scope, ciphertext)
 }
 
 const (

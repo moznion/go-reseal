@@ -25,20 +25,20 @@ func TestProviderErrorsAreNotExposed(t *testing.T) {
 		}
 	}
 	ok := mustEngine(t, newClock(), keys, rw("pii", "k1", 1))
-	ct, err := ok.Encrypt(ctx, emailScope, []byte("v"))
+	ct, err := encryptOn(ctx, ok, emailScope, []byte("v"))
 	noErr(t, err)
 	keys.err = secret
-	out, err := ok.Encrypt(ctx, emailScope, []byte("v"))
+	out, err := encryptOn(ctx, ok, emailScope, []byte("v"))
 	check(err, reseal.ErrKeyUnavailable)
 	if out != nil {
 		t.Fatal("partial result")
 	}
-	out, err = ok.Decrypt(ctx, emailScope, ct)
+	out, err = decryptOn(ctx, ok, emailScope, ct)
 	check(err, reseal.ErrKeyUnavailable)
 	if out != nil {
 		t.Fatal("partial result")
 	}
-	out, err = ok.Reencrypt(ctx, emailScope, ct)
+	out, err = reencryptOn(ctx, ok, emailScope, ct)
 	check(err, reseal.ErrKeyUnavailable)
 	if out != nil {
 		t.Fatal("partial result")
@@ -46,9 +46,9 @@ func TestProviderErrorsAreNotExposed(t *testing.T) {
 	// A key missing from the provider fails the operation, not the Engine.
 	keys.err = nil
 	missing := mustEngine(t, newClock(), keysOf(nil), rw("pii", "k1", 1))
-	_, err = missing.Encrypt(ctx, emailScope, []byte("v"))
+	_, err = encryptOn(ctx, missing, emailScope, []byte("v"))
 	wantErr(t, err, reseal.ErrKeyUnavailable)
-	_, err = missing.Decrypt(ctx, emailScope, ct)
+	_, err = decryptOn(ctx, missing, emailScope, ct)
 	wantErr(t, err, reseal.ErrKeyUnavailable)
 }
 
@@ -61,9 +61,9 @@ func TestEncryptionDeadline(t *testing.T) {
 	e := mustEngine(t, clock, keys, rw("pii", "k1", 1))
 
 	clock.Set(expiry.Add(-time.Nanosecond))
-	ct, err := e.Encrypt(ctx, emailScope, []byte("before"))
+	ct, err := encryptOn(ctx, e, emailScope, []byte("before"))
 	noErr(t, err)
-	_, err = e.Reencrypt(ctx, emailScope, ct)
+	_, err = reencryptOn(ctx, e, emailScope, ct)
 	noErr(t, err)
 
 	restarted := func() *reseal.Engine { return mustEngine(t, clock, keys, rw("pii", "k1", 1)) }
@@ -71,7 +71,7 @@ func TestEncryptionDeadline(t *testing.T) {
 		clock.Set(now)
 		for _, eng := range []*reseal.Engine{e, restarted()} {
 			before := keys.TotalCalls()
-			out, err := eng.Encrypt(ctx, emailScope, []byte("after"))
+			out, err := encryptOn(ctx, eng, emailScope, []byte("after"))
 			wantErr(t, err, reseal.ErrEncryptionExpired)
 			if keys.TotalCalls() != before {
 				t.Fatal("an expired request reached the key provider")
@@ -80,7 +80,7 @@ func TestEncryptionDeadline(t *testing.T) {
 				t.Fatal("partial result")
 			}
 			keyCallsBefore := keys.TotalCalls()
-			out, err = eng.Reencrypt(ctx, emailScope, ct)
+			out, err = reencryptOn(ctx, eng, emailScope, ct)
 			wantErr(t, err, reseal.ErrEncryptionExpired)
 			if out != nil {
 				t.Fatal("partial result")
@@ -88,17 +88,17 @@ func TestEncryptionDeadline(t *testing.T) {
 			if keys.TotalCalls() != keyCallsBefore+1 {
 				t.Fatal("Reencrypt should resolve the key once, for authentication only")
 			}
-			pt, err := eng.Decrypt(ctx, emailScope, ct)
+			pt, err := decryptOn(ctx, eng, emailScope, ct)
 			noErr(t, err)
 			if string(pt) != "before" {
 				t.Fatalf("got %q", pt)
 			}
-			need, err := eng.NeedsRotation(ctx, emailScope, ct)
+			need, err := needsRotationOn(ctx, eng, emailScope, ct)
 			noErr(t, err)
 			if need {
 				t.Fatal("NeedsRotation ignores the deadline")
 			}
-			c, err := eng.For(emailScope)
+			c, err := eng.ForUnbound(emailScope)
 			noErr(t, err)
 			_, err = c.Encrypt(ctx, nil)
 			wantErr(t, err, reseal.ErrEncryptionExpired)
@@ -107,17 +107,16 @@ func TestEncryptionDeadline(t *testing.T) {
 
 	// Restart with the real clock and a deadline long past: reads continue.
 	past, err := reseal.NewStatic(reseal.StaticConfig{
-		Unbound:  reseal.AllowUnbound,
 		Metadata: []reseal.KeyMetadata{{KeyName: "pii", KeyID: "k1", Version: 1, Status: reseal.KeyCurrent, ExpiresAt: time.Unix(1, 0)}},
 		Keys:     keys,
 	})
 	noErr(t, err)
-	pt, err := past.Decrypt(ctx, emailScope, ct)
+	pt, err := decryptOn(ctx, past, emailScope, ct)
 	noErr(t, err)
 	if string(pt) != "before" {
 		t.Fatalf("got %q", pt)
 	}
-	_, err = past.Encrypt(ctx, emailScope, nil)
+	_, err = encryptOn(ctx, past, emailScope, nil)
 	wantErr(t, err, reseal.ErrEncryptionExpired)
 }
 
@@ -135,7 +134,6 @@ func TestDeadlineIsWallClock(t *testing.T) {
 	row.ExpiresAt = withMonotonic
 	rows := []reseal.KeyMetadata{row}
 	e, err := reseal.NewStatic(reseal.StaticConfig{
-		Unbound:  reseal.AllowUnbound,
 		Metadata: rows, Keys: keysOf(map[string]byte{"k1": 1}),
 	})
 	noErr(t, err)
@@ -151,14 +149,13 @@ func TestDeadlineIsWallClock(t *testing.T) {
 	noErr(t, err)
 	row.ExpiresAt = fromConfig
 	e2, err := reseal.NewStatic(reseal.StaticConfig{
-		Unbound:  reseal.AllowUnbound,
 		Metadata: []reseal.KeyMetadata{row}, Keys: keysOf(map[string]byte{"k1": 1}),
 	})
 	noErr(t, err)
 	if !reseal.StoredExpiresAt(e2, "pii", 1).Equal(stored) {
 		t.Fatal("deadlines of the same instant differ")
 	}
-	_, err = e.Encrypt(context.Background(), emailScope, nil)
+	_, err = encryptOn(context.Background(), e, emailScope, nil)
 	noErr(t, err)
 }
 
@@ -168,7 +165,7 @@ func TestMigrationKeepsSourceOnFailure(t *testing.T) {
 	bg := context.Background()
 	clock := newClock()
 	keys := keysOf(map[string]byte{"k1": 1, "k2": 2})
-	source, err := mustEngine(t, clock, keys, rw("pii", "k1", 1)).Encrypt(bg, emailScope, []byte("alice"))
+	source, err := encryptOn(bg, mustEngine(t, clock, keys, rw("pii", "k1", 1)), emailScope, []byte("alice"))
 	noErr(t, err)
 	e := mustEngine(t, clock, keys, ro("pii", "k1", 1), rw("pii", "k2", 2))
 
@@ -176,11 +173,11 @@ func TestMigrationKeepsSourceOnFailure(t *testing.T) {
 	writes := 0
 	migrate := func(ctx context.Context) error {
 		stored := store["row"]
-		need, err := e.NeedsRotation(ctx, emailScope, stored)
+		need, err := needsRotationOn(ctx, e, emailScope, stored)
 		if err != nil || !need {
 			return err
 		}
-		candidate, err := e.Reencrypt(ctx, emailScope, stored)
+		candidate, err := reencryptOn(ctx, e, emailScope, stored)
 		if err != nil {
 			if candidate != nil {
 				t.Fatal("partial result")
@@ -196,7 +193,7 @@ func TestMigrationKeepsSourceOnFailure(t *testing.T) {
 		if writes != 0 || !bytes.Equal(store["row"], source) {
 			t.Fatal("a failed migration changed the store")
 		}
-		pt, err := e.Decrypt(bg, emailScope, store["row"])
+		pt, err := decryptOn(bg, e, emailScope, store["row"])
 		noErr(t, err)
 		if string(pt) != "alice" {
 			t.Fatalf("got %q", pt)
@@ -249,14 +246,14 @@ func TestDeadlinePassesWhileWaiting(t *testing.T) {
 	clock := newClock()
 	keys := keysOf(map[string]byte{"k1": 1})
 	e := mustEngine(t, clock, keys, rw("pii", "k1", 1))
-	ct, err := e.Encrypt(ctx, emailScope, []byte("v"))
+	ct, err := encryptOn(ctx, e, emailScope, []byte("v"))
 	noErr(t, err)
 	for name, tc := range map[string]struct {
 		resolve int // the call of Resolve during which the deadline passes
 		run     func() ([]byte, error)
 	}{
-		"Encrypt":   {1, func() ([]byte, error) { return e.Encrypt(ctx, emailScope, []byte("v")) }},
-		"Reencrypt": {2, func() ([]byte, error) { return e.Reencrypt(ctx, emailScope, ct) }},
+		"Encrypt":   {1, func() ([]byte, error) { return encryptOn(ctx, e, emailScope, []byte("v")) }},
+		"Reencrypt": {2, func() ([]byte, error) { return reencryptOn(ctx, e, emailScope, ct) }},
 	} {
 		clock.Set(expiry.Add(-time.Nanosecond))
 		calls := 0
@@ -295,7 +292,7 @@ func (c *flipCtx) set(err error) {
 func TestContext(t *testing.T) {
 	keys := keysOf(map[string]byte{"k1": 1})
 	e := mustEngine(t, newClock(), keys, rw("pii", "k1", 1))
-	ct, err := e.Encrypt(context.Background(), emailScope, []byte("v"))
+	ct, err := encryptOn(context.Background(), e, emailScope, []byte("v"))
 	noErr(t, err)
 
 	canceled, cancel := context.WithCancel(context.Background())
@@ -305,7 +302,7 @@ func TestContext(t *testing.T) {
 
 	for want, ctx := range map[error]context.Context{context.Canceled: canceled, context.DeadlineExceeded: expired} {
 		keyCalls := keys.TotalCalls()
-		out, err := e.Encrypt(ctx, emailScope, []byte("v"))
+		out, err := encryptOn(ctx, e, emailScope, []byte("v"))
 		wantErr(t, err, want)
 		if out != nil {
 			t.Fatal("partial result")
@@ -326,7 +323,7 @@ func TestContext(t *testing.T) {
 		// The context ends while Resolve waits.
 		ctx := &flipCtx{Context: context.Background()}
 		keys.hook = func() { ctx.set(want) }
-		out, err := e.Encrypt(ctx, emailScope, []byte("v"))
+		out, err := encryptOn(ctx, e, emailScope, []byte("v"))
 		wantErr(t, err, want)
 		if out != nil {
 			t.Fatal("partial result")
@@ -334,13 +331,13 @@ func TestContext(t *testing.T) {
 		for _, providerErr := range []error{nil, errors.New("interrupted: SECRET")} {
 			ctx = &flipCtx{Context: context.Background()}
 			keys.err = providerErr
-			out, err = e.Decrypt(ctx, emailScope, ct)
+			out, err = decryptOn(ctx, e, emailScope, ct)
 			wantErr(t, err, want)
 			if out != nil || strings.Contains(err.Error(), "SECRET") {
 				t.Fatalf("partial result or leaked provider error: %v", err)
 			}
 			ctx = &flipCtx{Context: context.Background()}
-			out, err = e.Reencrypt(ctx, emailScope, ct)
+			out, err = reencryptOn(ctx, e, emailScope, ct)
 			wantErr(t, err, want)
 			if out != nil {
 				t.Fatal("partial result")
@@ -356,7 +353,7 @@ func TestConcurrentUse(t *testing.T) {
 	ctx := context.Background()
 	keys := keysOf(map[string]byte{"k1": 1, "k2": 2})
 	e := mustEngine(t, newClock(), keys, ro("pii", "k1", 1), rw("pii", "k2", 2))
-	c, err := e.For(emailScope)
+	c, err := e.ForUnbound(emailScope)
 	noErr(t, err)
 	var wg sync.WaitGroup
 	errs := make(chan error, 16)
@@ -371,12 +368,12 @@ func TestConcurrentUse(t *testing.T) {
 					errs <- err
 					return
 				}
-				ct, err = e.Reencrypt(ctx, emailScope, ct)
+				ct, err = reencryptOn(ctx, e, emailScope, ct)
 				if err != nil {
 					errs <- err
 					return
 				}
-				got, err := e.Decrypt(ctx, emailScope, ct)
+				got, err := decryptOn(ctx, e, emailScope, ct)
 				if err != nil || string(got) != string(pt) {
 					errs <- errors.New("round trip failed")
 					return
@@ -406,20 +403,19 @@ func (zeroKeys) Resolve(context.Context, string) ([32]byte, error) { return [32]
 func TestZeroKeyIsRefused(t *testing.T) {
 	ctx := context.Background()
 	e, err := reseal.NewStaticWithClock(reseal.StaticConfig{
-		Unbound:  reseal.AllowUnbound,
 		Metadata: []reseal.KeyMetadata{rw("pii", "k1", 1)}, Keys: zeroKeys{},
 	}, newClock().Now)
 	noErr(t, err)
-	out, err := e.Encrypt(ctx, emailScope, []byte("v"))
+	out, err := encryptOn(ctx, e, emailScope, []byte("v"))
 	wantErr(t, err, reseal.ErrKeyUnavailable)
 	if out != nil {
 		t.Fatal("partial result")
 	}
 	// Reencrypt opens with the old key and seals with the zero one.
 	keys := keysOf(map[string]byte{"k1": 1, "k2": 0})
-	ct, err := mustEngine(t, newClock(), keys, rw("pii", "k1", 1)).Encrypt(ctx, emailScope, []byte("v"))
+	ct, err := encryptOn(ctx, mustEngine(t, newClock(), keys, rw("pii", "k1", 1)), emailScope, []byte("v"))
 	noErr(t, err)
-	out, err = mustEngine(t, newClock(), keys, ro("pii", "k1", 1), rw("pii", "k2", 2)).Reencrypt(ctx, emailScope, ct)
+	out, err = reencryptOn(ctx, mustEngine(t, newClock(), keys, ro("pii", "k1", 1), rw("pii", "k2", 2)), emailScope, ct)
 	wantErr(t, err, reseal.ErrKeyUnavailable)
 	if out != nil {
 		t.Fatal("partial result")

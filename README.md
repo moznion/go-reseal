@@ -19,9 +19,10 @@ go get github.com/moznion/go-reseal
 | `KeyMetadata` | One ledger row: generation `Version` of key set `KeyName` is the real key `KeyID`. |
 | `KeyProvider` | Returns the 32-byte key for a `KeyID`. |
 | `Engine` | Built by `NewStatic` from the above. Never changes afterwards. |
-| `Cipher` | An `Engine` bound to one `Scope` by `Engine.For`. |
+| `Cipher` | The values of one purpose, built by `Engine.For`. Every value is bound to its record. |
+| `UnboundCipher` | Values that belong to no record, built by `Engine.ForUnbound`. |
 
-`Engine` and `Cipher` offer the same four operations and run the same code:
+Both Ciphers offer the same four operations:
 
 | Operation | Behaviour |
 |---|---|
@@ -66,20 +67,19 @@ if err != nil {
 	return err
 }
 
-// The Scope names the purpose and is bound to the record of the value.
-scope, err := reseal.Scope{ID: "account.email.v1", KeyName: "pii"}.BoundTo(tenantID, userID)
+// Once per purpose: what the values are for, their key set, and the names of
+// the identifiers that make up a record.
+email, err := engine.For(reseal.Scope{ID: "account.email.v1", KeyName: "pii"}, "tenant", "user")
 if err != nil {
 	return err
 }
-email, err := engine.For(scope)
-if err != nil {
-	return err
-}
-ciphertext, err := email.Encrypt(ctx, []byte("alice@example.com"))
+
+// For every value: the identifiers of its record, in the same order.
+ciphertext, err := email.Encrypt(ctx, []byte("alice@example.com"), tenantID, userID)
 if err != nil {
 	return err // nothing was sealed; ciphertext is nil
 }
-plaintext, err := email.Decrypt(ctx, ciphertext)
+plaintext, err := email.Decrypt(ctx, ciphertext, tenantID, userID)
 if err != nil {
 	return err // plaintext is nil
 }
@@ -90,8 +90,8 @@ data. `ID` is independent of table and column names, so renaming the storage
 location keeps values readable. To change `ID` or `KeyName`, decrypt with the
 old `Scope` and encrypt with the new one.
 
-An Engine refuses a `Scope` that `BoundTo` did not build, with
-`ErrInvalidScope`; see "Binding a value to its record".
+A call with another number of identifiers fails with `ErrInvalidScope`; see
+[Binding a value to its record](#binding-a-value-to-its-record).
 
 The library cannot be used with `GODEBUG=fips140=only`. XAES-256-GCM needs
 AES-GCM with a nonce the standard library did not generate, which Go refuses
@@ -126,7 +126,7 @@ if err != nil {
 if !need {
 	return nil
 }
-candidate, err := c.Reencrypt(ctx, stored)
+candidate, err := c.Reencrypt(ctx, stored, tenantID, userID)
 if err != nil {
 	return err // candidate is nil; keep the stored value and do not write
 }
@@ -177,12 +177,12 @@ Classify errors with `errors.Is`:
 | Error | Meaning |
 |---|---|
 | `ErrInvalidConfig` | `NewStatic` rejected the configuration. |
-| `ErrInvalidScope` | Malformed `ID` or `KeyName`, a `KeyName` not in the ledger, or a `Scope` that is not bound to a record where the Engine requires it. |
+| `ErrInvalidScope` | Malformed `ID` or `KeyName`, a `KeyName` not in the ledger, or a record whose identifiers are missing, all empty, malformed or not as many as the `Cipher` takes. |
 | `ErrInvalidFormat` | Unknown format version, or generation 0. |
 | `ErrInvalidLength` | Plaintext above 1 MiB, or an impossible ciphertext length. |
 | `ErrKeyUnavailable` | Read-only key set, unknown generation, decryption not allowed, the `KeyProvider` failed, or the process runs with `GODEBUG=fips140=only`. |
 | `ErrEncryptionExpired` | The encryption deadline of the current key was reached. |
-| `ErrAuthenticationFailed` | The value does not authenticate under this `Scope` and generation. |
+| `ErrAuthenticationFailed` | The value does not authenticate under this `Scope`, record and generation. |
 | `context.Canceled`, `context.DeadlineExceeded` | The context ended. |
 
 Errors returned by your `KeyProvider` may contain secrets, so they are never
@@ -200,55 +200,55 @@ that service per value.
 
 ## What is and is not protected
 
-Protected: disclosure of the stored data alone, and using a ciphertext under a
-different `Scope`.
+Protected: disclosure of the stored data alone, and using a ciphertext for
+another purpose, key set or record.
 
-Not protected: plaintext length, the generation, swapping records within one
-`Scope`, rolling a value back to an older ciphertext, and a compromised
+Not protected: plaintext length, the generation, swapping the values of an
+`UnboundCipher` within one `Scope`, rolling a value back to an older ciphertext, and a compromised
 application or key store.
 
 ### Binding a value to its record
 
-With a `Scope.ID` that names only the purpose, whoever can write the
-storage can copy the stored value of one record to another record of the
-same purpose, and it decrypts there. An Engine therefore accepts only a
-`Scope` that is bound to its record with `BoundTo`:
+If only the purpose were authenticated, whoever can write the storage could
+copy the stored value of one record to another record of the same purpose,
+and it would decrypt there. `Engine.For` therefore takes the names of the
+identifiers that make up a record, and every call takes their values:
 
 ```go
-purpose := reseal.Scope{ID: "account.email.v1", KeyName: "pii"}
-scope, err := purpose.BoundTo(tenantID, userID)
-stored, err := engine.Encrypt(ctx, scope, email)
+email, err := engine.For(purpose, "tenant", "user")
+stored, err := email.Encrypt(ctx, plaintext, tenantID, userID)
 ```
 
-The value then decrypts only under a `Scope` built from the same purpose
-and the same parts in the same order; anywhere else `Decrypt` fails with
-`ErrAuthenticationFailed`. `BoundTo` writes every part with its length
-into the `Scope.ID`, so that `("ab", "c")` and `("a", "bc")` are
-different records. Use identifiers that never change; the resulting ID is
-at most 65535 bytes. The parts are authenticated, not stored: the reader
-supplies them again.
+The value then decrypts only for the same purpose and the same identifiers
+in the same order; anywhere else `Decrypt` fails with
+`ErrAuthenticationFailed`. Every identifier is authenticated with its
+length, so that `("ab", "c")` and `("a", "bc")` are different records. Use
+identifiers that never change; with the purpose and the lengths they are at
+most 65535 bytes. They are authenticated, not stored: the reader supplies
+them again.
 
-A part may be empty when another one is not. `BoundTo` fails with
-`ErrInvalidScope` when every part is empty: an identifier that was never
-set would otherwise bind every such record of the purpose alike. It
-cannot tell any other wrong identifier from a right one, so check the
-identifiers of a record before they reach `BoundTo`.
+- The names fix the number of identifiers and appear in errors. They are not
+  part of the stored value. Changing the number or the order of the
+  identifiers makes stored values unreadable.
+- A wrong order cannot be noticed when a value is written. Keep the calls of
+  one purpose in one place.
+- An identifier may be empty when another one is not. When all are empty the
+  call fails with `ErrInvalidScope`: an identifier that was never set would
+  otherwise bind every such record alike. No other wrong identifier is
+  noticed, so check the identifiers of a record before the call.
+- `NeedsRotation` takes no record: it reads the header only, and could not
+  tell whether the value belongs to the record.
+- `Scope.BoundTo` returns the `Scope` a `Cipher` builds for a record.
 
 An older stored value of the same record still decrypts. To detect a
-roll-back, add a part that the storage cannot set back, such as a counter
-of the record that is kept elsewhere.
+roll-back, add an identifier that the storage cannot set back, such as a
+counter of the record that is kept elsewhere.
 
-`StaticConfig.Unbound` and `EngineConfig.Unbound` say what an Engine does
-with a `Scope` that `BoundTo` did not build:
-
-| Policy | Every operation with such a `Scope` |
-|---|---|
-| `RefuseUnbound` (the zero value) | fails with `ErrInvalidScope` |
-| `AllowUnbound` | is allowed |
-
-- `AllowUnbound` serves for values that belong to no record, and for
-  callers that put the record into the `ID` themselves.
-- A refused call asks for no key.
+Values that belong to no record, such as one secret of a whole service, need
+`Engine.ForUnbound`. Its `UnboundCipher` uses the `Scope` as it is and takes
+no record, so its values can be exchanged with each other within one
+`Scope`. A `Cipher` never falls back to it. Search the code for `ForUnbound`
+to find every purpose without this protection.
 
 ## License
 

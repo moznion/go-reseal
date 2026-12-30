@@ -279,25 +279,53 @@
     "new": "\t// replaced, so the last check and the seal belong to the same state.\n"
   },
   {
-    "name": "core: an unbound Scope is accepted by default",
+    "name": "record: a Cipher is built without naming a record",
     "module": ".",
-    "file": "engine.go",
-    "old": "\tif !e.unbound.Allows(scope) {",
-    "new": "\tif false && !e.unbound.Allows(scope) {"
+    "file": "internal/record/record.go",
+    "old": "\tif len(names) == 0 {",
+    "new": "\tif false {"
   },
   {
-    "name": "core: an ID with the prefix alone counts as bound",
+    "name": "record: a repeated name is accepted",
     "module": ".",
-    "file": "binding.go",
-    "old": "\treturn identified && !strings.HasPrefix(s.ID, boundPrefix+\"0:\")",
-    "new": "\treturn true"
+    "file": "internal/record/record.go",
+    "old": "\t\tif slices.Contains(names[:i], name) {",
+    "new": "\t\tif false && slices.Contains(names[:i], name) {"
   },
   {
-    "name": "core: parts that are all empty count as bound",
+    "name": "record: the names are not copied",
     "module": ".",
-    "file": "binding.go",
-    "old": "identified = identified || (fields > 0 && n > 0)",
-    "new": "identified = identified || fields > 0"
+    "file": "internal/record/record.go",
+    "old": "\treturn Names{slices.Clone(names)}, nil",
+    "new": "\treturn Names{slices.Clip(names)}, nil"
+  },
+  {
+    "name": "record: another number of identifiers is accepted",
+    "module": ".",
+    "file": "internal/record/record.go",
+    "old": "\tif len(record) != len(n.names) {",
+    "new": "\tif len(record) == 0 {"
+  },
+  {
+    "name": "core: a Cipher ignores the record",
+    "module": ".",
+    "file": "cipher.go",
+    "old": "\treturn c.purpose.BoundTo(ids...)",
+    "new": "\treturn c.purpose, nil"
+  },
+  {
+    "name": "managed: a Cipher ignores the record",
+    "module": ".",
+    "file": "managed/cipher.go",
+    "old": "\treturn c.purpose.BoundTo(ids...)",
+    "new": "\treturn c.purpose, nil"
+  },
+  {
+    "name": "managed: a closed Engine is reported after the record",
+    "module": ".",
+    "file": "managed/cipher.go",
+    "old": "\tif c.engine.closed.Load() {",
+    "new": "\tif false && c.engine.closed.Load() {"
   },
   {
     "name": "core: BoundTo accepts parts that are all empty",
@@ -319,27 +347,6 @@
     "file": "binding.go",
     "old": "\treturn digits + 1 + n + 1",
     "new": "\treturn 1 + n + 1"
-  },
-  {
-    "name": "core: a length beyond the ID counts as bound",
-    "module": ".",
-    "file": "binding.go",
-    "old": "n >= len(after) || after[n] != ','",
-    "new": "n >= len(after)"
-  },
-  {
-    "name": "core: an unknown policy for unbound scopes is accepted",
-    "module": ".",
-    "file": "static.go",
-    "old": "\tif !cfg.Unbound.Valid() {",
-    "new": "\tif false && !cfg.Unbound.Valid() {"
-  },
-  {
-    "name": "managed: an unbound Scope is accepted by default",
-    "module": ".",
-    "file": "managed/engine.go",
-    "old": "\tif !e.cfg.Unbound.Allows(scope) {",
-    "new": "\tif false && !e.cfg.Unbound.Allows(scope) {"
   },
   {
     "name": "managed: a lowest Revision of 0 is accepted",

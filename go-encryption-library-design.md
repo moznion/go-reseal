@@ -17,7 +17,7 @@ Claude Code implements §2 to §4 and the initial tests of §8 first. §5 is a u
 
 ## 2. Public API and what it protects against
 
-The design addresses a leak of the stored data alone and the confusion of ciphertexts between different Scopes. It gives no guarantee about lengths, generations, the swapping of records within one Scope, a rollback to an old value, or a compromised application or key management system. An ID is independent of the name of the storage location, which prevents unintended sharing across purposes and environments.
+The design addresses a leak of the stored data alone and the confusion of ciphertexts between different purposes, key sets and records. It gives no guarantee about lengths, generations, the swapping of values that were encrypted without a record within one Scope, a rollback to an old value, or a compromised application or key management system. An ID is independent of the name of the storage location, which prevents unintended sharing across purposes and environments.
 
 ```go
 type Scope struct {
@@ -25,23 +25,28 @@ type Scope struct {
     KeyName string
 }
 
-// A type for explanation that shows the method set of *Engine. It is not added to the public types.
-type Operations interface {
-    Encrypt(context.Context, Scope, []byte) ([]byte, error)
-    Decrypt(context.Context, Scope, []byte) ([]byte, error)
-    NeedsRotation(context.Context, Scope, []byte) (bool, error)
-    Reencrypt(context.Context, Scope, []byte) ([]byte, error)
+// Types for explanation that show the methods of *Engine and *Cipher. They are not added to the public types.
+type Engine interface {
+    For(purpose Scope, names ...string) (*Cipher, error)
+    ForUnbound(scope Scope) (*UnboundCipher, error)
+}
+
+type Cipher interface {
+    Encrypt(ctx context.Context, plaintext []byte, record ...string) ([]byte, error)
+    Decrypt(ctx context.Context, ciphertext []byte, record ...string) ([]byte, error)
+    NeedsRotation(ctx context.Context, ciphertext []byte) (bool, error)
+    Reencrypt(ctx context.Context, ciphertext []byte, record ...string) ([]byte, error)
 }
 ```
 
-NewStatic validates the ledger of §4, the presence of a key source and the permissions, and returns `(*Engine, error)`. It does not fetch key material; keys are resolved per operation. Engine.For(scope) refuses an invalid ID or an unknown key set and returns `(*Cipher, error)`. A bound Cipher offers the same four operations without the Scope argument. When a key is temporarily unavailable, the operation that needs it fails.
+NewStatic validates the ledger of §4, the presence of a key source and the permissions, and returns `(*Engine, error)`. It does not fetch key material; keys are resolved per operation. Engine.For fixes the purpose and the names of the identifiers that make up a record; it refuses an invalid ID, an unknown key set and missing, empty or repeated names, and returns `(*Cipher, error)`. Each call of the Cipher takes the identifiers, refuses another number of them, and binds the value to the record with the encoding of Scope.BoundTo. The names are not part of the stored value. NeedsRotation takes no record, because it does not authenticate. Engine.ForUnbound returns an UnboundCipher with the same operations without a record; it serves values that belong to no record, and a Cipher never falls back to it. When a key is temporarily unavailable, the operation that needs it fails.
 
 ```go
 // e is an initialized *reseal.Engine. The example does not depend on the storage.
-func protect(ctx context.Context, e *reseal.Engine, data []byte) ([]byte, error) {
-    c, err := e.For(reseal.Scope{ID: "account.email.v1", KeyName: "pii"})
+func protect(ctx context.Context, e *reseal.Engine, userID string, data []byte) ([]byte, error) {
+    c, err := e.For(reseal.Scope{ID: "account.email.v1", KeyName: "pii"}, "user")
     if err != nil { return nil, err }
-    return c.Encrypt(ctx, data)
+    return c.Encrypt(ctx, data, userID)
 }
 ```
 
@@ -54,14 +59,14 @@ Errors are classified by the following sentinel errors, which the caller tests w
 | Sentinel error | Condition |
 |---|---|
 | ErrInvalidConfig | NewStatic refused the configuration |
-| ErrInvalidScope | The ID or the key set name is invalid, or the key set is not in the ledger |
+| ErrInvalidScope | The ID or the key set name is invalid, the key set is not in the ledger, or the identifiers of the record are missing, all empty, malformed or not as many as the Cipher takes |
 | ErrInvalidFormat | Unknown format, or generation 0 |
 | ErrInvalidLength | The plaintext exceeds the limit, or the length of the ciphertext is impossible for a stored value |
 | ErrKeyUnavailable | The key set has no current generation, the generation is not in the ledger, decryption is not permitted, the key could not be resolved, or AES-GCM is not available to the library (GODEBUG=fips140=only) |
 | ErrEncryptionExpired | The current generation has reached its encryption expiry |
 | ErrAuthenticationFailed | The value cannot be authenticated with the given Scope and generation |
 
-The Core cannot judge whether an ID is right for the business. The trusted application registers a pair of ID and KeyName per purpose and does not let input data choose it. For and the direct calls perform the same validation. NeedsRotation returns whether a known, readable generation differs from the current one. The absence of a current generation, an unknown generation, a generation whose decryption is not permitted and an invalid structure are errors. It performs no authentication, key resolution or check of the encryption expiry.
+The Core cannot judge whether an ID is right for the business. The trusted application registers a pair of ID and KeyName per purpose and does not let input data choose it. For and ForUnbound perform the same validation of the Scope. NeedsRotation returns whether a known, readable generation differs from the current one. The absence of a current generation, an unknown generation, a generation whose decryption is not permitted and an invalid structure are errors. It performs no authentication, key resolution or check of the encryption expiry.
 
 ## 3. Storage format v1
 
@@ -164,32 +169,32 @@ The user's side declares the following small interface. Neither side imports the
 
 ```go
 type Cipher interface {
-    Encrypt(context.Context, []byte) ([]byte, error)
-    Decrypt(context.Context, []byte) ([]byte, error)
+    Encrypt(ctx context.Context, plaintext []byte, record ...string) ([]byte, error)
+    Decrypt(ctx context.Context, ciphertext []byte, record ...string) ([]byte, error)
 }
 
-type BindCipher func(id, keyName string) (Cipher, error)
+type BindCipher func(id, keyName string, record ...string) (Cipher, error)
 ```
 
-The generated code calls BindCipher at initialization with the declared pair of ID and key set name. For email, for example, it passes account.email.v1 and pii. In the following function of the application, gen is the generated package and `reseal` is the package name of `moznion/go-reseal`. The application uses `import "github.com/moznion/go-reseal"`. The return type of the function is written as gen.Cipher so that the Go types match.
+The generated code calls BindCipher at initialization with the declared pair of ID and key set name and the names of the columns that identify a record. For email, for example, it passes account.email.v1, pii and user. Each call passes the values of these columns. In the following function of the application, gen is the generated package and `reseal` is the package name of `moznion/go-reseal`. The application uses `import "github.com/moznion/go-reseal"`. The return type of the function is written as gen.Cipher so that the Go types match.
 
 ```go
 // e receives only the pairs that were permitted at deployment.
 func bind(e *reseal.Engine) gen.BindCipher {
     if e == nil { return nil }
-    return func(id, keyName string) (gen.Cipher, error) {
-        c, err := e.For(reseal.Scope{ID: id, KeyName: keyName})
+    return func(id, keyName string, record ...string) (gen.Cipher, error) {
+        c, err := e.For(reseal.Scope{ID: id, KeyName: keyName}, record...)
         if err != nil { return nil, err }
         return c, nil
     }
 }
 ```
 
-**Invariants:** For fixes the Scope by value. According to the ledger of its Engine, a Cipher selects the current generation for encryption and the permitted generation the ciphertext refers to for decryption. An empty plaintext is valid. A ciphertext returned on success is not empty. The input slice is neither changed nor retained, and the caller owns the returned buffer. Concurrent use is permitted, and no partial result is returned with an error. Secret values are not logged. The interface alone cannot verify that a custom implementation is correct.
+**Invariants:** For fixes the purpose and the names of the record by value. According to the ledger of its Engine, a Cipher selects the current generation for encryption and the permitted generation the ciphertext refers to for decryption. An empty plaintext is valid. A ciphertext returned on success is not empty. The input slice is neither changed nor retained, and the caller owns the returned buffer. Concurrent use is permitted, and no partial result is returned with an error. Secret values are not logged. The interface alone cannot verify that a custom implementation is correct.
 
 **Switching a static configuration:** An existing Cipher keeps referring to its original Engine. First deploy a configuration that can read the old and the new generation to all readers. Stop accepting work on the old writers and drain running operations, transactions and delayed writes. Rebuild the Engine and what is bound to it with the new write generation, and then accept work again. The SQL does not need to be generated again. Following generations dynamically is offered only with managed.
 
-**Integration test:** Decrypt a value that was encrypted directly with the same Scope on the user's side, and check the opposite direction as well. It fails with another ID or another key set, and succeeds when the storage location of the same ID is renamed. Check that a value written with the old generation can be read while the old and the new key are held, and that it can be read without the old key after re-encryption. The provider maintains the fixed data for decryption. An independent test module on the embedding side pins the versions of both and runs the compatibility test at every update.
+**Integration test:** Decrypt a value that was encrypted under the Scope that BoundTo builds for the record, and check the opposite direction as well. It fails with another ID, another key set or another record, and succeeds when the storage location of the same ID is renamed. Check that a value written with the old generation can be read while the old and the new key are held, and that it can be read without the old key after re-encryption. The provider maintains the fixed data for decryption. An independent test module on the embedding side pins the versions of both and runs the compatibility test at every update.
 
 ## 6. Operational extensions (after the MVP)
 

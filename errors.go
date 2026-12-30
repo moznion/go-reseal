@@ -13,9 +13,9 @@ import (
 var (
 	// ErrInvalidConfig reports a StaticConfig rejected by NewStatic.
 	ErrInvalidConfig = errors.New("reseal: invalid configuration")
-	// ErrInvalidScope reports a Scope that BoundTo did not build where the
-	// Engine requires one, a Scope whose ID or KeyName is malformed, or
-	// whose KeyName is not in the ledger.
+	// ErrInvalidScope reports a Scope whose ID or KeyName is malformed or
+	// whose KeyName is not in the ledger, and a record whose identifiers
+	// are missing, all empty, malformed or not as many as the Cipher takes.
 	ErrInvalidScope = errors.New("reseal: invalid scope")
 	// ErrInvalidFormat reports a ciphertext with an unknown format version
 	// or the reserved generation 0.

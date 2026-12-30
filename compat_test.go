@@ -47,7 +47,7 @@ func TestHeaderAndAADFixedVectors(t *testing.T) {
 		// A freshly sealed value carries exactly this header.
 		keys := keysOf(map[string]byte{"k": 7})
 		e := mustEngine(t, newClock(), keys, rw("pii", "k", c.generation))
-		ct, err := e.Encrypt(context.Background(), emailScope, []byte("x"))
+		ct, err := encryptOn(context.Background(), e, emailScope, []byte("x"))
 		noErr(t, err)
 		if got := hex.EncodeToString(ct[:5]); got != c.header {
 			t.Errorf("generation %d: sealed header %s, want %s", c.generation, got, c.header)
@@ -57,9 +57,9 @@ func TestHeaderAndAADFixedVectors(t *testing.T) {
 
 func TestDecryptDesignDocumentVector(t *testing.T) {
 	keys := keysOf(map[string]byte{"zero": 0})
-	e, err := reseal.NewStatic(reseal.StaticConfig{Unbound: reseal.AllowUnbound, Metadata: []reseal.KeyMetadata{ro("pii", "zero", 1)}, Keys: keys})
+	e, err := reseal.NewStatic(reseal.StaticConfig{Metadata: []reseal.KeyMetadata{ro("pii", "zero", 1)}, Keys: keys})
 	noErr(t, err)
-	pt, err := e.Decrypt(context.Background(), emailScope, unhex(t, specCiphertextHex))
+	pt, err := decryptOn(context.Background(), e, emailScope, unhex(t, specCiphertextHex))
 	noErr(t, err)
 	if string(pt) != "alice" {
 		t.Fatalf("plaintext %q, want alice", pt)
@@ -102,12 +102,11 @@ func TestDecryptIndependentVectors(t *testing.T) {
 			t.Errorf("header generation %d, want %d", got, v.Generation)
 		}
 		e, err := reseal.NewStatic(reseal.StaticConfig{
-			Unbound:  reseal.AllowUnbound,
 			Metadata: []reseal.KeyMetadata{ro(v.KeyName, "vector-key", v.Generation)},
 			Keys:     key,
 		})
 		noErr(t, err)
-		pt, err := e.Decrypt(context.Background(), scope, ct)
+		pt, err := decryptOn(context.Background(), e, scope, ct)
 		noErr(t, err)
 		if !bytes.Equal(pt, unhex(t, v.PlaintextHex)) {
 			t.Errorf("generation %d: plaintext %x, want %s", v.Generation, pt, v.PlaintextHex)
@@ -115,7 +114,7 @@ func TestDecryptIndependentVectors(t *testing.T) {
 		if pt == nil {
 			t.Errorf("generation %d: plaintext is nil", v.Generation)
 		}
-		_, err = e.Decrypt(context.Background(), reseal.Scope{ID: v.ID + "x", KeyName: v.KeyName}, ct)
+		_, err = decryptOn(context.Background(), e, reseal.Scope{ID: v.ID + "x", KeyName: v.KeyName}, ct)
 		wantErr(t, err, reseal.ErrAuthenticationFailed)
 	}
 	for _, g := range []uint32{256, 0x01020304, 0xFFFFFFFF} {
