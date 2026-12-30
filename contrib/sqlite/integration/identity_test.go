@@ -184,3 +184,57 @@ func TestIdentitiesRefuseReadUncommitted(t *testing.T) {
 		t.Fatalf("%d rows", n)
 	}
 }
+
+// The store makes its connection write commits through to disk, also when
+// the pool was opened with a weaker setting, and confirms nothing in a
+// file that keeps no journal on disk.
+func TestIdentityClaimsAreWrittenThroughToDisk(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "identities.db")
+	setup := open(t, path, "rwc")
+	for _, statement := range sqlite.IdentitySchema {
+		if _, err := setup.Exec(statement); err != nil {
+			t.Fatalf("%s: %v", statement, err)
+		}
+	}
+	print := byte(0)
+	for _, mode := range []string{"DELETE", "WAL"} {
+		print++
+		db := open(t, path, "rw", "synchronous(OFF)", "journal_mode("+mode+")")
+		db.SetMaxOpenConns(1)
+		var before, after, fullfsync int
+		if err := db.QueryRow("PRAGMA synchronous").Scan(&before); err != nil || before != 0 {
+			t.Fatalf("%s: synchronous %d, %v before", mode, before, err)
+		}
+		s, err := sqlite.NewIdentityStore(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		claim(t, s, "k-"+mode, print, nil)
+		if err := db.QueryRow("PRAGMA synchronous").Scan(&after); err != nil || after != 3 {
+			t.Fatalf("%s: synchronous %d, %v after, want 3 (EXTRA)", mode, after, err)
+		}
+		if err := db.QueryRow("PRAGMA fullfsync").Scan(&fullfsync); err != nil || fullfsync != 1 {
+			t.Fatalf("%s: fullfsync %d, %v after, want 1", mode, fullfsync, err)
+		}
+		if n := identityRows(t, setup); n != int(print) {
+			t.Fatalf("%s: another connection reads %d rows, want %d", mode, n, print)
+		}
+		_ = db.Close()
+	}
+	exec(t, setup, "PRAGMA journal_mode = DELETE")
+	for _, mode := range []string{"OFF", "MEMORY"} {
+		db := open(t, path, "rw", "journal_mode("+mode+")")
+		db.SetMaxOpenConns(1)
+		s, err := sqlite.NewIdentityStore(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Claim(context.Background(), "k-"+mode, [32]byte{9}); err == nil || errors.Is(err, managed.ErrKeyIdentityConflict) {
+			t.Fatalf("journal_mode %s: got %v, want a refusal", mode, err)
+		}
+		_ = db.Close()
+	}
+	if n := identityRows(t, setup); n != 2 {
+		t.Fatalf("%d rows after the refused claims, want 2", n)
+	}
+}
