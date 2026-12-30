@@ -169,6 +169,7 @@ func newEngine(t testing.TB, store *fakeStore, names ...string) fixture {
 	clock := newClock()
 	slots := newCounter(map[string]int{"k1": 1000, "k2": 1000, "k3": 1000, "audit1": 1000})
 	e, err := managed.NewEngineWithClock(context.Background(), managed.EngineConfig{
+		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
 		Store: store, Keys: engineKeys, Consume: slots.Consume, KeyNames: names,
 		LeaseDuration: lease, LoadTimeout: loadTimeout,
 	}, clock.Now)
@@ -212,6 +213,7 @@ func refresh(t testing.TB, e *managed.Engine) {
 func TestEngineConfigValidation(t *testing.T) {
 	store := newStore(piiV1())
 	ok := managed.EngineConfig{
+		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
 		Store: store, Keys: engineKeys, Consume: newCounter(nil).Consume, KeyNames: []string{"pii"},
 		LeaseDuration: lease, LoadTimeout: loadTimeout,
 	}
@@ -248,6 +250,7 @@ func TestEngineConfigValidation(t *testing.T) {
 func TestInitialLoadMustConfirmEveryKeySet(t *testing.T) {
 	build := func(store *fakeStore, names ...string) error {
 		e, err := managed.NewEngine(ctx, managed.EngineConfig{
+			NoMinRevisions: true, Unbound: reseal.AllowUnbound,
 			Store: store, Keys: engineKeys, Consume: newCounter(nil).Consume, KeyNames: names,
 			LeaseDuration: lease, LoadTimeout: loadTimeout,
 		})
@@ -267,6 +270,7 @@ func TestInitialLoadMustConfirmEveryKeySet(t *testing.T) {
 	cancel()
 	store := newStore(piiV1())
 	_, err := managed.NewEngine(canceled, managed.EngineConfig{
+		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
 		Store: store, Keys: engineKeys, Consume: newCounter(nil).Consume, KeyNames: []string{"pii"},
 		LeaseDuration: lease, LoadTimeout: loadTimeout,
 	})
@@ -410,6 +414,7 @@ func TestSameFormatAsTheCore(t *testing.T) {
 		want, _ := hex.DecodeString(v.Plaintext)
 		ct, _ := hex.DecodeString(v.Ciphertext)
 		e, err := managed.NewEngine(ctx, managed.EngineConfig{
+			NoMinRevisions: true, Unbound: reseal.AllowUnbound,
 			Store:    newStore(state(v.KeyName, 1, reseal.KeyMetadata{KeyName: v.KeyName, KeyID: "vector", Version: v.Generation, CanDecrypt: true})),
 			Keys:     keys{"vector": key},
 			Consume:  newCounter(nil).Consume,
@@ -426,6 +431,7 @@ func TestSameFormatAsTheCore(t *testing.T) {
 
 	f := newEngine(t, newStore(piiV1()), "pii")
 	static, err := reseal.NewStatic(reseal.StaticConfig{
+		Unbound:  reseal.AllowUnbound,
 		Metadata: []reseal.KeyMetadata{row("pii", "k1", 1, true)}, Keys: engineKeys, Consume: newCounter(map[string]int{"k1": 10}).Consume,
 	})
 	if err != nil {
@@ -532,6 +538,7 @@ func TestWhatDoesNotExtendTheLease(t *testing.T) {
 func TestLateLoadIsDiscarded(t *testing.T) {
 	store := newStore(piiV1())
 	e, err := managed.NewEngine(ctx, managed.EngineConfig{
+		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
 		Store: store, Keys: engineKeys, Consume: newCounter(nil).Consume, KeyNames: []string{"pii"},
 		LeaseDuration: time.Hour, LoadTimeout: 5 * time.Millisecond,
 	})
@@ -893,6 +900,7 @@ func TestLeaseAlreadyOverWhenApplied(t *testing.T) {
 		store := newStore(short(1, true))
 		store.during = func() { clock.Advance(tc.took) }
 		e, err := managed.NewEngineWithClock(ctx, managed.EngineConfig{
+			NoMinRevisions: true, Unbound: reseal.AllowUnbound,
 			Store: store, Keys: engineKeys, Consume: newCounter(nil).Consume, KeyNames: []string{"pii"},
 			LeaseDuration: lease, LoadTimeout: loadTimeout,
 		}, clock.Now)
@@ -1082,6 +1090,7 @@ func TestSwitchWhileTheOldKeyFails(t *testing.T) {
 		slots := newCounter(map[string]int{"k1": 10, "k2": 10})
 		provider := &failingKeys{keys: engineKeys, fail: map[string]bool{"k1": true}}
 		e, err := managed.NewEngine(ctx, managed.EngineConfig{
+			NoMinRevisions: true, Unbound: reseal.AllowUnbound,
 			Store: store, Keys: provider, Consume: slots.Consume, KeyNames: []string{"pii"},
 			LeaseDuration: lease, LoadTimeout: loadTimeout,
 		})
@@ -1204,6 +1213,7 @@ func TestStateChangeWhileResolvingTheKey(t *testing.T) {
 	slots := newCounter(map[string]int{"k1": 10, "k2": 10})
 	provider := &blockingKeys{keys: engineKeys}
 	e, err := managed.NewEngineWithClock(ctx, managed.EngineConfig{
+		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
 		Store: store, Keys: provider, Consume: slots.Consume, KeyNames: []string{"pii"},
 		LeaseDuration: lease, LoadTimeout: loadTimeout,
 	}, clock.Now)
@@ -1262,6 +1272,7 @@ func TestStoreDetailsAreNotExposed(t *testing.T) {
 		s := newStore(piiV1())
 		setup(s)
 		_, err = managed.NewEngine(ctx, managed.EngineConfig{
+			NoMinRevisions: true, Unbound: reseal.AllowUnbound,
 			Store: s, Keys: engineKeys, Consume: newCounter(nil).Consume, KeyNames: []string{"pii"},
 			LeaseDuration: lease, LoadTimeout: loadTimeout,
 		})
@@ -1299,6 +1310,7 @@ func TestConcurrentSwitching(t *testing.T) {
 	store := newStore(piiV1())
 	slots := newCounter(map[string]int{"k1": 1 << 30, "k2": 1 << 30})
 	e, err := managed.NewEngine(ctx, managed.EngineConfig{
+		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
 		Store: store, Keys: engineKeys, Consume: slots.Consume, KeyNames: []string{"pii"},
 		LeaseDuration: time.Hour, LoadTimeout: time.Minute,
 	})
@@ -1384,6 +1396,7 @@ func TestEngineWithUsageBudget(t *testing.T) {
 	budget, _ := newBudget(t, a, 10, 0)
 	store := newStore(piiV1())
 	e, err := managed.NewEngine(ctx, managed.EngineConfig{
+		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
 		Store: store, Keys: engineKeys, Consume: budget.Consume, KeyNames: []string{"pii"},
 		LeaseDuration: lease, LoadTimeout: loadTimeout,
 	})
@@ -1419,6 +1432,7 @@ func TestOneLimitPerRealKey(t *testing.T) {
 	}
 
 	_, err := managed.NewEngine(ctx, managed.EngineConfig{
+		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
 		Store: newStore(piiV1(), shared(1, 500)), Keys: engineKeys, Consume: newCounter(nil).Consume,
 		KeyNames: []string{"pii", "audit"}, LeaseDuration: lease, LoadTimeout: loadTimeout,
 	})
@@ -1565,6 +1579,7 @@ func TestZeroKeyIsRefused(t *testing.T) {
 	store := newStore(state("pii", 1, row("pii", "k1", 1, true)))
 	slots := newCounter(map[string]int{"k1": 10})
 	e, err := managed.NewEngineWithClock(ctx, managed.EngineConfig{
+		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
 		Store: store, Keys: zeroKeys{}, Consume: slots.Consume, KeyNames: []string{"pii"},
 		LeaseDuration: lease, LoadTimeout: loadTimeout,
 	}, newClock().Now)
@@ -1656,6 +1671,7 @@ func TestOneSchemePerRealKey(t *testing.T) {
 	store := newStore(state("pii", 1, row("pii", "k1", 1, true)), state("audit", 1, xaesRow("audit", "k1", 1, true)))
 	slots := newCounter(map[string]int{"k1": 10})
 	_, err := managed.NewEngineWithClock(ctx, managed.EngineConfig{
+		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
 		Store: store, Keys: engineKeys, Consume: slots.Consume, KeyNames: []string{"pii", "audit"},
 		LeaseDuration: lease, LoadTimeout: loadTimeout,
 	}, newClock().Now)
@@ -1679,6 +1695,7 @@ func (k *countedKeys) Resolve(ctx context.Context, keyID string) ([32]byte, erro
 func TestAnotherSchemeResolvesNoKey(t *testing.T) {
 	provider := &countedKeys{inner: engineKeys}
 	e, err := managed.NewEngineWithClock(ctx, managed.EngineConfig{
+		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
 		Store: newStore(state("pii", 1, xaesRow("pii", "k1", 1, true))), Keys: provider,
 		Consume: newCounter(nil).Consume, KeyNames: []string{"pii"},
 		LeaseDuration: lease, LoadTimeout: loadTimeout,
@@ -1696,5 +1713,44 @@ func TestAnotherSchemeResolvesNoKey(t *testing.T) {
 	wantIs(t, err, reseal.ErrInvalidFormat)
 	if out != nil || provider.calls.Load() != 0 {
 		t.Fatalf("partial result, or %d keys resolved", provider.calls.Load())
+	}
+}
+
+// closingContext closes an Engine from inside its n-th call of Err: a Close
+// that arrives at exactly that point of an operation.
+type closingContext struct {
+	context.Context
+	calls, at int
+	fired     bool
+	close     func()
+}
+
+func (c *closingContext) Err() error {
+	c.calls++
+	if c.calls == c.at {
+		c.fired = true
+		c.close()
+	}
+	return c.Context.Err()
+}
+
+// Whatever the point at which Close arrives during an Encrypt, nothing is
+// sealed afterwards: the last check runs under the lock that orders sealing,
+// after the last point where the call can be interrupted.
+func TestNothingIsSealedAfterClose(t *testing.T) {
+	for at := 1; ; at++ {
+		f := newEngine(t, newStore(piiV1()), "pii")
+		c := &closingContext{Context: ctx, at: at, close: func() { _ = f.e.Close() }}
+		out, err := f.e.Encrypt(c, email, []byte("v"))
+		if !c.fired {
+			// The call ended before its at-th check: every point was tried.
+			if err != nil || at == 1 {
+				t.Fatalf("no check of the context was reached: %v", err)
+			}
+			return
+		}
+		if out != nil || !errors.Is(err, managed.ErrClosed) {
+			t.Fatalf("Close at check %d of the context: got %x, %v, want ErrClosed", at, out, err)
+		}
 	}
 }

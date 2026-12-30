@@ -43,6 +43,13 @@
 // provided its clock runs; an immediate stop needs a block outside this
 // package.
 //
+// An Engine remembers the Revisions it has seen only while it runs.
+// EngineConfig.MinRevisions therefore names, for every key set, the lowest
+// Revision the Engine accepts at its start, so that a store that was
+// restored to an older state is refused; EngineConfig.NoMinRevisions gives
+// that check up. Like reseal.Engine, an Engine refuses a Scope that
+// reseal.Scope.BoundTo did not build unless EngineConfig.Unbound allows it.
+//
 // # Rotation policy
 //
 // [RotationPolicy] judges when the current real key of a key set needs a
