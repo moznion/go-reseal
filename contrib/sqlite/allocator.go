@@ -42,7 +42,10 @@
 // record it saw committed for each real key, and reports
 // [ErrRecordWentBack] for the key from then on when the record shows less.
 // This finds only what the running process saw: a process that starts
-// after the restore is not covered.
+// after the restore is not covered. Neither is a file that is written over
+// in place while a process has it open, which SQLite does not support: the
+// process can go on with the pages it holds in memory, and then sees
+// nothing of the older record.
 //
 // The Allocator recognizes its file by device and inode number. A file
 // system can give the number of a removed file to the next file that is
