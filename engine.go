@@ -13,7 +13,7 @@ import (
 // KeyName is not in the ledger. It resolves no keys. The Cipher keeps scope
 // by value and keeps using this Engine.
 func (e *Engine) For(scope Scope) (*Cipher, error) {
-	if _, err := e.lookup(scope, false); err != nil {
+	if _, err := e.lookup(scope); err != nil {
 		return nil, err
 	}
 	return &Cipher{engine: e, scope: scope}, nil
@@ -29,7 +29,7 @@ func (e *Engine) For(scope Scope) (*Cipher, error) {
 // ErrKeyUnavailable (read-only key set or KeyProvider failure),
 // ErrEncryptionExpired, context.Canceled and context.DeadlineExceeded.
 func (e *Engine) Encrypt(ctx context.Context, scope Scope, plaintext []byte) ([]byte, error) {
-	set, err := e.lookup(scope, true)
+	set, err := e.lookup(scope)
 	if err != nil {
 		return nil, err
 	}
@@ -54,7 +54,7 @@ func (e *Engine) Encrypt(ctx context.Context, scope Scope, plaintext []byte) ([]
 // KeyProvider failure), ErrAuthenticationFailed, context.Canceled and
 // context.DeadlineExceeded.
 func (e *Engine) Decrypt(ctx context.Context, scope Scope, ciphertext []byte) ([]byte, error) {
-	set, err := e.lookup(scope, false)
+	set, err := e.lookup(scope)
 	if err != nil {
 		return nil, err
 	}
@@ -75,7 +75,7 @@ func (e *Engine) Decrypt(ctx context.Context, scope Scope, ciphertext []byte) ([
 // ErrKeyUnavailable (unknown generation, decryption not allowed or read-only
 // key set), context.Canceled and context.DeadlineExceeded.
 func (e *Engine) NeedsRotation(ctx context.Context, scope Scope, ciphertext []byte) (bool, error) {
-	set, err := e.lookup(scope, false)
+	set, err := e.lookup(scope)
 	if err != nil {
 		return false, err
 	}
@@ -106,7 +106,7 @@ func (e *Engine) NeedsRotation(ctx context.Context, scope Scope, ciphertext []by
 //
 // Errors: those of Decrypt and Encrypt.
 func (e *Engine) Reencrypt(ctx context.Context, scope Scope, ciphertext []byte) ([]byte, error) {
-	set, err := e.lookup(scope, true)
+	set, err := e.lookup(scope)
 	if err != nil {
 		return nil, err
 	}
@@ -123,11 +123,11 @@ func (e *Engine) Reencrypt(ctx context.Context, scope Scope, ciphertext []byte) 
 
 // lookup returns the key set of scope; sealing says whether the operation
 // encrypts.
-func (e *Engine) lookup(scope Scope, sealing bool) (*keySet, error) {
+func (e *Engine) lookup(scope Scope) (*keySet, error) {
 	if !validName(scope.ID) {
 		return nil, errorf(ErrInvalidScope, "ID must be 1 to %d bytes of valid UTF-8", maxNameSize)
 	}
-	if !e.unbound.Allows(scope, sealing) {
+	if !e.unbound.Allows(scope) {
 		return nil, errorf(ErrInvalidScope, "the scope is not bound to a record: build it with BoundTo")
 	}
 	if !validName(scope.KeyName) {

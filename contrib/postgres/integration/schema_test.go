@@ -40,7 +40,7 @@ func TestTablesAreNamedInTheirSchema(t *testing.T) {
 		exec(t, db, ddl)
 	}
 	exec(t, db, addSet, "pii")
-	exec(t, db, addVersion, "pii", 1, "k", true, true, expiry)
+	exec(t, db, addVersion, "pii", 1, "k", "current", expiry)
 	// From here on the connection resolves the bare names elsewhere.
 	exec(t, db, "SET search_path = pg_catalog")
 

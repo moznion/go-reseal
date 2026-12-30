@@ -124,7 +124,7 @@ func TestRotationTimesAreInstants(t *testing.T) {
 
 func TestRotationGeneration(t *testing.T) {
 	meta, err := policy.Generation("pii", "k7", 7, activated)
-	want := reseal.KeyMetadata{KeyName: "pii", KeyID: "k7", Version: 7, CanEncrypt: true, CanDecrypt: true, ExpiresAt: activated.Add(90 * day)}
+	want := reseal.KeyMetadata{KeyName: "pii", KeyID: "k7", Version: 7, Status: reseal.KeyCurrent, ExpiresAt: activated.Add(90 * day)}
 	if err != nil || meta != want {
 		t.Fatalf("%+v, %v", meta, err)
 	}

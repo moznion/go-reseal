@@ -202,7 +202,7 @@ func (d *leaseDriver) stop() {
 // its own, and so does altered content, so that each of them contradicts
 // every other state.
 func stateOf(revision int64, altered bool, m leaseModel) managed.KeySetState {
-	row := reseal.KeyMetadata{KeyName: "pii", KeyID: "k-genuine", Version: 1, CanDecrypt: true}
+	row := reseal.KeyMetadata{KeyName: "pii", KeyID: "k-genuine", Version: 1, Status: reseal.KeyDecryptOnly}
 	switch {
 	case altered:
 		row.KeyID = fmt.Sprintf("k-altered-%d", revision)
@@ -210,7 +210,7 @@ func stateOf(revision int64, altered bool, m leaseModel) managed.KeySetState {
 		row.KeyID = fmt.Sprintf("k-off-%d", revision)
 	}
 	if m.writable[revision] {
-		row.CanEncrypt, row.ExpiresAt = true, farFuture
+		row.Status, row.ExpiresAt = reseal.KeyCurrent, farFuture
 	}
 	return managed.KeySetState{KeyName: "pii", Revision: uint64(revision), Versions: []reseal.KeyMetadata{row}}
 }

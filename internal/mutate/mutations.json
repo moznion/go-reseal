@@ -21,14 +21,14 @@
     "new": "if len(plaintext) > maxPlaintextSize+1 {"
   },
   {
-    "name": "core: ignore CanDecrypt",
+    "name": "core: a disabled generation decrypts",
     "module": ".",
     "file": "static.go",
-    "old": "\tif !meta.CanDecrypt {\n\t\treturn KeyMetadata{}, errorf(ErrKeyUnavailable, \"generation %d is not allowed to decrypt\", generation)\n\t}\n",
+    "old": "\tif meta.Status == KeyDisabled {\n\t\treturn KeyMetadata{}, errorf(ErrKeyUnavailable, \"generation %d is not allowed to decrypt\", generation)\n\t}\n",
     "new": ""
   },
   {
-    "name": "core: accept two CanEncrypt rows",
+    "name": "core: accept two current generations",
     "module": ".",
     "file": "static.go",
     "old": "case set.current != 0:",
@@ -279,32 +279,11 @@
     "new": "\t// replaced, so the last check and the seal belong to the same state.\n"
   },
   {
-    "name": "core: an unbound Scope seals by default",
+    "name": "core: an unbound Scope is accepted by default",
     "module": ".",
     "file": "engine.go",
-    "old": "\tif !e.unbound.Allows(scope, sealing) {",
-    "new": "\tif !sealing && !e.unbound.Allows(scope, sealing) {"
-  },
-  {
-    "name": "core: an unbound Scope decrypts by default",
-    "module": ".",
-    "file": "engine.go",
-    "old": "\tif !e.unbound.Allows(scope, sealing) {",
-    "new": "\tif sealing && !e.unbound.Allows(scope, sealing) {"
-  },
-  {
-    "name": "core: DecryptUnbound seals",
-    "module": ".",
-    "file": "binding.go",
-    "old": "\tcase u == DecryptUnbound:\n\t\treturn !sealing",
-    "new": "\tcase u == DecryptUnbound:\n\t\treturn true"
-  },
-  {
-    "name": "core: Reencrypt counts as reading for an unbound Scope",
-    "module": ".",
-    "file": "engine.go",
-    "old": "func (e *Engine) Reencrypt(ctx context.Context, scope Scope, ciphertext []byte) ([]byte, error) {\n\tset, err := e.lookup(scope, true)",
-    "new": "func (e *Engine) Reencrypt(ctx context.Context, scope Scope, ciphertext []byte) ([]byte, error) {\n\tset, err := e.lookup(scope, false)"
+    "old": "\tif !e.unbound.Allows(scope) {",
+    "new": "\tif false && !e.unbound.Allows(scope) {"
   },
   {
     "name": "core: an ID with the prefix alone counts as bound",
@@ -359,15 +338,8 @@
     "name": "managed: an unbound Scope is accepted by default",
     "module": ".",
     "file": "managed/engine.go",
-    "old": "\tif !e.cfg.Unbound.Allows(scope, sealing) {",
-    "new": "\tif false && !e.cfg.Unbound.Allows(scope, sealing) {"
-  },
-  {
-    "name": "managed: Reencrypt counts as reading for an unbound Scope",
-    "module": ".",
-    "file": "managed/engine.go",
-    "old": "func (e *Engine) Reencrypt(ctx context.Context, scope reseal.Scope, ciphertext []byte) ([]byte, error) {\n\tset, err := e.lookup(scope, true)",
-    "new": "func (e *Engine) Reencrypt(ctx context.Context, scope reseal.Scope, ciphertext []byte) ([]byte, error) {\n\tset, err := e.lookup(scope, false)"
+    "old": "\tif !e.cfg.Unbound.Allows(scope) {",
+    "new": "\tif false && !e.cfg.Unbound.Allows(scope) {"
   },
   {
     "name": "managed: a lowest Revision of 0 is accepted",
@@ -524,6 +496,48 @@
     "file": "managed/rotation.go",
     "old": "\tcase left <= p.PrepareWithin:",
     "new": "\tcase left < p.PrepareWithin:"
+  },
+  {
+    "name": "core: an unknown status is accepted",
+    "module": ".",
+    "file": "static.go",
+    "old": "\t\tdefault:\n\t\t\treturn nil, errorf(ErrInvalidConfig, \"metadata[%d]: unknown status\", i)\n",
+    "new": ""
+  },
+  {
+    "name": "managed: an unknown status is accepted",
+    "module": ".",
+    "file": "managed/engine.go",
+    "old": "\t\tdefault:\n\t\t\treturn nil, false\n\t\t}\n\t\t// The deadline is a wall-clock",
+    "new": "\t\t}\n\t\t// The deadline is a wall-clock"
+  },
+  {
+    "name": "managed: a disabled generation decrypts",
+    "module": ".",
+    "file": "managed/engine.go",
+    "old": "\tif meta.Status == reseal.KeyDisabled {",
+    "new": "\tif false {"
+  },
+  {
+    "name": "managed: a changed status counts as the same state",
+    "module": ".",
+    "file": "managed/engine.go",
+    "old": " || a.Status != b.Status",
+    "new": ""
+  },
+  {
+    "name": "postgres key sets: an unknown status counts as disabled",
+    "module": "contrib/postgres",
+    "file": "contrib/postgres/keystore.go",
+    "old": " || !known {",
+    "new": " || (false && !known) {"
+  },
+  {
+    "name": "postgres key sets: an unknown status is stored",
+    "module": "contrib/postgres/integration",
+    "file": "contrib/postgres/keyset_schema.sql",
+    "old": " CHECK (status IN ('current', 'decrypt_only', 'disabled'))",
+    "new": ""
   },
   {
     "name": "rotation: the monotonic clock decides whether the records are valid",

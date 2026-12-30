@@ -72,9 +72,9 @@ func (s *linStore) Load(context.Context, []string) ([]managed.KeySetState, error
 	linPause()
 	rows := make([]reseal.KeyMetadata, 0, revision)
 	for v := uint64(1); v <= revision; v++ {
-		row := reseal.KeyMetadata{KeyName: "pii", KeyID: fmt.Sprintf("k%d", v), Version: uint32(v), CanDecrypt: true}
+		row := reseal.KeyMetadata{KeyName: "pii", KeyID: fmt.Sprintf("k%d", v), Version: uint32(v), Status: reseal.KeyDecryptOnly}
 		if v == revision && linWritable(revision) {
-			row.CanEncrypt, row.ExpiresAt = true, farFuture
+			row.Status, row.ExpiresAt = reseal.KeyCurrent, farFuture
 		}
 		rows = append(rows, row)
 	}

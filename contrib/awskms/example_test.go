@@ -45,7 +45,7 @@ func Example() {
 	engine, err := reseal.NewStatic(reseal.StaticConfig{
 		Metadata: []reseal.KeyMetadata{{
 			KeyName: "pii", KeyID: "pii-key-001", Version: 1,
-			CanEncrypt: true, CanDecrypt: true,
+			Status:    reseal.KeyCurrent,
 			ExpiresAt: time.Now().Add(90 * 24 * time.Hour),
 		}},
 		Keys: keys,

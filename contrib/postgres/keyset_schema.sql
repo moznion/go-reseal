@@ -9,7 +9,8 @@
 --   * the revision of a key set increases with every change of its rows and
 --     never goes back;
 --   * the real key of a generation never changes, and a
---     generation is never deleted. To retire a generation, clear its permissions.
+--     generation is never deleted. To retire a generation, set its status
+--     to 'disabled'.
 --
 -- To change a key set only if nobody else changed it, start the transaction
 -- with
@@ -18,8 +19,8 @@
 --     WHERE key_name = $1 AND revision = $2;
 --
 -- and go on only when it updated a row. To switch the current generation,
--- clear can_encrypt of the old row before setting it on the new one, in one
--- transaction.
+-- set the status of the old row to 'decrypt_only' before setting that of the
+-- new one to 'current', in one transaction.
 --
 -- The triggers guard against mistakes, not against the table's owner. Give
 -- write access only to the administrator's role and SELECT to the writers.
@@ -36,19 +37,21 @@ CREATE TABLE encryption_key_versions (
     version bigint NOT NULL CHECK (version BETWEEN 1 AND 4294967295),
     -- The ID of the real key, as the writers' KeyProvider knows it.
     key_id text NOT NULL CHECK (key_id <> ''),
-    can_encrypt boolean NOT NULL DEFAULT false,
-    can_decrypt boolean NOT NULL DEFAULT true,
+    -- current: encrypts until expires_at, and decrypts. decrypt_only: only
+    -- decrypts. disabled: neither. Every change between them is allowed.
+    -- There is no default: an INSERT names the status.
+    status text NOT NULL CHECK (status IN ('current', 'decrypt_only', 'disabled')),
     -- From this instant on the generation is not used for encryption. Not
     -- infinity: a deadline is an instant.
     expires_at timestamptz CHECK (isfinite(expires_at)),
     PRIMARY KEY (key_name, version),
     UNIQUE (key_name, key_id),
-    CHECK (NOT can_encrypt OR (can_decrypt AND expires_at IS NOT NULL))
+    CHECK (status <> 'current' OR expires_at IS NOT NULL)
 );
 
 -- At most one generation of a key set is the current one.
 CREATE UNIQUE INDEX encryption_key_versions_current
-    ON encryption_key_versions (key_name) WHERE can_encrypt;
+    ON encryption_key_versions (key_name) WHERE status = 'current';
 
 CREATE FUNCTION reseal_guard_key_set() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
@@ -75,7 +78,7 @@ CREATE TRIGGER encryption_key_sets_guard
 CREATE FUNCTION reseal_guard_key_version() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     IF TG_OP = 'DELETE' THEN
-        RAISE EXCEPTION 'reseal: a generation cannot be deleted; clear its permissions instead';
+        RAISE EXCEPTION 'reseal: a generation cannot be deleted; set its status to disabled instead';
     END IF;
     IF NEW.key_name <> OLD.key_name OR NEW.version <> OLD.version OR NEW.key_id <> OLD.key_id THEN
         RAISE EXCEPTION 'reseal: the key set, the number and the real key of a generation cannot change';

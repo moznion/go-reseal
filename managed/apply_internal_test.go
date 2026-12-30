@@ -15,7 +15,7 @@ func TestApplyReadsTheClockUnderTheLock(t *testing.T) {
 	in := func(revision uint64) *setState {
 		t.Helper()
 		st, ok := validate(&KeySetState{KeyName: "pii", Revision: revision, Versions: []reseal.KeyMetadata{{
-			KeyName: "pii", KeyID: "k1", Version: 1, CanEncrypt: true, CanDecrypt: true,
+			KeyName: "pii", KeyID: "k1", Version: 1, Status: reseal.KeyCurrent,
 			ExpiresAt: start.Add(time.Hour),
 		}}})
 		if !ok {

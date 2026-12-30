@@ -108,7 +108,7 @@ func TestEncryptionDeadline(t *testing.T) {
 	// Restart with the real clock and a deadline long past: reads continue.
 	past, err := reseal.NewStatic(reseal.StaticConfig{
 		Unbound:  reseal.AllowUnbound,
-		Metadata: []reseal.KeyMetadata{{KeyName: "pii", KeyID: "k1", Version: 1, CanEncrypt: true, CanDecrypt: true, ExpiresAt: time.Unix(1, 0)}},
+		Metadata: []reseal.KeyMetadata{{KeyName: "pii", KeyID: "k1", Version: 1, Status: reseal.KeyCurrent, ExpiresAt: time.Unix(1, 0)}},
 		Keys:     keys,
 	})
 	noErr(t, err)

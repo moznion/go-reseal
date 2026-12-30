@@ -134,11 +134,10 @@ func (p RotationPolicy) Generation(keyName, keyID string, version uint32, activa
 		return reseal.KeyMetadata{}, fmt.Errorf("%w: key name, key ID, generation and activation instant are required", ErrInvalidState)
 	}
 	return reseal.KeyMetadata{
-		KeyName:    keyName,
-		KeyID:      keyID,
-		Version:    version,
-		CanEncrypt: true,
-		CanDecrypt: true,
-		ExpiresAt:  activatedAt.Round(0).Add(p.MaxAge),
+		KeyName:   keyName,
+		KeyID:     keyID,
+		Version:   version,
+		Status:    reseal.KeyCurrent,
+		ExpiresAt: activatedAt.Round(0).Add(p.MaxAge),
 	}, nil
 }

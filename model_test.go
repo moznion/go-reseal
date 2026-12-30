@@ -18,7 +18,7 @@ const (
 	readOnly
 	writable
 	writableExpired
-	writeWithoutRead     // invalid
+	unknownStatus        // invalid
 	writeWithoutDeadline // invalid
 	rowStates
 )
@@ -30,21 +30,21 @@ func (s rowState) row(keyID string, version uint32) (reseal.KeyMetadata, bool) {
 		return m, false
 	case noPermission:
 	case readOnly:
-		m.CanDecrypt = true
+		m.Status = reseal.KeyDecryptOnly
 	case writable:
-		m.CanEncrypt, m.CanDecrypt, m.ExpiresAt = true, true, expiry
+		m.Status, m.ExpiresAt = reseal.KeyCurrent, expiry
 	case writableExpired:
-		m.CanEncrypt, m.CanDecrypt, m.ExpiresAt = true, true, t0
-	case writeWithoutRead:
-		m.CanEncrypt, m.ExpiresAt = true, expiry
+		m.Status, m.ExpiresAt = reseal.KeyCurrent, t0
+	case unknownStatus:
+		m.Status, m.ExpiresAt = reseal.KeyCurrent+1, expiry
 	case writeWithoutDeadline:
-		m.CanEncrypt, m.CanDecrypt = true, true
+		m.Status = reseal.KeyCurrent
 	}
 	return m, true
 }
 
 func (s rowState) writer() bool  { return s >= writable }
-func (s rowState) invalid() bool { return s >= writeWithoutRead }
+func (s rowState) invalid() bool { return s >= unknownStatus }
 func (s rowState) readable() bool {
 	return s == readOnly || s == writable || s == writableExpired
 }

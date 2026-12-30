@@ -46,8 +46,8 @@ func TestBound(t *testing.T) {
 	}
 }
 
-// By default an Engine refuses a Scope that is bound to no record; the two
-// other policies allow it for reading, or for everything.
+// By default an Engine refuses a Scope that is bound to no record; the other
+// policy allows it.
 func TestUnboundScopes(t *testing.T) {
 	ctx := context.Background()
 	purpose := reseal.Scope{ID: "account.email.v1", KeyName: "pii"}
@@ -68,17 +68,16 @@ func TestUnboundScopes(t *testing.T) {
 	}
 	// A purpose alone, and an ID with the form of BoundTo whose parts are
 	// all empty, as an identifier that was never set would give: neither
-	// names a record. Values stored under them stay readable under the two
-	// other policies.
+	// names a record. Values stored under them stay readable under the
+	// other policy.
 	for _, purpose := range []reseal.Scope{purpose, {ID: "reseal/bound/v1:16:account.email.v1,0:,", KeyName: "pii"}} {
 		old, err := build(reseal.AllowUnbound).Encrypt(ctx, purpose, []byte("v"))
 		if err != nil {
 			t.Fatal(err)
 		}
-		for policy, allowed := range map[reseal.UnboundScopes]struct{ read, seal bool }{
-			reseal.RefuseUnbound:  {false, false},
-			reseal.DecryptUnbound: {true, false},
-			reseal.AllowUnbound:   {true, true},
+		for policy, allowed := range map[reseal.UnboundScopes]bool{
+			reseal.RefuseUnbound: false,
+			reseal.AllowUnbound:  true,
 		} {
 			e := build(policy)
 			check := func(what string, ok bool, err error) {
@@ -88,24 +87,24 @@ func TestUnboundScopes(t *testing.T) {
 				}
 			}
 			_, err := e.Decrypt(ctx, purpose, old)
-			check("Decrypt", allowed.read, err)
+			check("Decrypt", allowed, err)
 			_, err = e.NeedsRotation(ctx, purpose, old)
-			check("NeedsRotation", allowed.read, err)
+			check("NeedsRotation", allowed, err)
 			_, err = e.For(purpose)
-			check("For", allowed.read, err)
+			check("For", allowed, err)
 			out, err := e.Encrypt(ctx, purpose, []byte("v"))
-			check("Encrypt", allowed.seal, err)
-			if !allowed.seal && out != nil {
+			check("Encrypt", allowed, err)
+			if !allowed && out != nil {
 				t.Errorf("policy %d: Encrypt returned a value", policy)
 			}
 			out, err = e.Reencrypt(ctx, purpose, old)
-			check("Reencrypt", allowed.seal, err)
-			if !allowed.seal && out != nil {
+			check("Reencrypt", allowed, err)
+			if !allowed && out != nil {
 				t.Errorf("policy %d: Reencrypt returned a value", policy)
 			}
 			if c, err := e.For(purpose); err == nil {
 				_, err = c.Encrypt(ctx, []byte("v"))
-				check("Cipher.Encrypt", allowed.seal, err)
+				check("Cipher.Encrypt", allowed, err)
 			}
 			// A bound Scope works under every policy.
 			ct, err := e.Encrypt(ctx, record, []byte("v"))
@@ -135,7 +134,11 @@ func TestUnboundScopes(t *testing.T) {
 	if _, err := e.Encrypt(ctx, record, []byte("v")); err != nil {
 		t.Fatal(err)
 	}
-	for _, policy := range []reseal.UnboundScopes{-1, 3} {
+	// The numbers are fixed; 1 was a policy that is gone.
+	if reseal.RefuseUnbound != 0 || reseal.AllowUnbound != 2 {
+		t.Error("the number of a policy changed")
+	}
+	for _, policy := range []reseal.UnboundScopes{-1, 1, 3} {
 		if _, err := reseal.NewStatic(reseal.StaticConfig{Metadata: []reseal.KeyMetadata{rw("pii", "k1", 1)}, Keys: keysOf(map[string]byte{"k1": 1}), Unbound: policy}); !errors.Is(err, reseal.ErrInvalidConfig) {
 			t.Errorf("policy %d: %v", policy, err)
 		}

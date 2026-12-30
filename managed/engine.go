@@ -43,10 +43,10 @@ type KeySetState struct {
 	// change any more.
 	Revision uint64
 	// Versions are the generations of the key set, under the rules of
-	// reseal.NewStatic: at most one row sets CanEncrypt and is the current
+	// reseal.NewStatic: at most one row is KeyCurrent, the current
 	// generation; a set without one is read-only. A later Revision contains
 	// every generation of the earlier ones, each with the same KeyID;
-	// a retired generation stays as a row without permissions.
+	// a retired generation stays as a KeyDisabled row.
 	Versions []reseal.KeyMetadata
 	// Lease, when positive, shortens the lease of this state below
 	// EngineConfig.LeaseDuration. It never lengthens it.
@@ -610,11 +610,15 @@ func validate(in *KeySetState) (*setState, bool) {
 		if _, dup := keyIDs[meta.KeyID]; dup {
 			return nil, false
 		}
-		if meta.CanEncrypt {
-			if !meta.CanDecrypt || meta.ExpiresAt.IsZero() || st.current != 0 {
+		switch meta.Status {
+		case reseal.KeyDisabled, reseal.KeyDecryptOnly:
+		case reseal.KeyCurrent:
+			if meta.ExpiresAt.IsZero() || st.current != 0 {
 				return nil, false
 			}
 			st.current = meta.Version
+		default:
+			return nil, false
 		}
 		// The deadline is a wall-clock instant, as in the core.
 		meta.ExpiresAt = meta.ExpiresAt.Round(0)
@@ -630,8 +634,7 @@ func (st *setState) equal(other *setState) bool {
 	}
 	for version, a := range st.versions {
 		b, ok := other.versions[version]
-		if !ok || a.KeyID != b.KeyID || a.CanEncrypt != b.CanEncrypt || a.CanDecrypt != b.CanDecrypt ||
-			!a.ExpiresAt.Equal(b.ExpiresAt) {
+		if !ok || a.KeyID != b.KeyID || a.Status != b.Status || !a.ExpiresAt.Equal(b.ExpiresAt) {
 			return false
 		}
 	}
@@ -681,7 +684,7 @@ func (s *keySet) readable(now time.Time, generation uint32) (reseal.KeyMetadata,
 	if !ok {
 		return reseal.KeyMetadata{}, fmt.Errorf("%w: unknown generation %d", reseal.ErrKeyUnavailable, generation)
 	}
-	if !meta.CanDecrypt {
+	if meta.Status == reseal.KeyDisabled {
 		return reseal.KeyMetadata{}, fmt.Errorf("%w: generation %d is not allowed to decrypt", reseal.ErrKeyUnavailable, generation)
 	}
 	return meta, nil
@@ -722,7 +725,7 @@ func (e *Engine) Status(keyName string) (KeySetStatus, bool) {
 // reseal.ErrInvalidScope when the ID or KeyName is malformed or the Engine
 // does not serve the key set, and with ErrClosed after Close.
 func (e *Engine) For(scope reseal.Scope) (*Cipher, error) {
-	if _, err := e.lookup(scope, false); err != nil {
+	if _, err := e.lookup(scope); err != nil {
 		return nil, err
 	}
 	return &Cipher{engine: e, scope: scope}, nil
@@ -737,7 +740,7 @@ func (e *Engine) For(scope reseal.Scope) (*Cipher, error) {
 //
 // Errors: those of reseal.Engine.Encrypt, and ErrLeaseExpired.
 func (e *Engine) Encrypt(ctx context.Context, scope reseal.Scope, plaintext []byte) ([]byte, error) {
-	set, err := e.lookup(scope, true)
+	set, err := e.lookup(scope)
 	if err != nil {
 		return nil, err
 	}
@@ -756,7 +759,7 @@ func (e *Engine) Encrypt(ctx context.Context, scope reseal.Scope, plaintext []by
 //
 // Errors: those of reseal.Engine.Decrypt, and ErrLeaseExpired.
 func (e *Engine) Decrypt(ctx context.Context, scope reseal.Scope, ciphertext []byte) ([]byte, error) {
-	set, err := e.lookup(scope, false)
+	set, err := e.lookup(scope)
 	if err != nil {
 		return nil, err
 	}
@@ -772,7 +775,7 @@ func (e *Engine) Decrypt(ctx context.Context, scope reseal.Scope, ciphertext []b
 //
 // Errors: those of reseal.Engine.NeedsRotation, and ErrLeaseExpired.
 func (e *Engine) NeedsRotation(ctx context.Context, scope reseal.Scope, ciphertext []byte) (bool, error) {
-	set, err := e.lookup(scope, false)
+	set, err := e.lookup(scope)
 	if err != nil {
 		return false, err
 	}
@@ -799,7 +802,7 @@ func (e *Engine) NeedsRotation(ctx context.Context, scope reseal.Scope, cipherte
 //
 // Errors: those of Decrypt and Encrypt.
 func (e *Engine) Reencrypt(ctx context.Context, scope reseal.Scope, ciphertext []byte) ([]byte, error) {
-	set, err := e.lookup(scope, true)
+	set, err := e.lookup(scope)
 	if err != nil {
 		return nil, err
 	}
@@ -816,14 +819,14 @@ func (e *Engine) Reencrypt(ctx context.Context, scope reseal.Scope, ciphertext [
 
 // lookup returns the key set of scope; sealing says whether the operation
 // encrypts.
-func (e *Engine) lookup(scope reseal.Scope, sealing bool) (*keySet, error) {
+func (e *Engine) lookup(scope reseal.Scope) (*keySet, error) {
 	if e.closed.Load() {
 		return nil, ErrClosed
 	}
 	if !sealed.ValidName(scope.ID) {
 		return nil, fmt.Errorf("%w: ID must be 1 to %d bytes of valid UTF-8", reseal.ErrInvalidScope, sealed.MaxNameSize)
 	}
-	if !e.cfg.Unbound.Allows(scope, sealing) {
+	if !e.cfg.Unbound.Allows(scope) {
 		return nil, fmt.Errorf("%w: the scope is not bound to a record: build it with BoundTo", reseal.ErrInvalidScope)
 	}
 	if !sealed.ValidName(scope.KeyName) {

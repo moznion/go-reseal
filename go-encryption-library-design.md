@@ -119,7 +119,7 @@ type KeyMetadata struct {
     KeyName string
     KeyID string
     Version uint32
-    CanEncrypt, CanDecrypt bool
+    Status KeyStatus // KeyCurrent, KeyDecryptOnly or KeyDisabled (the zero value)
     ExpiresAt time.Time // encryption expiry
 }
 
@@ -128,8 +128,8 @@ type KeyProvider interface {
 }
 ```
 
-- In a static configuration, the only row of a key set whose CanEncrypt is true is the current generation. Keys are resolved by KeyID; an arbitrary AEAD is not accepted. Keys always returns the same secret key for the same ID and an error when the key is missing. Keys must support concurrent calls.
-- Decryption uses the generation number, which is not verified yet, only as a hint for the lookup. It looks up the ledger by the pair of key set name and generation, checks CanDecrypt and uses only the corresponding KeyID. A value stays readable after the write expiry as long as CanDecrypt is set. When authentication fails, there is no fallback to another key or to plaintext.
+- In a static configuration, the only row of a key set whose Status is KeyCurrent is the current generation. It encrypts and decrypts; a KeyDecryptOnly row decrypts, and a KeyDisabled row does neither. Keys are resolved by KeyID; an arbitrary AEAD is not accepted. Keys always returns the same secret key for the same ID and an error when the key is missing. Keys must support concurrent calls.
+- Decryption uses the generation number, which is not verified yet, only as a hint for the lookup. It looks up the ledger by the pair of key set name and generation, checks that the generation is not KeyDisabled and uses only the corresponding KeyID. A value stays readable after the write expiry as long as the generation is not KeyDisabled. When authentication fails, there is no fallback to another key or to plaintext.
 - The mapping (KeyName, Version) → KeyID is append-only. Replacing a key, reusing the number of a retired generation and wrapping around uint32 are forbidden. Plan a migration to a new format before the limit comes close. The same key material uses the same real key ID even under another name. Within its lifetime, an Engine refuses to encrypt with a KeyID that comes with another key than before, and with a key that was used under another KeyID. Between processes and across restarts, operators decrypt a stored value of the current generation before a process begins to write. Test the restoration with the old ledger, the IDs and the keys for restoration matched to each other.
 
 ### 4.1 Operating conditions of the static configuration
@@ -141,7 +141,7 @@ type StaticConfig struct {
 }
 ```
 
-NewStatic(cfg StaticConfig) copies the ledger and builds an index by the pair of set name and generation. It refuses an empty ledger, an invalid name, an empty KeyID, generation 0, a duplicate, several write targets in one set and missing Keys. It also refuses a ledger that assigns the same KeyID to several generations of the same key set. A ledger in which different key sets refer to the same KeyID is permitted. A write target requires CanDecrypt and a set ExpiresAt. Initialization succeeds even if ExpiresAt is in the past. While the current time is at or after ExpiresAt, Encrypt and Reencrypt are refused with ErrEncryptionExpired, and Decrypt succeeds if CanDecrypt is true. A process restarted after the expiry can therefore continue to decrypt. ExpiresAt is treated as an absolute wall clock time, and NewStatic strips its monotonic clock reading. The expiry is checked before the key is resolved and immediately before Seal. What is guaranteed is that the expiry was not reached at the last check; the completion of Seal and the storing by the caller happen after it. A wall clock that is set back is not detected. A read-only set is permitted without a current generation, and its Encrypt and Reencrypt fail. For does not fetch key material. Operators compare the ledger with its history to find contradictions with past deployments, such as a reused generation or replaced key material.
+NewStatic(cfg StaticConfig) copies the ledger and builds an index by the pair of set name and generation. It refuses an empty ledger, an invalid name, an empty KeyID, generation 0, a duplicate, several current generations in one set, an unknown Status and missing Keys. It also refuses a ledger that assigns the same KeyID to several generations of the same key set. A ledger in which different key sets refer to the same KeyID is permitted. A current generation requires a set ExpiresAt. Initialization succeeds even if ExpiresAt is in the past. While the current time is at or after ExpiresAt, Encrypt and Reencrypt are refused with ErrEncryptionExpired, and Decrypt succeeds unless the generation is KeyDisabled. A process restarted after the expiry can therefore continue to decrypt. ExpiresAt is treated as an absolute wall clock time, and NewStatic strips its monotonic clock reading. The expiry is checked before the key is resolved and immediately before Seal. What is guaranteed is that the expiry was not reached at the last check; the completion of Seal and the storing by the caller happen after it. A wall clock that is set back is not detected. A read-only set is permitted without a current generation, and its Encrypt and Reencrypt fail. For does not fetch key material. Operators compare the ledger with its history to find contradictions with past deployments, such as a reused generation or replaced key material.
 
 The static ledger and the keys are injected at startup. Key material is supplied from a secret management system; no management database, polling or lease is needed. The ledger is a version-controlled configuration that can be rebuilt at a restart, and old generations can be kept for decryption only. Distribute a new key to all readers first, stop and drain the old processes, and then change the write generation. In an emergency, block the use by old processes from outside.
 
@@ -330,18 +330,18 @@ This common contract brings no dependency on the business database into the Core
 
 #### Management tables in PostgreSQL
 
-The KeyStore of contrib/postgres reads, in one SELECT statement, the table of key sets encryption_key_sets (set name, Revision, seconds of a shortened lease) and the table of generations encryption_key_versions (set name, generation, real key ID, permissions to encrypt and decrypt, encryption expiry). Because it reads with one statement, the returned state is one snapshot. The KeyStore does not write to the tables.
+The KeyStore of contrib/postgres reads, in one SELECT statement, the table of key sets encryption_key_sets (set name, Revision, seconds of a shortened lease) and the table of generations encryption_key_versions (set name, generation, real key ID, status, encryption expiry). Because it reads with one statement, the returned state is one snapshot. The KeyStore does not write to the tables.
 
 | Rule | How it is achieved |
 |---|---|
 | The Revision increases whenever a row of a key set changes | A trigger increases the Revision by 1 when a generation row is added or changed and when the seconds of the lease change. An UPDATE that changes no value does not increase it |
 | The Revision does not go backwards | Triggers refuse an UPDATE to a smaller Revision, a DELETE of a key set and TRUNCATE |
-| The mapping of generations to real keys does not change | Triggers refuse an UPDATE of the set name, the generation or the real key ID of a generation row and a DELETE of a generation row. To retire a generation, an administrator removes both permissions |
-| A set has at most one current generation | A partial unique index on the rows whose can_encrypt is true |
-| The current generation can decrypt and has an encryption expiry | A CHECK constraint |
+| The mapping of generations to real keys does not change | Triggers refuse an UPDATE of the set name, the generation or the real key ID of a generation row and a DELETE of a generation row. To retire a generation, an administrator sets its status to disabled. Every change between the three statuses is allowed |
+| A set has at most one current generation | A partial unique index on the rows whose status is current |
+| The current generation has an encryption expiry, and no status is unknown | A CHECK constraint |
 | The response of a standby does not extend the lease | The SELECT statement returns pg_is_in_recovery(), and the KeyStore returns an error if it is true |
 
-An administrator begins the transaction with an UPDATE that increases the Revision by 1 on the condition of the key set name and the expected Revision, and changes the generation rows only if one row was updated. To switch the current generation, the administrator first removes can_encrypt of the old generation in the same transaction.
+An administrator begins the transaction with an UPDATE that increases the Revision by 1 on the condition of the key set name and the expected Revision, and changes the generation rows only if one row was updated. To switch the current generation, the administrator first sets the status of the old generation to decrypt_only in the same transaction.
 
 The role of the KeyStore receives only the SELECT permission on the two tables; only the role of the administrator receives write permission. The triggers prevent mistakes by administrators; they cannot prevent changes by the owner of the tables. After restoring the database to an old state, the administrator sets the Revision of each key set above the highest value the writers have seen.
 

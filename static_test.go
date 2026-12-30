@@ -30,7 +30,8 @@ func TestNewStaticValidation(t *testing.T) {
 		"duplicate version":  {Metadata: []reseal.KeyMetadata{ro("pii", "k1", 1), ro("pii", "k2", 1)}, Keys: keys},
 		"key ID reused":      {Metadata: []reseal.KeyMetadata{ro("pii", "k1", 1), ro("pii", "k1", 2)}, Keys: keys},
 		"two writers":        {Metadata: []reseal.KeyMetadata{rw("pii", "k1", 1), rw("pii", "k2", 2)}, Keys: keys},
-		"write without read": {Metadata: []reseal.KeyMetadata{with(rw("pii", "k1", 1), func(m *reseal.KeyMetadata) { m.CanDecrypt = false })}, Keys: keys},
+		"unknown status":     {Metadata: []reseal.KeyMetadata{with(rw("pii", "k1", 1), func(m *reseal.KeyMetadata) { m.Status = reseal.KeyCurrent + 1 })}, Keys: keys},
+		"negative status":    {Metadata: []reseal.KeyMetadata{with(rw("pii", "k1", 1), func(m *reseal.KeyMetadata) { m.Status = -1 })}, Keys: keys},
 		"no deadline":        {Metadata: []reseal.KeyMetadata{with(rw("pii", "k1", 1), func(m *reseal.KeyMetadata) { m.ExpiresAt = time.Time{} })}, Keys: keys},
 	}
 	for name, cfg := range invalid {
@@ -48,7 +49,7 @@ func TestNewStaticValidation(t *testing.T) {
 		"alias across key sets":     {Metadata: []reseal.KeyMetadata{rw("pii", "k1", 1), rw("pii2", "k1", 7)}, Keys: keys},
 		"two generations":           {Metadata: []reseal.KeyMetadata{ro("pii", "k1", 1), rw("pii", "k2", 2)}, Keys: keys},
 		"current is not the latest": {Metadata: []reseal.KeyMetadata{rw("pii", "k1", 1), ro("pii", "k2", 2)}, Keys: keys},
-		"row without permissions":   {Metadata: []reseal.KeyMetadata{{KeyName: "pii", KeyID: "k1", Version: 1}}, Keys: keys},
+		"disabled generation":       {Metadata: []reseal.KeyMetadata{{KeyName: "pii", KeyID: "k1", Version: 1}}, Keys: keys},
 		"longest names":             {Metadata: []reseal.KeyMetadata{ro(long, "k1", 0xFFFFFFFF)}, Keys: keys},
 	}
 	for name, cfg := range valid {
@@ -76,7 +77,7 @@ func TestLedgerIsCopied(t *testing.T) {
 	noErr(t, err)
 
 	rows[0] = rw("pii", "k1", 1)
-	rows[0].CanDecrypt = false
+	rows[0].Status = reseal.KeyDisabled
 	rows[1] = reseal.KeyMetadata{KeyName: "other", KeyID: "k1", Version: 9}
 	cfg.Metadata[0].KeyID = "k2"
 
