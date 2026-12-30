@@ -98,6 +98,29 @@ func TestLateAnswerWithoutACache(t *testing.T) {
 	}
 }
 
+// With a cache the cache period alone counts: a shorter UseWithin neither
+// refuses an answer that took longer nor ends the period of a cached key.
+func TestUseWithinIsNotReadWithACache(t *testing.T) {
+	x := newFixture(t, func(c *awskms.Config) { c.CacheDuration, c.UseWithin = time.Hour, time.Second }, "k1")
+	x.kms.entered, x.kms.release = make(chan struct{}), make(chan struct{})
+	done := make(chan error, 1)
+	go func() { _, err := x.p.Resolve(context.Background(), "k1"); done <- err }()
+	<-x.kms.entered
+	x.clock.add(time.Minute)
+	close(x.kms.release)
+	if err := <-done; err != nil {
+		t.Fatalf("an answer within the cache period: %v", err)
+	}
+	x.kms.set(func() { x.kms.entered, x.kms.release = nil, nil })
+	x.clock.add(59*time.Minute - time.Nanosecond)
+	if key, err := x.p.Resolve(context.Background(), "k1"); err != nil || key != x.key("k1") {
+		t.Fatalf("at the end of the cache period: %v", err)
+	}
+	if n := x.kms.calls(); n != 1 {
+		t.Fatalf("%d requests within the cache period, want 1", n)
+	}
+}
+
 // A caller that waited for a request whose answer came too late asks KMS
 // itself.
 func TestWaitingCallerAsksAgainAfterALateAnswer(t *testing.T) {
