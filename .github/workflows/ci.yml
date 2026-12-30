@@ -451,3 +451,39 @@ jobs:
           spec/expect-violation.sh managedMixedKeepsSlot sealsHaveSlots 'sealedWithOtherSlot = TRUE'
           spec/expect-violation.sh managedLostUpdate withinRecord 'managed_allocated = '
           spec/expect-violation.sh managedMVP neverSealsWithTheSecondKey 'sealedSecond = TRUE'
+      # The same model with what the environment may do beyond that, one
+      # assumption at a time: two key sets that share the real keys, real
+      # keys with a period that can be withdrawn, a wall clock that is set
+      # back, and a record of the allocator that is set back. TLC explores
+      # every reachable state of each; the simulations cover larger sizes
+      # and all of it at once.
+      - name: Verify the joined model with two key sets
+        run: $QUINT verify spec/managed.qnt --main=managedTwoSets --invariant=safety --backend=tlc
+      - name: Verify the joined model with a key period
+        run: $QUINT verify spec/managed.qnt --main=managedKeyPeriod --invariant=safety --backend=tlc
+      - name: Verify the joined model with a wall clock that is set back
+        run: $QUINT verify spec/managed.qnt --main=managedClock --invariant=safety --backend=tlc
+      - name: Verify the joined model with a record that is set back
+        run: $QUINT verify spec/managed.qnt --main=managedRestore --invariant=safety --backend=tlc
+      - name: Simulate the joined model with two key sets and two processes
+        run: $QUINT run spec/managed.qnt --main=managedTwoSetsLarge --invariant=safety --max-steps=40 --max-samples=200000
+      - name: Simulate the joined model with everything at once
+        run: $QUINT run spec/managed.qnt --main=managedEverything --invariant=safety --max-steps=40 --max-samples=200000
+      # neverSealsInTheSecondSet and neverFindsTheRecordSetBack are no
+      # properties of the system. The three variants of the record that is
+      # set back show what the watermark is for and what it does not cover:
+      # a process that starts again, and the slots of another process.
+      - name: The extended joined model reaches its cases, and its variants violate their properties
+        env:
+          SPEC: spec/managed.qnt
+          BACKEND: tlc
+        run: |
+          spec/expect-violation.sh managedTwoSets neverSealsInTheSecondSet 'sealedSecondSet = TRUE'
+          spec/expect-violation.sh managedRestore neverFindsTheRecordSetBack 'managed_back = '
+          spec/expect-violation.sh managedKeyPeriodWithoutCheck keysWithinPeriod 'sealedWithdrawn = TRUE'
+          spec/expect-violation.sh managedWallClockOnly sealsUseTheAppliedState 'sealedLate = TRUE'
+          spec/expect-violation.sh managedRestoreWithoutWatermark usedWithinLimit 'managed_taken = '
+          spec/expect-violation.sh managedRestoreWithRestart usedWithinLimit 'managed_taken = '
+          spec/expect-violation.sh managedRestoreTwoProcesses usedWithinLimit 'managed_taken = '
+      - name: The variant with two processes and a record that is set back keeps its other properties
+        run: $QUINT run spec/managed.qnt --main=managedRestoreTwoProcesses --invariant='withinLimit and sealsHaveSlots and sealsUseTheAppliedState and noGrantAfterBack' --max-steps=40 --max-samples=50000

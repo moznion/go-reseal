@@ -848,6 +848,21 @@ without a limit: they check that no slot of it is ever recorded, kept or
 taken, and that a seal with it holds no slot, also when the writer took one
 for the real key the key set had before.
 
+Further sizes of the same model add what the environment may do, one
+assumption at a time: two key sets that share the real keys and their
+slots; real keys that the provider allows for a period and the
+administrator withdraws; a wall clock that is set back; and a record of
+the allocator that is set back, as by a restore. They check in addition
+that nothing is sealed with a real key a period or more after it was
+withdrawn, that a lease ends although the wall clock went back, and that a
+process which found the record set back records nothing more for the real
+key. The limit of a real key survives a record that is set back only for
+one process that does not start again: the variants with a restart and
+with a second process violate it, which states in the model what the
+watermark of the allocators does not cover. The model does not contain
+the encryption deadline, a store whose Revisions go back, or late answers
+of the provider; `spec/keyperiod.qnt` covers the last.
+
 The code is tested against the lease model and the budget model
 (model-based testing). Quint writes runs of a model as traces; a test makes the code take the same
 steps, with everything around it under the test's control, and compares
