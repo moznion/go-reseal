@@ -14,10 +14,11 @@ flowchart LR
     admin[Key administrator] -->|publishes a Revision| store[(KeyMetadataStore)]
     store -->|Refresh, about every PollInterval| engine[managed.Engine]
     provider[KeyProvider] -->|real key, per operation| engine
-    app[Application] -->|Encrypt, Decrypt, NeedsRotation, Reencrypt| engine
+    app[Application] -->|Encrypt, Decrypt, NeedsRotation, Reencrypt| cipher[Cipher]
+    cipher --> engine
 ```
 
-`managed.Engine` offers the four operations of `reseal.Engine` on key sets
+`managed.Engine` builds the same Ciphers as `reseal.Engine`, on key sets
 whose state it reads from a `managed.KeyMetadataStore`, so that a switch of
 the current generation needs no restart:
 
@@ -40,6 +41,7 @@ defer engine.Close()
 ```
 
 - A change reaches a process with its next `Refresh`.
+- A Cipher follows the state of its Engine: keep it across a switch.
 - Every answer of the store grants a lease. Without a new answer the key
   set stops when the lease ends.
 

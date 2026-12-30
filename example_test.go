@@ -37,22 +37,16 @@ func Example() {
 		panic(err)
 	}
 
-	// The Scope names the purpose and is bound to the record the value
-	// belongs to: a tenant and a user here.
-	purpose := reseal.Scope{ID: "account.email.v1", KeyName: "pii"}
-	scope, err := purpose.BoundTo("tenant-7", "user-42")
+	// One Cipher per purpose. A record of it is a user of a tenant here.
+	email, err := engine.For(reseal.Scope{ID: "account.email.v1", KeyName: "pii"}, "tenant", "user")
 	if err != nil {
 		panic(err)
 	}
-	email, err := engine.For(scope)
+	ciphertext, err := email.Encrypt(ctx, []byte("alice@example.com"), "tenant-7", "user-42")
 	if err != nil {
 		panic(err)
 	}
-	ciphertext, err := email.Encrypt(ctx, []byte("alice@example.com"))
-	if err != nil {
-		panic(err)
-	}
-	plaintext, err := email.Decrypt(ctx, ciphertext)
+	plaintext, err := email.Decrypt(ctx, ciphertext, "tenant-7", "user-42")
 	if err != nil {
 		panic(err)
 	}
@@ -60,16 +54,17 @@ func Example() {
 
 	// Another purpose cannot read the value, and neither can another
 	// record of the same purpose.
-	phone := bound(reseal.Scope{ID: "account.phone.v1", KeyName: "pii"}, "tenant-7", "user-42")
-	_, err = engine.Decrypt(ctx, phone, ciphertext)
+	phone, err := engine.For(reseal.Scope{ID: "account.phone.v1", KeyName: "pii"}, "tenant", "user")
+	if err != nil {
+		panic(err)
+	}
+	_, err = phone.Decrypt(ctx, ciphertext, "tenant-7", "user-42")
 	fmt.Println(errors.Is(err, reseal.ErrAuthenticationFailed))
-	other := bound(purpose, "tenant-7", "user-43")
-	_, err = engine.Decrypt(ctx, other, ciphertext)
+	_, err = email.Decrypt(ctx, ciphertext, "tenant-7", "user-43")
 	fmt.Println(errors.Is(err, reseal.ErrAuthenticationFailed))
 
-	// A Scope without a record is refused unless StaticConfig.Unbound
-	// allows it.
-	_, err = engine.Encrypt(ctx, purpose, []byte("alice@example.com"))
+	// A call that leaves out a part of the record is refused.
+	_, err = email.Encrypt(ctx, []byte("alice@example.com"), "user-42")
 	fmt.Println(errors.Is(err, reseal.ErrInvalidScope))
 	// Output:
 	// alice@example.com
@@ -78,27 +73,22 @@ func Example() {
 	// true
 }
 
-// bound binds a purpose to one record, as Scope.BoundTo does.
-func bound(purpose reseal.Scope, record ...string) reseal.Scope {
-	scope, err := purpose.BoundTo(record...)
-	if err != nil {
-		panic(err)
-	}
-	return scope
-}
-
 // Switching the encryption key and retiring the old one.
 func Example_rotation() {
 	ctx := context.Background()
-	scope := bound(reseal.Scope{ID: "account.email.v1", KeyName: "pii"}, "user-42")
+	purpose := reseal.Scope{ID: "account.email.v1", KeyName: "pii"}
 	keys := exampleKeys{"pii-key-001": {1}, "pii-key-002": {2}} // test-only keys
 	deadline := time.Now().Add(90 * 24 * time.Hour)
-	build := func(rows ...reseal.KeyMetadata) *reseal.Engine {
+	build := func(rows ...reseal.KeyMetadata) *reseal.Cipher {
 		e, err := reseal.NewStatic(reseal.StaticConfig{Metadata: rows, Keys: keys})
 		if err != nil {
 			panic(err)
 		}
-		return e
+		c, err := e.For(purpose, "user")
+		if err != nil {
+			panic(err)
+		}
+		return c
 	}
 	generation := func(ciphertext []byte) uint32 { return binary.BigEndian.Uint32(ciphertext[1:5]) }
 
@@ -106,7 +96,7 @@ func Example_rotation() {
 	before := build(
 		reseal.KeyMetadata{KeyName: "pii", KeyID: "pii-key-001", Version: 1, Status: reseal.KeyCurrent, ExpiresAt: deadline},
 	)
-	stored, err := before.Encrypt(ctx, scope, []byte("alice@example.com"))
+	stored, err := before.Encrypt(ctx, []byte("alice@example.com"), "user-42")
 	if err != nil {
 		panic(err)
 	}
@@ -123,12 +113,12 @@ func Example_rotation() {
 	// 3. Migrate: the application scans its store, and for each candidate
 	//    re-encrypts into a separate variable. Only on success does it write
 	//    the result back, with its own conflict check.
-	need, err := after.NeedsRotation(ctx, scope, stored)
+	need, err := after.NeedsRotation(ctx, stored)
 	if err != nil {
 		panic(err)
 	}
 	if need {
-		candidate, err := after.Reencrypt(ctx, scope, stored)
+		candidate, err := after.Reencrypt(ctx, stored, "user-42")
 		if err != nil {
 			panic(err) // stored is still intact
 		}
@@ -141,7 +131,7 @@ func Example_rotation() {
 	final := build(
 		reseal.KeyMetadata{KeyName: "pii", KeyID: "pii-key-002", Version: 2, Status: reseal.KeyCurrent, ExpiresAt: deadline},
 	)
-	plaintext, err := final.Decrypt(ctx, scope, stored)
+	plaintext, err := final.Decrypt(ctx, stored, "user-42")
 	if err != nil {
 		panic(err)
 	}
@@ -156,24 +146,28 @@ func Example_rotation() {
 // that the stored value survives, and do not write anything back.
 func Example_migrationFailure() {
 	ctx := context.Background()
-	scope := bound(reseal.Scope{ID: "account.email.v1", KeyName: "pii"}, "user-42")
+	purpose := reseal.Scope{ID: "account.email.v1", KeyName: "pii"}
 	keys := exampleKeys{"pii-key-001": {1}, "pii-key-002": {2}} // test-only keys
 	deadline := time.Now().Add(90 * 24 * time.Hour)
 	old := reseal.KeyMetadata{KeyName: "pii", KeyID: "pii-key-001", Version: 1, Status: reseal.KeyCurrent, ExpiresAt: deadline}
-	writer, err := reseal.NewStatic(reseal.StaticConfig{
+	writerEngine, err := reseal.NewStatic(reseal.StaticConfig{
 		Metadata: []reseal.KeyMetadata{old}, Keys: keys,
 	})
 	if err != nil {
 		panic(err)
 	}
-	stored, err := writer.Encrypt(ctx, scope, []byte("alice@example.com"))
+	writer, err := writerEngine.For(purpose, "user")
+	if err != nil {
+		panic(err)
+	}
+	stored, err := writer.Encrypt(ctx, []byte("alice@example.com"), "user-42")
 	if err != nil {
 		panic(err)
 	}
 
 	// The encryption deadline of the new key has passed.
 	old.Status = reseal.KeyDecryptOnly
-	migrator, err := reseal.NewStatic(reseal.StaticConfig{
+	migratorEngine, err := reseal.NewStatic(reseal.StaticConfig{
 		Metadata: []reseal.KeyMetadata{
 			old,
 			{KeyName: "pii", KeyID: "pii-key-002", Version: 2, Status: reseal.KeyCurrent, ExpiresAt: time.Now().Add(-time.Hour)},
@@ -183,10 +177,14 @@ func Example_migrationFailure() {
 	if err != nil {
 		panic(err)
 	}
+	migrator, err := migratorEngine.For(purpose, "user")
+	if err != nil {
+		panic(err)
+	}
 
 	writes := 0
 	migrate := func(stored []byte) error {
-		candidate, err := migrator.Reencrypt(ctx, scope, stored)
+		candidate, err := migrator.Reencrypt(ctx, stored, "user-42")
 		if err != nil {
 			return err // candidate is nil: nothing to write
 		}
@@ -203,7 +201,7 @@ func Example_migrationFailure() {
 	err = migrate(damaged)
 	fmt.Println("authentication failed:", errors.Is(err, reseal.ErrAuthenticationFailed))
 
-	plaintext, err := migrator.Decrypt(ctx, scope, stored)
+	plaintext, err := migrator.Decrypt(ctx, stored, "user-42")
 	if err != nil {
 		panic(err)
 	}
@@ -215,7 +213,7 @@ func Example_migrationFailure() {
 }
 
 // A value is bound to its record: copied to another record, it does not
-// decrypt. An Engine refuses a Scope without a record.
+// decrypt. A value that belongs to no record needs a Cipher of its own.
 func Example_binding() {
 	ctx := context.Background()
 	engine, err := reseal.NewStatic(reseal.StaticConfig{
@@ -229,24 +227,41 @@ func Example_binding() {
 	if err != nil {
 		panic(err)
 	}
-	purpose := reseal.Scope{ID: "account.email.v1", KeyName: "pii"}
-
-	stored, err := engine.Encrypt(ctx, bound(purpose, "user-1"), []byte("alice@example.com"))
+	email, err := engine.For(reseal.Scope{ID: "account.email.v1", KeyName: "pii"}, "user")
 	if err != nil {
 		panic(err)
 	}
-	plaintext, err := engine.Decrypt(ctx, bound(purpose, "user-1"), stored)
+	stored, err := email.Encrypt(ctx, []byte("alice@example.com"), "user-1")
+	if err != nil {
+		panic(err)
+	}
+	plaintext, err := email.Decrypt(ctx, stored, "user-1")
 	if err != nil {
 		panic(err)
 	}
 	fmt.Printf("%s\n", plaintext)
-	_, err = engine.Decrypt(ctx, bound(purpose, "user-2"), stored)
+	_, err = email.Decrypt(ctx, stored, "user-2")
 	fmt.Println("copied to another record:", errors.Is(err, reseal.ErrAuthenticationFailed))
-	_, err = engine.Encrypt(ctx, purpose, []byte("alice@example.com"))
-	fmt.Println("sealing without a record is refused:", errors.Is(err, reseal.ErrInvalidScope))
+	_, err = email.Encrypt(ctx, []byte("alice@example.com"), "")
+	fmt.Println("an identifier that was never set is refused:", errors.Is(err, reseal.ErrInvalidScope))
 
+	// A signing secret of the whole service belongs to no record.
+	secret, err := engine.ForUnbound(reseal.Scope{ID: "service.webhook-secret.v1", KeyName: "pii"})
+	if err != nil {
+		panic(err)
+	}
+	stored, err = secret.Encrypt(ctx, []byte("test-only secret"))
+	if err != nil {
+		panic(err)
+	}
+	plaintext, err = secret.Decrypt(ctx, stored)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Printf("%s\n", plaintext)
 	// Output:
 	// alice@example.com
 	// copied to another record: true
-	// sealing without a record is refused: true
+	// an identifier that was never set is refused: true
+	// test-only secret
 }

@@ -59,7 +59,7 @@ func TestAgainstReferenceModel(t *testing.T) {
 	plain := []byte("model")
 	inputs := map[uint32][]byte{}
 	for g, id := range map[uint32]string{1: "k1", 2: "k2"} {
-		ct, err := mustEngine(t, clock, keys, rw("pii", id, g)).Encrypt(ctx, emailScope, plain)
+		ct, err := encryptOn(ctx, mustEngine(t, clock, keys, rw("pii", id, g)), emailScope, plain)
 		noErr(t, err)
 		inputs[g] = ct
 	}
@@ -78,7 +78,7 @@ func TestAgainstReferenceModel(t *testing.T) {
 			if m, ok := s2.row("k2", 2); ok {
 				rows = append(rows, m)
 			}
-			cfg := reseal.StaticConfig{Unbound: reseal.AllowUnbound, Metadata: rows, Keys: keys}
+			cfg := reseal.StaticConfig{Metadata: rows, Keys: keys}
 			e, err := reseal.NewStaticWithClock(cfg, clock.Now)
 
 			writers := 0
@@ -126,7 +126,7 @@ func TestAgainstReferenceModel(t *testing.T) {
 				wantErr(t, err, want)
 			}
 
-			out, err := e.Encrypt(ctx, emailScope, plain)
+			out, err := encryptOn(ctx, e, emailScope, plain)
 			expect("Encrypt", out, err, sealErr)
 			if sealErr == nil {
 				resolves++
@@ -141,13 +141,13 @@ func TestAgainstReferenceModel(t *testing.T) {
 				} else {
 					resolves += 2 // Decrypt and the first half of Reencrypt
 				}
-				pt, err := e.Decrypt(ctx, emailScope, ct)
+				pt, err := decryptOn(ctx, e, emailScope, ct)
 				expect("Decrypt", pt, err, readErr)
 				if readErr == nil && !bytes.Equal(pt, plain) {
 					t.Fatalf("%s: wrong plaintext", name)
 				}
 
-				need, err := e.NeedsRotation(ctx, emailScope, ct)
+				need, err := needsRotationOn(ctx, e, emailScope, ct)
 				switch {
 				case readErr != nil || current == 0:
 					expect("NeedsRotation", nil, err, reseal.ErrKeyUnavailable)
@@ -158,7 +158,7 @@ func TestAgainstReferenceModel(t *testing.T) {
 					}
 				}
 
-				out, err := e.Reencrypt(ctx, emailScope, ct)
+				out, err := reencryptOn(ctx, e, emailScope, ct)
 				switch {
 				case readErr != nil:
 					expect("Reencrypt", out, err, readErr)

@@ -130,7 +130,6 @@ func TestRotationGeneration(t *testing.T) {
 	}
 	// The row is one the core accepts, and its deadline is the policy's.
 	if _, err := reseal.NewStatic(reseal.StaticConfig{
-		Unbound:  reseal.AllowUnbound,
 		Metadata: []reseal.KeyMetadata{meta}, Keys: engineKeys,
 	}); err != nil {
 		t.Fatal(err)
@@ -232,8 +231,8 @@ func TestRotationStopAndTheEngine(t *testing.T) {
 	}
 	clock := newClock()
 	e, err := managed.NewEngineWithClock(ctx, managed.EngineConfig{
-		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
-		Store: newStore(state("pii", 1, current)), Keys: engineKeys, KeyNames: []string{"pii"},
+		NoMinRevisions: true,
+		Store:          newStore(state("pii", 1, current)), Keys: engineKeys, KeyNames: []string{"pii"},
 		LeaseDuration: lease, LoadTimeout: loadTimeout,
 	}, clock.Now)
 	if err != nil {
@@ -245,7 +244,7 @@ func TestRotationStopAndTheEngine(t *testing.T) {
 	if d := evaluate(t, policy, activated, clock.Now(), 1); d.Action != managed.RotationStop {
 		t.Fatalf("%+v", d)
 	}
-	if _, err := e.Encrypt(ctx, email, []byte("after")); !errors.Is(err, reseal.ErrEncryptionExpired) {
+	if _, err := encryptOn(ctx, e, email, []byte("after")); !errors.Is(err, reseal.ErrEncryptionExpired) {
 		t.Fatalf("after the deadline: %v", err)
 	}
 	mustDecrypt(t, e, email, ct, "before")

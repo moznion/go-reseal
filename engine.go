@@ -6,29 +6,8 @@ import (
 	"github.com/moznion/go-reseal/internal/sealed"
 )
 
-// For binds scope to the Engine and returns a Cipher that offers the same
-// four operations without a Scope argument.
-//
-// It fails with ErrInvalidScope when the ID or KeyName is malformed or the
-// KeyName is not in the ledger. It resolves no keys. The Cipher keeps scope
-// by value and keeps using this Engine.
-func (e *Engine) For(scope Scope) (*Cipher, error) {
-	if _, err := e.lookup(scope); err != nil {
-		return nil, err
-	}
-	return &Cipher{engine: e, scope: scope}, nil
-}
-
-// Encrypt seals plaintext under scope with the current generation of its key
-// set and a fresh random nonce. The result is never empty.
-//
-// It checks the encryption deadline before it resolves the key and again
-// immediately before sealing, because the KeyProvider may wait.
-//
-// Errors: ErrInvalidScope, ErrInvalidLength (plaintext above 1 MiB),
-// ErrKeyUnavailable (read-only key set or KeyProvider failure),
-// ErrEncryptionExpired, context.Canceled and context.DeadlineExceeded.
-func (e *Engine) Encrypt(ctx context.Context, scope Scope, plaintext []byte) ([]byte, error) {
+// encrypt is Cipher.Encrypt and UnboundCipher.Encrypt once the Scope is known.
+func (e *Engine) encrypt(ctx context.Context, scope Scope, plaintext []byte) ([]byte, error) {
 	set, err := e.lookup(scope)
 	if err != nil {
 		return nil, err
@@ -42,18 +21,8 @@ func (e *Engine) Encrypt(ctx context.Context, scope Scope, plaintext []byte) ([]
 	return e.seal(ctx, scope, set, plaintext)
 }
 
-// Decrypt authenticates ciphertext under scope and returns the plaintext.
-//
-// The generation in the unauthenticated header only selects the ledger row.
-// Decrypt uses the key of that row alone and never falls back to another key
-// or to treating the input as plaintext. It works after the encryption
-// deadline as long as the row allows decryption.
-//
-// Errors: ErrInvalidScope, ErrInvalidLength, ErrInvalidFormat,
-// ErrKeyUnavailable (unknown generation, decryption not allowed or
-// KeyProvider failure), ErrAuthenticationFailed, context.Canceled and
-// context.DeadlineExceeded.
-func (e *Engine) Decrypt(ctx context.Context, scope Scope, ciphertext []byte) ([]byte, error) {
+// decrypt is Cipher.Decrypt and UnboundCipher.Decrypt once the Scope is known.
+func (e *Engine) decrypt(ctx context.Context, scope Scope, ciphertext []byte) ([]byte, error) {
 	set, err := e.lookup(scope)
 	if err != nil {
 		return nil, err
@@ -64,17 +33,8 @@ func (e *Engine) Decrypt(ctx context.Context, scope Scope, ciphertext []byte) ([
 	return e.open(ctx, scope, set, ciphertext)
 }
 
-// NeedsRotation reports whether ciphertext names a readable generation other
-// than the current one of scope's key set.
-//
-// It is a candidate check on the unauthenticated header: it does not resolve
-// keys or authenticate, and it ignores the encryption deadline. A false
-// result does not prove the value is genuine.
-//
-// Errors: ErrInvalidScope, ErrInvalidLength, ErrInvalidFormat,
-// ErrKeyUnavailable (unknown generation, decryption not allowed or read-only
-// key set), context.Canceled and context.DeadlineExceeded.
-func (e *Engine) NeedsRotation(ctx context.Context, scope Scope, ciphertext []byte) (bool, error) {
+// needsRotation is Cipher.NeedsRotation and UnboundCipher.NeedsRotation once the Scope is known.
+func (e *Engine) needsRotation(ctx context.Context, scope Scope, ciphertext []byte) (bool, error) {
 	set, err := e.lookup(scope)
 	if err != nil {
 		return false, err
@@ -96,16 +56,8 @@ func (e *Engine) NeedsRotation(ctx context.Context, scope Scope, ciphertext []by
 	return generation != current.Version, nil
 }
 
-// Reencrypt authenticates ciphertext under scope and seals its plaintext
-// again with the current generation and a fresh nonce.
-//
-// The input is always authenticated first, also when it already names the
-// current generation. Select candidates with NeedsRotation first. A caller
-// that planned a migration to a fixed generation compares bytes [1:5] of
-// the result with it before storing.
-//
-// Errors: those of Decrypt and Encrypt.
-func (e *Engine) Reencrypt(ctx context.Context, scope Scope, ciphertext []byte) ([]byte, error) {
+// reencrypt is Cipher.Reencrypt and UnboundCipher.Reencrypt once the Scope is known.
+func (e *Engine) reencrypt(ctx context.Context, scope Scope, ciphertext []byte) ([]byte, error) {
 	set, err := e.lookup(scope)
 	if err != nil {
 		return nil, err
@@ -121,14 +73,10 @@ func (e *Engine) Reencrypt(ctx context.Context, scope Scope, ciphertext []byte) 
 	return e.seal(ctx, scope, set, plaintext)
 }
 
-// lookup returns the key set of scope; sealing says whether the operation
-// encrypts.
+// lookup returns the key set of scope.
 func (e *Engine) lookup(scope Scope) (*keySet, error) {
 	if !validName(scope.ID) {
 		return nil, errorf(ErrInvalidScope, "ID must be 1 to %d bytes of valid UTF-8", maxNameSize)
-	}
-	if !e.unbound.Allows(scope) {
-		return nil, errorf(ErrInvalidScope, "the scope is not bound to a record: build it with BoundTo")
 	}
 	if !validName(scope.KeyName) {
 		return nil, errorf(ErrInvalidScope, "key name must be 1 to %d bytes of valid UTF-8", maxNameSize)

@@ -202,8 +202,8 @@ func FuzzEngineStates(f *testing.F) {
 			store.answered = nil
 			var err error
 			e, err = managed.NewEngineWithClock(ctx, managed.EngineConfig{
-				NoMinRevisions: true, Unbound: reseal.AllowUnbound,
-				Store: store, Keys: provider, KeyNames: names,
+				NoMinRevisions: true,
+				Store:          store, Keys: provider, KeyNames: names,
 				LeaseDuration: lease, LoadTimeout: loadTimeout,
 			}, clock.Now)
 			if err != nil {
@@ -247,7 +247,7 @@ func FuzzEngineStates(f *testing.F) {
 			case 3: // a seal
 				before, _ := e.Status(name)
 				plaintext := fmt.Appendf(nil, "value %d", i)
-				ct, err := e.Encrypt(ctx, fuzzSets[set].scope, plaintext)
+				ct, err := encryptOn(ctx, e, fuzzSets[set].scope, plaintext)
 				if err != nil {
 					continue
 				}
@@ -269,17 +269,16 @@ func FuzzEngineStates(f *testing.F) {
 				values = append(values, sealed{set, plaintext, ct})
 				// Only the real key of the generation opens it.
 				reader, err := reseal.NewStatic(reseal.StaticConfig{
-					Unbound:  reseal.AllowUnbound,
 					Metadata: []reseal.KeyMetadata{{KeyName: name, KeyID: cur.KeyID, Version: cur.Version, Status: reseal.KeyDecryptOnly}},
 					Keys:     fuzzKeys,
 				})
 				if err != nil {
 					t.Fatal(err)
 				}
-				if pt, err := reader.Decrypt(ctx, fuzzSets[set].scope, ct); err != nil || !bytes.Equal(pt, plaintext) {
+				if pt, err := decryptOn(ctx, reader, fuzzSets[set].scope, ct); err != nil || !bytes.Equal(pt, plaintext) {
 					t.Fatalf("%s: a value of generation %d does not open with %s: %v", name, cur.Version, cur.KeyID, err)
 				}
-				if pt, err := e.Decrypt(ctx, fuzzSets[set].scope, ct); err != nil || !bytes.Equal(pt, plaintext) {
+				if pt, err := decryptOn(ctx, e, fuzzSets[set].scope, ct); err != nil || !bytes.Equal(pt, plaintext) {
 					t.Fatalf("%s: a value does not open right after its seal: %v", name, err)
 				}
 			case 4: // a value is opened
@@ -289,7 +288,7 @@ func FuzzEngineStates(f *testing.F) {
 				v := values[int(detail)%len(values)]
 				own := fuzzSets[v.set]
 				st, _ := e.Status(own.name)
-				pt, err := e.Decrypt(ctx, own.scope, v.ct)
+				pt, err := decryptOn(ctx, e, own.scope, v.ct)
 				if err == nil {
 					m, ok := rowOf(store.history[own.name][st.Revision-1], generationOf(v.ct))
 					switch {
@@ -300,7 +299,7 @@ func FuzzEngineStates(f *testing.F) {
 					}
 				}
 				other := fuzzSets[(v.set+1)%len(fuzzSets)]
-				if _, err := e.Decrypt(ctx, other.scope, v.ct); err == nil {
+				if _, err := decryptOn(ctx, e, other.scope, v.ct); err == nil {
 					t.Fatalf("a value of %s opened under the scope of %s", own.name, other.name)
 				}
 			case 5: // the store fails, or works again

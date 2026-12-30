@@ -106,7 +106,7 @@ func ro(name, keyID string, version uint32) reseal.KeyMetadata {
 
 func mustEngine(t testing.TB, clock *fakeClock, keys reseal.KeyProvider, rows ...reseal.KeyMetadata) *reseal.Engine {
 	t.Helper()
-	cfg := reseal.StaticConfig{Unbound: reseal.AllowUnbound, Metadata: rows, Keys: keys}
+	cfg := reseal.StaticConfig{Metadata: rows, Keys: keys}
 	e, err := reseal.NewStaticWithClock(cfg, clock.Now)
 	if err != nil {
 		t.Fatalf("NewStatic: %v", err)

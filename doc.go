@@ -8,10 +8,11 @@
 //
 // # Usage
 //
-// Build an [Engine] with [NewStatic] from a key ledger ([KeyMetadata]), a
-// [KeyProvider]. Bind a [Scope] with [Engine.For] and call [Cipher.Encrypt]
-// and [Cipher.Decrypt]. The Scope-taking methods of Engine run exactly the
-// same code as the bound [Cipher].
+// Build an [Engine] with [NewStatic] from a key ledger ([KeyMetadata]) and a
+// [KeyProvider]. Create one [Cipher] per purpose with [Engine.For], and pass
+// the identifiers of the record with every call of [Cipher.Encrypt] and
+// [Cipher.Decrypt]. [Engine.ForUnbound] serves values that belong to no
+// record.
 //
 // # Stored format v1
 //
@@ -50,9 +51,10 @@
 // # Guarantees and non-goals
 //
 // The package protects against disclosure of stored data alone and against
-// mixing up ciphertexts between Scopes. It does not hide lengths or
-// generations, and it does not detect swapping records within one Scope,
-// rollback to an older value, or a compromised application or key store.
+// mixing up ciphertexts between purposes, key sets and records. It does not
+// hide lengths or generations, and it does not detect swapping the values of
+// an [UnboundCipher] within one Scope, rollback to an older value, or a
+// compromised application or key store.
 //
 // All methods are safe for concurrent use. Inputs are neither modified nor
 // retained, returned slices are owned by the caller, and no partial result is

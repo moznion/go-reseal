@@ -28,12 +28,11 @@ func TestFIPSOnlyModeIsAnError(t *testing.T) {
 	row := rw("pii", "k", 1)
 	row.ExpiresAt = time.Now().Add(time.Hour)
 	e, err := reseal.NewStatic(reseal.StaticConfig{
-		Unbound:  reseal.AllowUnbound,
 		Metadata: []reseal.KeyMetadata{row},
 		Keys:     keysOf(map[string]byte{"k": 1}),
 	})
 	noErr(t, err)
-	out, err := e.Encrypt(ctx, emailScope, []byte("alice"))
+	out, err := encryptOn(ctx, e, emailScope, []byte("alice"))
 	wantErr(t, err, reseal.ErrKeyUnavailable)
 	if out != nil {
 		t.Fatal("partial result")
@@ -41,9 +40,9 @@ func TestFIPSOnlyModeIsAnError(t *testing.T) {
 
 	// A valid value is not reported as a forged one either.
 	zero := oneKey{}
-	e, err = reseal.NewStatic(reseal.StaticConfig{Unbound: reseal.AllowUnbound, Metadata: []reseal.KeyMetadata{ro("pii", "zero", 1)}, Keys: zero})
+	e, err = reseal.NewStatic(reseal.StaticConfig{Metadata: []reseal.KeyMetadata{ro("pii", "zero", 1)}, Keys: zero})
 	noErr(t, err)
-	pt, err := e.Decrypt(ctx, emailScope, unhex(t, specCiphertextHex))
+	pt, err := decryptOn(ctx, e, emailScope, unhex(t, specCiphertextHex))
 	wantErr(t, err, reseal.ErrKeyUnavailable)
 	if pt != nil {
 		t.Fatal("partial plaintext")

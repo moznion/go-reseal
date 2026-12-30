@@ -486,8 +486,8 @@ func TestRandomAdministration(t *testing.T) {
 func acceptedByEngine(t *testing.T, s *postgres.KeyStore) bool {
 	t.Helper()
 	e, err := managed.NewEngine(context.Background(), managed.EngineConfig{
-		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
-		Store: s, Keys: noKeys{}, KeyNames: []string{"pii"},
+		NoMinRevisions: true,
+		Store:          s, Keys: noKeys{}, KeyNames: []string{"pii"},
 		LeaseDuration: time.Hour, LoadTimeout: time.Minute,
 	})
 	if err != nil {

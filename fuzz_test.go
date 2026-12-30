@@ -74,7 +74,7 @@ func FuzzDecoder(f *testing.F) {
 
 	seeds := [][]byte{unhex(f, specCiphertextHex)}
 	for _, pt := range [][]byte{nil, []byte("a"), bytes.Repeat([]byte{0xFF}, 100)} {
-		ct, err := e.Encrypt(ctx, emailScope, pt)
+		ct, err := encryptOn(ctx, e, emailScope, pt)
 		noErr(f, err)
 		seeds = append(seeds, ct)
 	}
@@ -107,7 +107,7 @@ func FuzzDecoder(f *testing.F) {
 	f.Fuzz(func(t *testing.T, data []byte) {
 		in := bytes.Clone(data)
 
-		pt, err := e.Decrypt(ctx, emailScope, data)
+		pt, err := decryptOn(ctx, e, emailScope, data)
 		var class error
 		if err != nil {
 			if pt != nil {
@@ -128,7 +128,7 @@ func FuzzDecoder(f *testing.F) {
 
 		generation, perr := reseal.ParseHeader(data)
 		calls := keys.TotalCalls()
-		need, nerr := e.NeedsRotation(ctx, emailScope, data)
+		need, nerr := needsRotationOn(ctx, e, emailScope, data)
 		switch {
 		case perr != nil:
 			if nerr == nil || classOf(t, nerr) != classOf(t, perr) || need {
@@ -147,7 +147,7 @@ func FuzzDecoder(f *testing.F) {
 			t.Fatal("NeedsRotation resolved a key")
 		}
 
-		out, rerr := e.Reencrypt(ctx, emailScope, data)
+		out, rerr := reencryptOn(ctx, e, emailScope, data)
 		if err != nil {
 			if rerr == nil || out != nil || classOf(t, rerr) != class {
 				t.Fatalf("Reencrypt: %v, Decrypt: %v", rerr, err)
@@ -160,7 +160,7 @@ func FuzzDecoder(f *testing.F) {
 			if keys.TotalCalls() != calls+2 || generationOf(out) != 2 {
 				t.Fatal("Reencrypt must seal once with the current generation")
 			}
-			back, err := e.Decrypt(ctx, emailScope, out)
+			back, err := decryptOn(ctx, e, emailScope, out)
 			noErr(t, err)
 			if !bytes.Equal(back, pt) {
 				t.Fatal("Reencrypt changed the plaintext")
@@ -185,7 +185,7 @@ func FuzzRoundTrip(f *testing.F) {
 	f.Fuzz(func(t *testing.T, id string, plaintext []byte) {
 		scope := reseal.Scope{ID: id, KeyName: "pii"}
 		in := bytes.Clone(plaintext)
-		ct, err := e.Encrypt(ctx, scope, plaintext)
+		ct, err := encryptOn(ctx, e, scope, plaintext)
 		if id == "" || len(id) > 65535 || !utf8.ValidString(id) {
 			wantErr(t, err, reseal.ErrInvalidScope)
 			if ct != nil {
@@ -201,13 +201,13 @@ func FuzzRoundTrip(f *testing.F) {
 		if len(ct) != len(plaintext)+reseal.MinCiphertextSize || !bytes.Equal(in, plaintext) {
 			t.Fatal("wrong length or modified input")
 		}
-		got, err := e.Decrypt(ctx, scope, ct)
+		got, err := decryptOn(ctx, e, scope, ct)
 		noErr(t, err)
 		if !bytes.Equal(got, plaintext) {
 			t.Fatal("round trip mismatch")
 		}
 		if len(id) < 65535 {
-			_, err = e.Decrypt(ctx, reseal.Scope{ID: id + "x", KeyName: "pii"}, ct)
+			_, err = decryptOn(ctx, e, reseal.Scope{ID: id + "x", KeyName: "pii"}, ct)
 			wantErr(t, err, reseal.ErrAuthenticationFailed)
 		}
 	})

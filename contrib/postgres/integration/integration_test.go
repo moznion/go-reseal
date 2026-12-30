@@ -49,8 +49,8 @@ func TestDriverErrorStopsAtTheEngine(t *testing.T) {
 	}
 	before := connector.calls.Load()
 	_, err := managed.NewEngine(context.Background(), managed.EngineConfig{
-		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
-		Store: store, Keys: keys{"k": {1}}, KeyNames: []string{"pii"},
+		NoMinRevisions: true,
+		Store:          store, Keys: keys{"k": {1}}, KeyNames: []string{"pii"},
 		LeaseDuration: time.Minute, LoadTimeout: 10 * time.Second,
 	})
 	// An error produced without the driver would prove nothing here.
@@ -93,8 +93,8 @@ func TestManagedEngineOnPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	e, err := managed.NewEngine(ctx, managed.EngineConfig{
-		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
-		Store: store, Keys: keys{"k1": {1}, "k2": {2}},
+		NoMinRevisions: true,
+		Store:          store, Keys: keys{"k1": {1}, "k2": {2}},
 		KeyNames: []string{"pii"}, LeaseDuration: time.Minute, LoadTimeout: 10 * time.Second,
 	})
 	if err != nil {
@@ -105,7 +105,7 @@ func TestManagedEngineOnPostgres(t *testing.T) {
 		return binary.BigEndian.Uint32(ct[1:5])
 	}
 
-	old, err := e.Encrypt(ctx, scope, []byte("old"))
+	old, err := encryptOn(ctx, e, scope, []byte("old"))
 	if err != nil || generation(old) != 1 {
 		t.Fatalf("before the switch: %v", err)
 	}
@@ -143,18 +143,18 @@ func TestManagedEngineOnPostgres(t *testing.T) {
 	if got, _ := e.Status("pii"); got.Revision <= before.Revision || got.CurrentVersion != 2 {
 		t.Fatalf("after the switch: %+v", got)
 	}
-	ct, err := e.Encrypt(ctx, scope, []byte("new"))
+	ct, err := encryptOn(ctx, e, scope, []byte("new"))
 	if err != nil || generation(ct) != 2 {
 		t.Fatalf("after the switch: %v", err)
 	}
-	if rotate, err := e.NeedsRotation(ctx, scope, old); err != nil || !rotate {
+	if rotate, err := needsRotationOn(ctx, e, scope, old); err != nil || !rotate {
 		t.Fatalf("old value: %v, %v", rotate, err)
 	}
-	moved, err := e.Reencrypt(ctx, scope, old)
+	moved, err := reencryptOn(ctx, e, scope, old)
 	if err != nil || generation(moved) != 2 {
 		t.Fatalf("reencrypt: %v", err)
 	}
-	if pt, err := e.Decrypt(ctx, scope, moved); err != nil || string(pt) != "old" {
+	if pt, err := decryptOn(ctx, e, scope, moved); err != nil || string(pt) != "old" {
 		t.Fatalf("decrypt: %q, %v", pt, err)
 	}
 
@@ -163,10 +163,10 @@ func TestManagedEngineOnPostgres(t *testing.T) {
 	if err := e.Refresh(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.Encrypt(ctx, scope, []byte("v")); !errors.Is(err, reseal.ErrKeyUnavailable) {
+	if _, err := encryptOn(ctx, e, scope, []byte("v")); !errors.Is(err, reseal.ErrKeyUnavailable) {
 		t.Fatalf("after the revocation: %v", err)
 	}
-	if pt, err := e.Decrypt(ctx, scope, ct); err != nil || string(pt) != "new" {
+	if pt, err := decryptOn(ctx, e, scope, ct); err != nil || string(pt) != "new" {
 		t.Fatalf("decrypt after the revocation: %q, %v", pt, err)
 	}
 
@@ -203,8 +203,8 @@ func TestPollingOnPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	e, err := managed.NewEngine(ctx, managed.EngineConfig{
-		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
-		Store: store, Keys: keys{"k1": {1}, "k2": {2}},
+		NoMinRevisions: true,
+		Store:          store, Keys: keys{"k1": {1}, "k2": {2}},
 		KeyNames: []string{"pii"}, LeaseDuration: time.Minute, LoadTimeout: 10 * time.Second,
 		PollInterval: 20 * time.Millisecond,
 	})
@@ -236,14 +236,18 @@ func TestPollingOnPostgres(t *testing.T) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	ct, err := e.Encrypt(ctx, reseal.Scope{ID: "account.email.v1", KeyName: "pii"}, []byte("v"))
+	c, err := e.ForUnbound(reseal.Scope{ID: "account.email.v1", KeyName: "pii"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ct, err := c.Encrypt(ctx, []byte("v"))
 	if err != nil || ct[4] != 2 {
 		t.Fatalf("after the switch: %v", err)
 	}
 	if err := e.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.Encrypt(ctx, reseal.Scope{ID: "account.email.v1", KeyName: "pii"}, []byte("v")); !errors.Is(err, managed.ErrClosed) {
+	if _, err := c.Encrypt(ctx, []byte("v")); !errors.Is(err, managed.ErrClosed) {
 		t.Fatalf("after Close: %v", err)
 	}
 }

@@ -34,22 +34,22 @@ func TestOneKeyUnderTwoRealKeyIDs(t *testing.T) {
 	e := mustEngine(t, newClock(), keys, rw("pii", "k1", 1), rw("logs", "k2", 1), rw("other", "k3", 1))
 	pii, logs, other := reseal.Scope{ID: "a", KeyName: "pii"}, reseal.Scope{ID: "a", KeyName: "logs"}, reseal.Scope{ID: "a", KeyName: "other"}
 
-	out, err := e.Encrypt(ctx, pii, []byte("v"))
+	out, err := encryptOn(ctx, e, pii, []byte("v"))
 	noErr(t, err)
-	_, err = e.Encrypt(ctx, logs, []byte("v"))
+	_, err = encryptOn(ctx, e, logs, []byte("v"))
 	wantErr(t, err, reseal.ErrKeyUnavailable)
 	// The others work.
-	_, err = e.Encrypt(ctx, other, []byte("v"))
+	_, err = encryptOn(ctx, e, other, []byte("v"))
 	noErr(t, err)
-	_, err = e.Encrypt(ctx, pii, []byte("v"))
+	_, err = encryptOn(ctx, e, pii, []byte("v"))
 	noErr(t, err)
 	// Reading is not checked: a value of the first ID opens.
-	if pt, err := e.Decrypt(ctx, pii, out); err != nil || string(pt) != "v" {
+	if pt, err := decryptOn(ctx, e, pii, out); err != nil || string(pt) != "v" {
 		t.Fatalf("%q, %v", pt, err)
 	}
 	// With a key of its own the second ID seals.
 	keys.set("k2", fill(2))
-	_, err = e.Encrypt(ctx, logs, []byte("v"))
+	_, err = encryptOn(ctx, e, logs, []byte("v"))
 	noErr(t, err)
 }
 
@@ -60,16 +60,16 @@ func TestRealKeyIDWithAnotherKey(t *testing.T) {
 	keys := &mapKeys{keys: map[string][32]byte{"k1": fill(1)}}
 	e := mustEngine(t, newClock(), keys, rw("pii", "k1", 1))
 	scope := reseal.Scope{ID: "a", KeyName: "pii"}
-	out, err := e.Encrypt(ctx, scope, []byte("v"))
+	out, err := encryptOn(ctx, e, scope, []byte("v"))
 	noErr(t, err)
 	keys.set("k1", fill(9))
-	_, err = e.Encrypt(ctx, scope, []byte("v"))
+	_, err = encryptOn(ctx, e, scope, []byte("v"))
 	wantErr(t, err, reseal.ErrKeyUnavailable)
-	_, err = e.Reencrypt(ctx, scope, out)
+	_, err = reencryptOn(ctx, e, scope, out)
 	if err == nil {
 		t.Fatal("Reencrypt sealed with a replaced key")
 	}
 	keys.set("k1", fill(1))
-	_, err = e.Encrypt(ctx, scope, []byte("v"))
+	_, err = encryptOn(ctx, e, scope, []byte("v"))
 	noErr(t, err)
 }

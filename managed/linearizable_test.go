@@ -167,8 +167,8 @@ func TestEncryptAndRefreshAreLinearizable(t *testing.T) {
 		clock := newClock()
 		var r lincheck.Recorder
 		e, err := managed.NewEngineWithClock(ctx, managed.EngineConfig{
-			NoMinRevisions: true, Unbound: reseal.AllowUnbound,
-			Store: store, Keys: linKeys{&r}, KeyNames: []string{"pii"},
+			NoMinRevisions: true,
+			Store:          store, Keys: linKeys{&r}, KeyNames: []string{"pii"},
 			LeaseDuration: lease, LoadTimeout: loadTimeout,
 		}, clock.Now)
 		if err != nil {
@@ -214,7 +214,7 @@ func TestEncryptAndRefreshAreLinearizable(t *testing.T) {
 					var resolved atomic.Int64
 					resolved.Store(r.Now())
 					generation := uint32(0)
-					ct, err := e.Encrypt(context.WithValue(ctx, linResolved{}, &resolved), email, []byte("value"))
+					ct, err := encryptOn(context.WithValue(ctx, linResolved{}, &resolved), e, email, []byte("value"))
 					if err == nil {
 						generation = generationOf(ct)
 						sealedValues.Add(1)
@@ -245,7 +245,7 @@ func TestEncryptAndRefreshAreLinearizable(t *testing.T) {
 			t.Fatalf("round %d: Refresh once the store stands still: %v", round, err)
 		}
 		var resolved atomic.Int64
-		ct, err := e.Encrypt(context.WithValue(ctx, linResolved{}, &resolved), email, []byte("value"))
+		ct, err := encryptOn(context.WithValue(ctx, linResolved{}, &resolved), e, email, []byte("value"))
 		if err != nil {
 			t.Fatalf("round %d: Encrypt once the store stands still: %v", round, err)
 		}

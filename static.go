@@ -104,10 +104,6 @@ type StaticConfig struct {
 	Metadata []KeyMetadata
 	// Keys resolves the key material of every KeyID in Metadata.
 	Keys KeyProvider
-	// Unbound says what the Engine does with a Scope that Scope.BoundTo
-	// did not build. The zero value, RefuseUnbound, refuses it: every
-	// value is then bound to its record.
-	Unbound UnboundScopes
 }
 
 type keySet struct {
@@ -143,7 +139,6 @@ type Engine struct {
 	// identity holds which key each real key ID sealed with.
 	identity sealed.KeyRegistry
 	now      func() time.Time
-	unbound  UnboundScopes
 }
 
 // NewStatic validates and copies the ledger of cfg and returns an Engine.
@@ -171,9 +166,6 @@ func newStatic(cfg StaticConfig, now func() time.Time) (*Engine, error) {
 	}
 	if cfg.Keys == nil {
 		return nil, errorf(ErrInvalidConfig, "keys is nil")
-	}
-	if !cfg.Unbound.Valid() {
-		return nil, errorf(ErrInvalidConfig, "unknown policy for unbound scopes")
 	}
 	sets := make(map[string]*keySet)
 	type setKey struct{ keyName, keyID string }
@@ -218,5 +210,5 @@ func newStatic(cfg StaticConfig, now func() time.Time) (*Engine, error) {
 		set.versions[meta.Version] = meta
 		usedKeyIDs[setKey{meta.KeyName, meta.KeyID}] = struct{}{}
 	}
-	return &Engine{sets: sets, keys: cfg.Keys, now: now, unbound: cfg.Unbound}, nil
+	return &Engine{sets: sets, keys: cfg.Keys, now: now}, nil
 }
