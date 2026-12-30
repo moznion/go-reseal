@@ -1,0 +1,140 @@
+name: Supply chain
+
+# What the code depends on is checked when it changes and, because a
+# vulnerability is published without any change here, every day.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "43 19 * * *" # daily, 04:43 JST
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: supply-chain-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  modules:
+    name: list the modules
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      dirs: ${{ steps.list.outputs.dirs }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Every go.mod of the repository, so that a new module is checked
+      # without a change to this file.
+      - name: List the modules
+        id: list
+        run: |
+          dirs=$(git ls-files go.mod '*/go.mod' | xargs -n1 dirname | jq -R . | jq -sc .)
+          echo "$dirs"
+          test "$(jq length <<<"$dirs")" -gt 0
+          echo "dirs=$dirs" >> "$GITHUB_OUTPUT"
+
+  vulnerabilities:
+    name: govulncheck (${{ matrix.dir }}, Go ${{ matrix.go }})
+    needs: modules
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        dir: ${{ fromJSON(needs.modules.outputs.dirs) }}
+        # The two releases of Go that receive security fixes. govulncheck
+        # reports the vulnerabilities of the standard library of the Go it
+        # runs on, so each is checked with its latest patch release.
+        go: [oldstable, stable]
+    env:
+      # The Go named above, not one that go.mod makes the command download.
+      GOTOOLCHAIN: local
+    defaults:
+      run:
+        working-directory: ${{ matrix.dir }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ matrix.go }}
+          check-latest: true
+          cache-dependency-path: ${{ matrix.dir }}/go.sum
+      # The downloaded modules have the content that go.sum records.
+      - name: Verify the dependencies
+        run: go mod verify
+      # With the tests: the integration modules consist of them.
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 -test ./...
+
+  dependency-review:
+    name: dependency review
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Fails a pull request that adds a dependency with a known
+      # vulnerability, in a module or in a workflow.
+      - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          fail-on-severity: low
+          comment-summary-in-pr: never
+
+  release-assets:
+    name: release assets (dry run)
+    needs: modules
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      DIRS: ${{ needs.modules.outputs.dirs }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+      # The script the Release workflow runs, for every module: the source
+      # archive and the SBOM are built, and nothing is published.
+      - name: Build the assets of every module
+        run: |
+          jq -r '.[]' <<<"$DIRS" | while read -r dir; do
+            .github/scripts/release-assets.sh "$dir" v0.0.0 "$RUNNER_TEMP/dist"
+          done
+          (cd "$RUNNER_TEMP/dist" && shasum -a 256 -c ./*.sha256)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom
+          path: ${{ runner.temp }}/dist/*.cdx.json
+          retention-days: 14
+
+  release-rehearsal:
+    name: release rehearsal
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache-dependency-path: "**/go.sum"
+      # What the Release workflow decides from a tag, on a repository made
+      # for the test.
+      - name: The checks of a release tag
+        run: .github/scripts/release-check_test.sh
+      # Every module as "go get" delivers it: from its own directory only,
+      # without a replace directive, with the other modules of the
+      # repository from a module proxy. Nothing is published.
+      - name: Every module builds as a released module
+        run: .github/scripts/release-rehearsal_test.sh

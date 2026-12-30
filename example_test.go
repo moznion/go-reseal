@@ -61,7 +61,14 @@ func Example() {
 		panic(err)
 	}
 
-	email, err := engine.For(reseal.Scope{ID: "account.email.v1", KeyName: "pii"})
+	// The Scope names the purpose and is bound to the record the value
+	// belongs to: a tenant and a user here.
+	purpose := reseal.Scope{ID: "account.email.v1", KeyName: "pii"}
+	scope, err := purpose.BoundTo("tenant-7", "user-42")
+	if err != nil {
+		panic(err)
+	}
+	email, err := engine.For(scope)
 	if err != nil {
 		panic(err)
 	}
@@ -75,19 +82,39 @@ func Example() {
 	}
 	fmt.Printf("%s\n", plaintext)
 
-	// Another Scope cannot read the value.
-	phone, _ := engine.For(reseal.Scope{ID: "account.phone.v1", KeyName: "pii"})
-	_, err = phone.Decrypt(ctx, ciphertext)
+	// Another purpose cannot read the value, and neither can another
+	// record of the same purpose.
+	phone := bound(reseal.Scope{ID: "account.phone.v1", KeyName: "pii"}, "tenant-7", "user-42")
+	_, err = engine.Decrypt(ctx, phone, ciphertext)
 	fmt.Println(errors.Is(err, reseal.ErrAuthenticationFailed))
+	other := bound(purpose, "tenant-7", "user-43")
+	_, err = engine.Decrypt(ctx, other, ciphertext)
+	fmt.Println(errors.Is(err, reseal.ErrAuthenticationFailed))
+
+	// A Scope without a record is refused unless StaticConfig.Unbound
+	// allows it.
+	_, err = engine.Encrypt(ctx, purpose, []byte("alice@example.com"))
+	fmt.Println(errors.Is(err, reseal.ErrInvalidScope))
 	// Output:
 	// alice@example.com
 	// true
+	// true
+	// true
+}
+
+// bound binds a purpose to one record, as Scope.BoundTo does.
+func bound(purpose reseal.Scope, record ...string) reseal.Scope {
+	scope, err := purpose.BoundTo(record...)
+	if err != nil {
+		panic(err)
+	}
+	return scope
 }
 
 // Switching the encryption key and retiring the old one.
 func Example_rotation() {
 	ctx := context.Background()
-	scope := reseal.Scope{ID: "account.email.v1", KeyName: "pii"}
+	scope := bound(reseal.Scope{ID: "account.email.v1", KeyName: "pii"}, "user-42")
 	keys := exampleKeys{"pii-key-001": {1}, "pii-key-002": {2}} // test-only keys
 	consume := exampleBudget(1000, "pii-key-001", "pii-key-002")
 	deadline := time.Now().Add(90 * 24 * time.Hour)
@@ -154,7 +181,7 @@ func Example_rotation() {
 // that the stored value survives, and do not write anything back.
 func Example_migrationFailure() {
 	ctx := context.Background()
-	scope := reseal.Scope{ID: "account.email.v1", KeyName: "pii"}
+	scope := bound(reseal.Scope{ID: "account.email.v1", KeyName: "pii"}, "user-42")
 	keys := exampleKeys{"pii-key-001": {1}, "pii-key-002": {2}} // test-only keys
 	deadline := time.Now().Add(90 * 24 * time.Hour)
 	old := reseal.KeyMetadata{KeyName: "pii", KeyID: "pii-key-001", Version: 1, CanEncrypt: true, CanDecrypt: true, ExpiresAt: deadline, MaxEncryptions: 1}
@@ -212,41 +239,66 @@ func Example_migrationFailure() {
 	// writes: 0, stored value still reads: alice@example.com
 }
 
-// A Scope.ID that contains the identifier of the record binds a stored
-// value to that record: copied to another record, it does not decrypt.
-func Example_recordBinding() {
+// Values that were stored under a Scope without a record are moved to a
+// bound one: with DecryptUnbound the Engine still reads them and seals
+// nothing new that way.
+func Example_bindingStoredValues() {
 	ctx := context.Background()
-	engine, err := reseal.NewStatic(reseal.StaticConfig{
-		Metadata: []reseal.KeyMetadata{{
-			KeyName: "pii", KeyID: "pii-key-001", Version: 1,
-			CanEncrypt: true, CanDecrypt: true,
-			ExpiresAt:      time.Now().Add(90 * 24 * time.Hour),
-			MaxEncryptions: 1_000_000_000,
-		}},
-		Keys:    exampleKeys{"pii-key-001": {1, 2, 3}}, // test-only key
-		Consume: exampleBudget(1000, "pii-key-001"),    // test-only budget
-	})
+	build := func(unbound reseal.UnboundScopes) *reseal.Engine {
+		engine, err := reseal.NewStatic(reseal.StaticConfig{
+			Metadata: []reseal.KeyMetadata{{
+				KeyName: "pii", KeyID: "pii-key-001", Version: 1,
+				CanEncrypt: true, CanDecrypt: true,
+				ExpiresAt:      time.Now().Add(90 * 24 * time.Hour),
+				MaxEncryptions: 1_000_000_000,
+			}},
+			Keys:    exampleKeys{"pii-key-001": {1, 2, 3}}, // test-only key
+			Consume: exampleBudget(1000, "pii-key-001"),    // test-only budget
+			Unbound: unbound,
+		})
+		if err != nil {
+			panic(err)
+		}
+		return engine
+	}
+	purpose := reseal.Scope{ID: "account.email.v1", KeyName: "pii"}
+
+	// A value from before: every record of the purpose shares its Scope.
+	old, err := build(reseal.AllowUnbound).Encrypt(ctx, purpose, []byte("alice@example.com"))
 	if err != nil {
 		panic(err)
-	}
-	emailOf := func(userID string) reseal.Scope {
-		return reseal.Scope{ID: "account.email.v1/" + userID, KeyName: "pii"}
 	}
 
-	stored, err := engine.Encrypt(ctx, emailOf("user-1"), []byte("alice@example.com"))
+	// The migration reads it under the old Scope and stores it under the
+	// Scope of its record.
+	engine := build(reseal.DecryptUnbound)
+	plaintext, err := engine.Decrypt(ctx, purpose, old)
 	if err != nil {
 		panic(err)
 	}
-	plaintext, err := engine.Decrypt(ctx, emailOf("user-1"), stored)
+	stored, err := engine.Encrypt(ctx, bound(purpose, "user-1"), plaintext)
+	if err != nil {
+		panic(err)
+	}
+	_, err = engine.Encrypt(ctx, purpose, plaintext)
+	fmt.Println("sealing without a record is refused:", errors.Is(err, reseal.ErrInvalidScope))
+
+	// Afterwards the default policy serves: the value reads for its
+	// record, and not when it is copied to another one.
+	engine = build(reseal.RefuseUnbound)
+	plaintext, err = engine.Decrypt(ctx, bound(purpose, "user-1"), stored)
 	if err != nil {
 		panic(err)
 	}
 	fmt.Printf("%s\n", plaintext)
-
-	_, err = engine.Decrypt(ctx, emailOf("user-2"), stored)
-	fmt.Println(errors.Is(err, reseal.ErrAuthenticationFailed))
+	_, err = engine.Decrypt(ctx, bound(purpose, "user-2"), stored)
+	fmt.Println("copied to another record:", errors.Is(err, reseal.ErrAuthenticationFailed))
+	_, err = engine.Decrypt(ctx, purpose, old)
+	fmt.Println("the old value without its migration:", errors.Is(err, reseal.ErrInvalidScope))
 
 	// Output:
+	// sealing without a record is refused: true
 	// alice@example.com
-	// true
+	// copied to another record: true
+	// the old value without its migration: true
 }

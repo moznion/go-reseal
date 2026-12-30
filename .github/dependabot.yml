@@ -1,0 +1,23 @@
+version: 2
+
+updates:
+  # Every module of the repository: the root, the modules under contrib and
+  # the test modules below them.
+  - package-ecosystem: gomod
+    directories:
+      - /
+      - /contrib/*
+      - /contrib/*/*
+    schedule:
+      interval: weekly
+    groups:
+      aws-sdk:
+        patterns:
+          - github.com/aws/*
+
+  # The actions of the workflows are pinned to commits; an update moves the
+  # commit and the version in the comment beside it.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

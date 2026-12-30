@@ -17,9 +17,19 @@
 // server, never to a replica: it refuses a server that reports read_only,
 // super_read_only or innodb_read_only with [ErrNotPrimary], and a writable
 // replica cannot be told from the source. A commit must be on disk before
-// the server acknowledges it (innodb_flush_log_at_trx_commit = 1 and
-// sync_binlog = 1): otherwise a crash loses allocations whose slots were
-// already handed out.
+// the server acknowledges it: otherwise a crash loses allocations whose
+// slots were already handed out. The Allocator refuses a server whose
+// innodb_flush_log_at_trx_commit is not 1, or whose binary log is on while
+// sync_binlog is not 1, with [ErrNotDurable]. It cannot see how the
+// replicas follow: with asynchronous replication, a fail-over to a replica
+// that is behind loses allocations all the same.
+//
+// The Allocator remembers the highest record it saw committed for each
+// real key. When the record shows less, after a restore or a fail-over
+// that lost commits, it grants nothing more for the key and reports
+// [ErrRecordWentBack]. This finds only what the running process saw: a
+// process that starts after the record went back, and slots another
+// process handed out, are not covered.
 //
 // A COMMIT that was sent does not end with the request's context: the
 // driver waits for the server's answer. Set a read timeout in the
@@ -37,20 +47,33 @@
 //
 // # One table for all writers
 //
-// The statements name the table without a database. Every connection of
-// every writer must therefore use the same default database: name it in the
-// connection settings (the DSN), so that it also holds after a reconnect.
-// Writers that use different databases draw on separate records, and the
-// same real key is then used beyond its limit.
+// Every connection of every writer must resolve encryption_key_usage to
+// the same table. Writers that use different tables draw on separate
+// records, and the same real key is then used beyond its limit.
+//
+// With the option [InDatabase] the statements of an Allocator, a KeyStore
+// or a WrappedKeyStore name their tables in one database: use the option
+// wherever the database is known when the program is written. Without it
+// the statements name the tables without a database, and every connection
+// must use the same default database: name it in the connection settings
+// (the DSN), so that it also holds after a reconnect.
+//
+// A temporary table of a session is found before the permanent table of
+// the same name, with or without a database in the name. Each call
+// therefore asks the server what the name resolves to on its connection,
+// and fails with [ErrUnusableTable] unless that is a permanent InnoDB
+// table.
 //
 // # Trust boundary
 //
 // The Allocator runs UPDATE on the table directly. The triggers of [Schema]
 // refuse the statements that would hand out slots a second time by mistake:
-// lowering allocated, changing the key ID of a row and deleting a row, also
-// with REPLACE. TRUNCATE fires no trigger: give no account the DROP
-// privilege on the table. The triggers do not stop an account that may drop
-// them, or that raises allocated to block a key. Run the Allocator only in a component
+// lowering allocated, changing the key ID or the limit of a row and
+// deleting a row, also with REPLACE. TRUNCATE fires no trigger: give no
+// account the DROP privilege on the table. The triggers do not stop an
+// account that may drop them, or that raises allocated to block a key.
+// [Allocator.CheckAccount] reports an account that holds the privileges to
+// do so; call it when the component starts. Run the Allocator only in a component
 // that is trusted with the usage record — the process that holds the keys, or
 // an allocation service — and give no other account write access to the
 // table. A pool of its own does not separate privileges; it only keeps a
@@ -147,6 +170,18 @@ var (
 	// no row, is disabled, has reached its limit, or is recorded with a
 	// limit other than the declared one.
 	ErrNotGranted = errors.New("reseal/mysql: no usage slot granted")
+	// ErrNotDurable reports that the server does not write every commit
+	// through to disk: innodb_flush_log_at_trx_commit is not 1, or the
+	// binary log is on and sync_binlog is not 1. Slots of a commit that a
+	// crash can lose must not be handed out.
+	ErrNotDurable = errors.New("reseal/mysql: commits are not durable")
+	// ErrRecordWentBack reports that the usage record of the key shows
+	// fewer allocated slots than this process saw committed: the database
+	// was restored to an older state or lost commits. Slots that were
+	// handed out would be handed out again, so the Allocator grants nothing
+	// for the key until the process ends. Stop encrypting with the key and
+	// switch to a new one.
+	ErrRecordWentBack = errors.New("reseal/mysql: the usage record went back")
 )
 
 const (
@@ -158,11 +193,14 @@ const (
 
 // lockRow locks the row of the key by its primary key and reads the record.
 // The grant is computed from what this statement read, and holds because
-// the lock is kept until the commit. The last column tells whether the
-// server that answers is read-only, as a replica is.
+// the lock is kept until the commit. The last columns tell whether the
+// server that answers is read-only, as a replica is, and whether it writes
+// every commit through to disk: the redo log at each commit, and the binary
+// log, which a crash recovery and the replicas follow, when it is on.
 const lockRow = `
 SELECT allocated, max_encryptions, enabled,
-       (@@global.read_only OR @@global.super_read_only OR @@global.innodb_read_only)
+       (@@global.read_only OR @@global.super_read_only OR @@global.innodb_read_only),
+       (@@global.innodb_flush_log_at_trx_commit = 1 AND (NOT @@global.log_bin OR @@global.sync_binlog = 1))
 FROM encryption_key_usage
 WHERE key_id = ?
 FOR UPDATE`
@@ -178,17 +216,25 @@ WHERE key_id = ? AND enabled = 1
 
 // Allocator records usage slots in MySQL. It is safe for concurrent use.
 type Allocator struct {
-	db *sql.DB
+	db              *sql.DB
+	opts            options
+	lockRow, record string
+	mark            watermark
 }
 
-// NewAllocator returns an Allocator that uses db. Every connection of db must
-// use the default database that holds the one table all writers share; see
+// NewAllocator returns an Allocator that uses db. Name the database that
+// holds the one table all writers share with [InDatabase]; without the
+// option every connection of db must use it as its default database. See
 // the package documentation.
-func NewAllocator(db *sql.DB) (*Allocator, error) {
+func NewAllocator(db *sql.DB, opts ...Option) (*Allocator, error) {
 	if db == nil {
 		return nil, fmt.Errorf("%w: db is nil", ErrInvalidArgument)
 	}
-	return &Allocator{db: db}, nil
+	o, err := apply(opts)
+	if err != nil {
+		return nil, err
+	}
+	return &Allocator{db: db, opts: o, lockRow: o.in(lockRow), record: o.in(record)}, nil
 }
 
 // Allocate records up to size more slots for keyID and returns the number
@@ -203,7 +249,12 @@ func NewAllocator(db *sql.DB) (*Allocator, error) {
 // then lost.
 //
 // It returns ErrNotGranted when the key is unknown, disabled or exhausted, or
-// when the limits differ, and [ErrNotPrimary] when the server is read-only.
+// when the limits differ, [ErrNotPrimary] when the server is read-only,
+// [ErrNotDurable] when the server does not write every commit through to
+// disk, [ErrUnusableTable] when the name of the table resolves to a
+// temporary table, a view or a table that is not InnoDB, and
+// [ErrRecordWentBack] when the record of the key shows fewer slots than
+// this Allocator saw committed, from then on for every call.
 // Other errors wrap the driver's error and can contain connection or SQL
 // details.
 func (a *Allocator) Allocate(ctx context.Context, keyID string, maxEncryptions, size uint64) (uint64, error) {
@@ -220,6 +271,9 @@ func (a *Allocator) Allocate(ctx context.Context, keyID string, maxEncryptions, 
 	// set on its way to the binary column.
 	id := []byte(keyID)
 
+	if a.mark.wentBack(keyID) {
+		return 0, ErrRecordWentBack
+	}
 	tx, err := a.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return 0, fmt.Errorf("reseal/mysql: begin: %w", err)
@@ -227,8 +281,12 @@ func (a *Allocator) Allocate(ctx context.Context, keyID string, maxEncryptions, 
 	// After a successful Commit this is a no-op.
 	defer func() { _ = tx.Rollback() }()
 
-	var allocated, limit, enabled, readOnly int64
-	switch err := tx.QueryRowContext(ctx, lockRow, id).Scan(&allocated, &limit, &enabled, &readOnly); {
+	// A temporary table of this session would be found before the record.
+	if err := a.opts.usable(ctx, tx, "encryption_key_usage"); err != nil {
+		return 0, err
+	}
+	var allocated, limit, enabled, readOnly, durable int64
+	switch err := tx.QueryRowContext(ctx, a.lockRow, id).Scan(&allocated, &limit, &enabled, &readOnly, &durable); {
 	case errors.Is(err, sql.ErrNoRows):
 		return 0, fmt.Errorf("%w: key is unknown", ErrNotGranted)
 	case err != nil:
@@ -239,6 +297,12 @@ func (a *Allocator) Allocate(ctx context.Context, keyID string, maxEncryptions, 
 	if readOnly != 0 {
 		return 0, ErrNotPrimary
 	}
+	if durable != 1 {
+		return 0, fmt.Errorf("%w: innodb_flush_log_at_trx_commit and sync_binlog must be 1", ErrNotDurable)
+	}
+	if a.mark.check(keyID, allocated) {
+		return 0, ErrRecordWentBack
+	}
 	if limit < 1 || limit > maxLimit || allocated < 0 || allocated > limit || (enabled != 0 && enabled != 1) {
 		return 0, errors.New("reseal/mysql: the usage record of the key is out of range")
 	}
@@ -247,7 +311,7 @@ func (a *Allocator) Allocate(ctx context.Context, keyID string, maxEncryptions, 
 	}
 	granted := min(size, uint64(limit-allocated))
 
-	res, err := tx.ExecContext(ctx, record, int64(granted), id, limit, int64(granted))
+	res, err := tx.ExecContext(ctx, a.record, int64(granted), id, limit, int64(granted))
 	if err != nil {
 		return 0, fmt.Errorf("reseal/mysql: record: %w", err)
 	}
@@ -260,5 +324,6 @@ func (a *Allocator) Allocate(ctx context.Context, keyID string, maxEncryptions, 
 	if err := tx.Commit(); err != nil {
 		return 0, fmt.Errorf("reseal/mysql: commit: %w", err)
 	}
+	a.mark.raise(keyID, allocated+int64(granted))
 	return granted, nil
 }
