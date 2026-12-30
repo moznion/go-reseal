@@ -2,8 +2,12 @@ package managed_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"math/rand/v2"
+	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -77,14 +81,37 @@ func TestConsumeIsLinearizable(t *testing.T) {
 type linStore struct {
 	mu       sync.Mutex
 	revision uint64
+	// stale makes Load answer with any Revision the store has had, as a
+	// replica that is behind does.
+	stale bool
 }
+
+// linPause lets other goroutines run for a while, so that calls change
+// the state in the middle of another call and not only between calls.
+func linPause() {
+	for range rand.IntN(4) {
+		runtime.Gosched()
+	}
+	if rand.IntN(4) == 0 {
+		time.Sleep(time.Duration(rand.IntN(60)) * time.Microsecond)
+	}
+}
+
+// linSlot is where the Consume of an Encrypt notes the instant it
+// returned.
+type linSlot struct{}
 
 func linWritable(revision uint64) bool { return revision%4 != 0 }
 
 func (s *linStore) Load(context.Context, []string) ([]managed.KeySetState, error) {
 	s.mu.Lock()
 	revision := s.revision
+	if s.stale {
+		revision = 1 + rand.Uint64N(revision)
+	}
 	s.mu.Unlock()
+	// The answer is on its way while the store moves on.
+	linPause()
 	rows := make([]reseal.KeyMetadata, 0, revision)
 	for v := uint64(1); v <= revision; v++ {
 		row := reseal.KeyMetadata{KeyName: "pii", KeyID: fmt.Sprintf("k%d", v), Version: uint32(v), CanDecrypt: true}
@@ -108,6 +135,16 @@ func (s *linStore) publish() {
 	s.revision++
 }
 
+// settle moves the store to a new Revision that allows encryption and
+// makes it answer with its current Revision from then on.
+func (s *linStore) settle() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.stale = false
+	for s.revision++; !linWritable(s.revision); s.revision++ {
+	}
+}
+
 // What the calls of TestEncryptAndRefreshAreLinearizable are given.
 type (
 	linPublish struct{}
@@ -123,13 +160,20 @@ type linState struct{ store, applied uint64 }
 //
 //   - a Refresh applies a Revision the store had between the start of the
 //     Refresh and the instant it takes effect, and never an older one than
-//     is applied;
+//     is applied, also when the store answers with an older one;
 //   - an Encrypt seals with the current generation of the applied
-//     Revision, and fails when that Revision allows no encryption.
+//     Revision or with nothing, and with nothing when that Revision allows
+//     no encryption.
 //
-// So no value is sealed with a generation older than one that a call which
-// had already returned sealed with or refreshed to, and none after a
-// Refresh that returned had applied a revocation.
+// An Encrypt counts from the instant its Consume returned, not from its
+// start: the slot is spent on the state that holds when the value is
+// sealed. The store and Consume both pause, so that the key set is
+// switched while a Refresh has its answer and while an Encrypt waits for
+// its slot.
+//
+// So no value is sealed with a generation older than one that a Refresh
+// had applied when the slot of the value was handed out, and none after
+// such a Refresh had applied a revocation.
 func TestEncryptAndRefreshAreLinearizable(t *testing.T) {
 	model := lincheck.Model{
 		Init: linState{1, 1},
@@ -146,7 +190,10 @@ func TestEncryptAndRefreshAreLinearizable(t *testing.T) {
 				return next
 			case linEncrypt:
 				generation := output.(uint32)
-				if (linWritable(s.applied) && generation == uint32(s.applied)) || (!linWritable(s.applied) && generation == 0) {
+				// A refusal seals nothing and is allowed in every state:
+				// an Encrypt whose state was replaced again and again
+				// while it waited gives up.
+				if generation == 0 || (linWritable(s.applied) && generation == uint32(s.applied)) {
 					return []any{s}
 				}
 			}
@@ -154,18 +201,27 @@ func TestEncryptAndRefreshAreLinearizable(t *testing.T) {
 		},
 	}
 	overlaps := 0
+	var sealedValues, refused atomic.Int64
 	for round := range 300 {
-		store := &linStore{revision: 1}
+		// Every second round the store answers like a replica that is
+		// behind: a Refresh then promises no Revision, only none below
+		// the applied one.
+		store := &linStore{revision: 1, stale: round%2 == 1}
 		clock := newClock()
+		var r lincheck.Recorder
 		e, err := managed.NewEngineWithClock(ctx, managed.EngineConfig{
+			NoMinRevisions: true, Unbound: reseal.AllowUnbound,
 			Store: store, Keys: mbtKeys{}, KeyNames: []string{"pii"},
-			Consume:       func(context.Context, reseal.UsageRequest) error { return nil },
+			Consume: func(ctx context.Context, _ reseal.UsageRequest) error {
+				linPause()
+				ctx.Value(linSlot{}).(*atomic.Int64).Store(r.Now())
+				return nil
+			},
 			LeaseDuration: lease, LoadTimeout: loadTimeout,
 		}, clock.Now)
 		if err != nil {
 			t.Fatal(err)
 		}
-		var r lincheck.Recorder
 		var wg sync.WaitGroup
 		run := func(calls int, call func() (any, any)) {
 			wg.Add(1)
@@ -186,34 +242,70 @@ func TestEncryptAndRefreshAreLinearizable(t *testing.T) {
 		for range 2 {
 			run(8, func() (any, any) {
 				from := store.current()
-				if err := e.Refresh(ctx); err != nil {
+				if store.stale {
+					from = 0
+				}
+				// An answer below the applied Revision confirms nothing,
+				// and Refresh says so with ErrStoreUnavailable. It has
+				// no other error, and none when the store is not behind.
+				if err := e.Refresh(ctx); err != nil && (!store.stale || !errors.Is(err, managed.ErrStoreUnavailable)) {
 					failed <- err
 				}
 				return linRefresh{from}, nil
 			})
 		}
 		for range 4 {
-			run(8, func() (any, any) {
-				ct, err := e.Encrypt(ctx, email, []byte("value"))
-				if err != nil {
-					return linEncrypt{}, uint32(0)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for range 8 {
+					var slot atomic.Int64
+					slot.Store(r.Now())
+					generation := uint32(0)
+					ct, err := e.Encrypt(context.WithValue(ctx, linSlot{}, &slot), email, []byte("value"))
+					if err == nil {
+						generation = generationOf(ct)
+						sealedValues.Add(1)
+					} else if refused.Add(1); !errors.Is(err, reseal.ErrKeyUnavailable) {
+						failed <- err
+					}
+					r.Add(lincheck.Op{Call: slot.Load(), Return: r.Now(), Input: linEncrypt{}, Output: generation})
 				}
-				return linEncrypt{}, generationOf(ct)
-			})
+			}()
 		}
 		wg.Wait()
 		close(failed)
 		for err := range failed {
-			t.Fatalf("round %d: Refresh: %v", round, err)
+			t.Fatalf("round %d: %v", round, err)
 		}
 		history := r.History()
 		overlaps += lincheck.Overlaps(history)
 		if ok, err := lincheck.Check(model, history); !ok || err != nil {
 			t.Fatalf("round %d: not linearizable (%v): %+v", round, err, history)
 		}
+		// The model allows every refusal, so an Engine that refuses
+		// every write from some point on would pass it. Once the store
+		// stands still on a Revision that allows encryption and answers
+		// with it, a Refresh confirms it and an Encrypt seals with its
+		// generation.
+		store.settle()
+		if err := e.Refresh(ctx); err != nil {
+			t.Fatalf("round %d: Refresh once the store stands still: %v", round, err)
+		}
+		var slot atomic.Int64
+		ct, err := e.Encrypt(context.WithValue(ctx, linSlot{}, &slot), email, []byte("value"))
+		if err != nil {
+			t.Fatalf("round %d: Encrypt once the store stands still: %v", round, err)
+		}
+		if got, want := generationOf(ct), uint32(store.current()); got != want {
+			t.Fatalf("round %d: sealed with the generation %d once the store stands still at %d", round, got, want)
+		}
 		_ = e.Close()
 	}
 	if overlaps == 0 {
 		t.Fatal("no two calls ran at the same time")
+	}
+	if sealedValues.Load() == 0 || refused.Load() == 0 {
+		t.Fatalf("%d values sealed, %d refused: one of the two was not tried", sealedValues.Load(), refused.Load())
 	}
 }
