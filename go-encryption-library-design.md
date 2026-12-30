@@ -265,7 +265,7 @@ CREATE TABLE encryption_key_versions (
 | Generation management | Appending mappings, switching, managing permissions and auditing. Destroying a key is a separate privilege |
 | Migration worker | Scanning the given columns and updating them conditionally. Changing the ledger is forbidden |
 
-The guarantees assume that the management store is neither tampered with nor rolled back. With SQLite, a process that can write to the file directly is inside that trust boundary. If arbitrary updates must be prevented, separate the OS privileges and go through another process. The privilege to fetch keys is separate from the privilege to read the database. Caches are separated by source and real key ID, and the permission is checked every time.
+The guarantees assume that the management store is neither tampered with nor rolled back. A process that can write to the management store directly is inside that trust boundary. The privilege to fetch keys is separate from the privilege to read the database. Caches are separated by source and real key ID, and the permission is checked every time.
 
 In a configuration where a key management service wraps the real keys, the user decides where the wrapped real keys (encrypted real keys) are stored. As one such place, each contrib module provides the table encryption_wrapped_keys and WrappedKeyStore. Its use is optional: any function that returns the encrypted real key for a real key ID can replace it with another store. The encrypted real key is the only copy of the real key, so this table guarantees the following.
 
@@ -323,9 +323,8 @@ The KeyMetadataStore inside managed returns the Revision, the current generation
 
 | Management store | How to fetch and what to note |
 |---|---|
-| PostgreSQL (first reference implementation) | Send a short SELECT to the primary. No permanently connected subscription session is needed |
-| MySQL | Use an autocommit SELECT on the Primary, independent of the business transactions. Do not reuse an earlier snapshot |
-| SQLite | Start a new read every time and close it promptly. If several instances with separate files use the same real key, manage the metadata in a shared store |
+| PostgreSQL (contrib/postgres) | Send a short SELECT to the primary |
+| Another database or service | The user implements KeyMetadataStore. Read from the authoritative store, not from a replica or an earlier snapshot, and only committed changes. The store increases the Revision with every change |
 
 This common contract brings no dependency on the business database into the Core.
 
@@ -345,32 +344,6 @@ The KeyStore of contrib/postgres reads, in one SELECT statement, the table of ke
 An administrator begins the transaction with an UPDATE that increases the Revision by 1 on the condition of the key set name and the expected Revision, and changes the generation rows only if one row was updated. To switch the current generation, the administrator first removes can_encrypt of the old generation in the same transaction.
 
 The role of the KeyStore receives only the SELECT permission on the two tables; only the role of the administrator receives write permission. The triggers prevent mistakes by administrators; they cannot prevent changes by the owner of the tables. After restoring the database to an old state, the administrator sets the Revision of each key set above the highest value the writers have seen.
-
-#### Management tables in MySQL
-
-The KeyStore of contrib/mysql reads the same two tables as PostgreSQL in one SELECT statement. The rules are the same as for the management tables in PostgreSQL; the following differs in how they are achieved.
-
-| Rule | How it is achieved |
-|---|---|
-| A collation does not make two key set names or real key IDs equal | Both are stored as VARBINARY(255). Names longer than 255 bytes are not supported |
-| A set has at most one current generation | A unique index on a generated column that holds the key set name only in rows whose can_encrypt is 1 |
-| The encryption expiry does not change with the time zone | It is stored in UTC as DATETIME(6) and read as microseconds since 1970 |
-| The response of a replica does not extend the lease | The SELECT statement returns read_only, super_read_only and innodb_read_only, and the KeyStore returns an error if any of them is enabled. Replicas are operated with read_only enabled |
-| An earlier snapshot is not reused | The SELECT statement returns autocommit of the connection, and the KeyStore returns an error if it is disabled |
-| Uncommitted changes are not read | The SELECT statement returns the isolation level of the connection, and the KeyStore returns an error unless it is READ COMMITTED, REPEATABLE READ or SERIALIZABLE |
-| The Revision does not go backwards | Triggers refuse an UPDATE to a smaller Revision and a DELETE of a key set. TRUNCATE fires no trigger, so the account of the administrator does not receive the DROP permission on the table of generations |
-
-#### Management tables in SQLite
-
-The KeyStore of contrib/sqlite reads the same two tables as PostgreSQL in one SELECT statement and ends the read before it returns. The tables are placed in a dedicated file, not in the business database. The rules are the same as for the management tables in PostgreSQL; the following differs in how they are achieved.
-
-| Rule | How it is achieved |
-|---|---|
-| The encryption expiry does not change with the time zone | It is stored as an integer of microseconds since 1970 (UTC) |
-| The rules do not depend on the settings of the administrator's connection | Foreign key checks and the delete triggers of a replacement can be disabled by settings of a connection. Therefore triggers that run before a row is written check that the parent key set exists and refuse the reinsertion of a key set, the assignment of another real key to a generation and a second current generation |
-| The type of a value does not change | The tables are defined as STRICT |
-| Uncommitted changes are not read | On the connection that reads the key sets, the KeyStore first executes a PRAGMA statement to read the read_uncommitted setting; if it is enabled, it returns an error without reading the key sets on that connection. In shared cache mode, a connection with this setting can read uncommitted changes of another connection in the same process |
-| A statement that conflicts with a row of another key set cannot be written | The tables are defined as WITHOUT ROWID. With a rowid, a statement with OR REPLACE could delete a row of another key set through a conflict of the rowid |
 
 #### Startup, periodic fetching and switching
 
@@ -401,33 +374,11 @@ After a new state is applied, the old state does not return even if the new real
 
 #### Loss of communication and what is guaranteed
 
-- 0 < poll_interval < lease_duration is mandatory. In the example, the interval is 30 seconds and the permission lasts at most 120 seconds. The deadline of a permission is measured with the monotonic clock from the start of the query to the authoritative store and does not exceed the expiry of the key itself or a shorter deadline given by the management source. A delayed response does not extend the permission. Confirm again after the time became unreliable or after a long suspend.
+- With automatic polling, 0 < poll_interval < lease_duration is mandatory. A poll_interval of 0 disables background polling: the application then calls Refresh itself, before the lease expires, to keep using the key set, and the next query happens only with that call. In the example, the interval is 30 seconds and the permission lasts at most 120 seconds. The deadline of a permission is measured with the monotonic clock from the start of the query to the authoritative store and does not exceed the expiry of the key itself or a shorter deadline given by the management source. A delayed response does not extend the permission. Confirm again after the time became unreliable or after a long suspend.
 - When a renewal fails, continue only within the last valid permission. New encryptions are refused from exactly the deadline on. A restart does not restore a permission. After a failed query, query again after waits that grow from 100 milliseconds to poll_interval. For example, if the last confirmation was at 12:00:00 and communication is lost immediately after it, the key cannot be used from 12:02:00 on.
 - During **an ordinary switch**, writes of the old generation may be mixed in until all writers have detected the change by polling. The switch is complete once the applied Revision of each writer and the completion of old operations are confirmed. For a writer that does not respond, confirm that it is stopped or isolated. A successful update of the management table alone does not retire the old key.
 - For **an emergency revocation**, disable the permission in the authoritative store and advance the Revision. Even in normal operation, detection is delayed until the next query. While communication is lost, the old key may be used for at most the rest of the lease. If writing must be blocked immediately, block the old path at the database and stop or check existing sessions and unfinished transactions. The lease does not control until when a ciphertext that was already created can be committed.
 - Monitor the time since the last confirmation, the applied Revision, the time a switch takes, the number of stops because of an expired deadline and the number of writers that have not converged. Do not record key material or the values to encrypt.
-
-#### Push notifications
-
-If a KeyNotifier is set as the Notifier of EngineConfig, the KeyStore is queried when a change of a key set is notified, without waiting for the next poll. The Notifier is optional and requires PollInterval.
-
-- A notification only makes the query of the KeyStore earlier; it is not used to apply a state or to extend a lease. The result of the query is handled by the same rules as the result of a periodic confirmation.
-- Periodic confirmation and the check of deadlines continue when notifications are duplicated, lost or stopped.
-- The query starts 50 to 100 milliseconds after a notification. Notifications that arrive in this time are combined into one query. The wait also spreads the queries of several processes that were notified at the same time.
-- A notification only makes a query earlier, never later. If a periodic confirmation planned before the notification comes first, the query starts at that time.
-- While queries fail, a notification does not make the next query earlier. The query starts after the wait that follows the failure. Continued notifications do not increase the queries to a management store that is failing.
-- A KeyNotifier notifies once whenever it starts a subscription, because changes before the start of the subscription are not notified.
-- When a subscription ends, a new one is started. The wait grows from 100 milliseconds to PollInterval and returns to 100 milliseconds after a subscription lasted at least PollInterval. Subscriptions that repeatedly break right after they start do not increase the queries through their initial notifications.
-- Close ends the subscription.
-
-Implementations that use PostgreSQL LISTEN / NOTIFY or Redis Pub/Sub are placed outside the core and managed.
-
-contrib/postgres provides the trigger that sends the notifications and the channel name, and the Notifier of the separate module contrib/postgres/pgxnotifier receives them with LISTEN of PostgreSQL. LISTEN needs a pgx/v5 connection, so the Notifier is in a separate module. contrib/postgres itself uses only database/sql and does not require pgx.
-
-- A statement-level trigger is added to the table of key sets. When a statement that adds or updates rows of key sets is committed, a notification is sent to the channel `reseal_key_sets`. A change of a generation increases the Revision of the key set, so it is notified as well. A change that is rolled back is not notified.
-- A notification has no payload. It contains neither key set names nor real key IDs.
-- The Notifier uses one dedicated connection per Engine. The connection goes to the primary. A standby refuses LISTEN.
-- If no notification arrives for 30 seconds, it is checked whether the connection responds. If it does not, the subscription ends and the Engine starts a new one.
 
 ### 6.6 AWS integration
 
@@ -514,6 +465,3 @@ Acceptance criteria for key synchronization and the lease
 - [AWS KMS GenerateDataKey](https://docs.aws.amazon.com/kms/latest/APIReference/API_GenerateDataKey.html) / [Encryption context](https://docs.aws.amazon.com/kms/latest/developerguide/encrypt_context.html): DEKs and the non-secret authenticated context
 
 - [OWASP Cryptographic Storage Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Cryptographic_Storage_Cheat_Sheet.html): key rotation and the handling of old data
-
-- PostgreSQL [LISTEN](https://www.postgresql.org/docs/current/sql-listen.html) / [NOTIFY](https://www.postgresql.org/docs/current/sql-notify.html), for later features: the order of the start of a subscription, a commit, a notification and a resynchronization
-
