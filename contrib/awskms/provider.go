@@ -41,16 +41,17 @@
 //
 // The period of a key counts from before the request to KMS. An answer
 // that arrives after the period is not used: Resolve fails, and the callers
-// that waited for the request ask again. A Provider without a cache has no
-// period, and uses every answer.
+// that waited for the request ask again. A Provider without a cache keeps
+// no key, and its period is Config.UseWithin, 10 seconds by default: it
+// refuses an answer that took longer in the same way.
 //
 // An encryption waits for its usage slot between resolving the key and
 // sealing. The Provider implements reseal.RevocableKeyProvider, so an
 // Engine asks it immediately before the seal whether the period of the key
 // has ended, and starts over with a new request to KMS when it has. The
 // time between that question and the seal, and the caller's write of the
-// value, are not bounded. Without a cache a key has no period: an
-// encryption that waits is sealed with the key from before the wait.
+// value, are not bounded. This holds without a cache too: an encryption
+// that waited longer than Config.UseWithin asks KMS again before it seals.
 //
 // # Keys in memory
 //
@@ -212,11 +213,11 @@ type Provider struct {
 	maxKeys int
 	after   func(time.Duration, func()) // runs a function later
 
-	mu       sync.Mutex
-	entries  map[string]*entry
-	purges   uint64 // how often Purge ran
-	forgets  uint64 // how often Forget ran
-	sweeping bool   // a sweep is scheduled
+	mu      sync.Mutex
+	entries map[string]*entry
+	purges  uint64    // how often Purge ran
+	forgets uint64    // how often Forget ran
+	sweepAt time.Time // the earliest scheduled sweep, zero without one
 }
 
 var _ reseal.KeyProvider = (*Provider)(nil)
@@ -578,24 +579,44 @@ func (p *Provider) sweep(now time.Time) {
 	}
 }
 
-// sweepLater schedules a sweep for the end of a cache period, so that a key
-// nobody asks for again does not stay in memory. The caller holds p.mu.
+// sweepLater schedules a sweep for the instant the first cache period of a
+// held key ends, so that a key nobody asks for again does not stay in memory
+// beyond its period. A period begins with the request to KMS, so the time
+// the answer took is not added to it. The caller holds p.mu.
 func (p *Provider) sweepLater() {
-	if p.sweeping {
+	now := p.now()
+	held := false
+	var wait time.Duration
+	for _, e := range p.entries {
+		if !e.hasKey {
+			continue
+		}
+		// The end that comes first on either clock, as in within.
+		left := min(e.until.Sub(now), e.untilWall.Sub(p.wall(now)))
+		if !held || left < wait {
+			held, wait = true, left
+		}
+	}
+	if !held {
 		return
 	}
-	p.sweeping = true
-	p.after(p.cache, func() {
+	wait = max(wait, 0)
+	at := now.Add(wait)
+	// A sweep that is scheduled for no later instant erases this key in
+	// time; an earlier end gets a sweep of its own.
+	if !p.sweepAt.IsZero() && !at.Before(p.sweepAt) {
+		return
+	}
+	p.sweepAt = at
+	p.after(wait, func() {
 		p.mu.Lock()
 		defer p.mu.Unlock()
-		p.sweeping = false
-		p.sweep(p.now())
-		for _, e := range p.entries {
-			if e.hasKey {
-				p.sweepLater()
-				return
-			}
+		now := p.now()
+		if !now.Before(p.sweepAt) {
+			p.sweepAt = time.Time{}
 		}
+		p.sweep(now)
+		p.sweepLater()
 	})
 }
 
