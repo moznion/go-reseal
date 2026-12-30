@@ -41,16 +41,17 @@
 //
 // The period of a key counts from before the request to KMS. An answer
 // that arrives after the period is not used: Resolve fails, and the callers
-// that waited for the request ask again. A Provider without a cache has no
-// period, and uses every answer.
+// that waited for the request ask again. A Provider without a cache keeps
+// no key, and its period is Config.UseWithin, 10 seconds by default: it
+// refuses an answer that took longer in the same way.
 //
 // An encryption waits for its usage slot between resolving the key and
 // sealing. The Provider implements reseal.RevocableKeyProvider, so an
 // Engine asks it immediately before the seal whether the period of the key
 // has ended, and starts over with a new request to KMS when it has. The
 // time between that question and the seal, and the caller's write of the
-// value, are not bounded. Without a cache a key has no period: an
-// encryption that waits is sealed with the key from before the wait.
+// value, are not bounded. This holds without a cache too: an encryption
+// that waited longer than Config.UseWithin asks KMS again before it seals.
 //
 // # Keys in memory
 //
