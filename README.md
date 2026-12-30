@@ -792,7 +792,12 @@ store the application must survive.
   replaced, no retired version is reused. `NewStatic` validates one ledger but
   cannot compare it with earlier deployments.
 - The same key material always has the same `KeyID`, also under another
-  `KeyName`.
+  `KeyName`, and every real key is 32 bytes from a cryptographic random
+  source. An Engine refuses to seal with a key that it sealed with under
+  another `KeyID`, and with another key than a `KeyID` sealed with
+  before (`ErrKeyUnavailable`). It compares fingerprints that it keeps in
+  memory only, so the check covers one Engine for as long as it lives, not
+  other processes or earlier runs.
 - `KeyProvider` returns the same key for the same ID and is safe for
   concurrent use, as is `Consume`. Nothing is encrypted under a key of 32
   zero bytes, which a provider returns when it reports no error for a key

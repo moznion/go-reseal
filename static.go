@@ -46,7 +46,17 @@ const (
 // The mapping (KeyName, Version) to KeyID is append-only. Never replace the
 // key behind a row or reuse a retired Version. The same key material must
 // always use the same KeyID, also under another KeyName, because KeyID is the
-// unit of the usage limit.
+// unit of the usage limit: under two KeyIDs one key would have two counts,
+// and would seal more values than either allows.
+//
+// An Engine checks this for the keys it seals with, for as long as it
+// lives: Encrypt and Reencrypt fail with ErrKeyUnavailable when the
+// KeyProvider returns a key that sealed under another KeyID before, or
+// another key than the KeyID sealed with before. The check does not reach
+// other Engines, other processes or earlier runs, so the rule stays the
+// operator's to keep. Generate every real key as 32 bytes from a
+// cryptographic random source, which makes two equal keys an error of the
+// configuration and not a matter of chance.
 type KeyMetadata struct {
 	// KeyName is the logical key set, 1 to 65535 bytes of valid UTF-8.
 	KeyName string
@@ -189,11 +199,13 @@ func (s *keySet) writable() (KeyMetadata, error) {
 // An Engine never changes after construction. To switch the encryption
 // generation, build a new Engine and new Ciphers from the new ledger.
 type Engine struct {
-	sets    map[string]*keySet
-	keys    KeyProvider
-	revoke  RevocableKeyProvider // keys, when it implements the interface
-	consume func(ctx context.Context, req UsageRequest) error
-	now     func() time.Time
+	sets   map[string]*keySet
+	keys   KeyProvider
+	revoke RevocableKeyProvider // keys, when it implements the interface
+	// identity holds which key each real key ID sealed with.
+	identity sealed.KeyRegistry
+	consume  func(ctx context.Context, req UsageRequest) error
+	now      func() time.Time
 }
 
 // NewStatic validates and copies the ledger of cfg and returns an Engine.

@@ -156,6 +156,8 @@ type Engine struct {
 	cfg  EngineConfig
 	now  func() time.Time
 	sets map[string]*keySet
+	// identity holds which key each real key ID sealed with.
+	identity sealed.KeyRegistry
 
 	// refreshing holds one token: the Refresh that has it runs, the others
 	// wait and can give up when their context ends.
@@ -1095,6 +1097,13 @@ func (e *Engine) aead(ctx context.Context, meta reseal.KeyMetadata, sealing bool
 	aead, err = build(byte(meta.Scheme), &key)
 	if err != nil {
 		return nil, nil, classified(err)
+	}
+	if sealing {
+		// One count of encryptions per real key ID is one count per
+		// key only while every ID has a key of its own.
+		if err := e.identity.Check(meta.KeyID, &key); err != nil {
+			return nil, nil, classified(err)
+		}
 	}
 	return aead, usable, nil
 }
