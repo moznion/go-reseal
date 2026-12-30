@@ -5,8 +5,10 @@
 # usage: spec/mbt-traces.sh <model> <directory> [number of traces] [seed]
 #        spec/mbt-traces.sh --pack <model> <directory> <file.json.gz>
 #
-# <model> is lease (spec/lease.qnt, for managed.Engine) or budget
-# (spec/budget.qnt, for managed.UsageBudget).
+# <model> is lease (spec/lease.qnt, for managed.Engine), budget
+# (spec/budget.qnt, for managed.UsageBudget), or joined or joined2
+# (spec/managed.qnt with one and with two key sets, for Engines with their
+# UsageBudgets).
 #
 # The first form writes <directory>/<model>_<n>.itf.json; replay them with
 #   RESEAL_MBT_DIR=<directory> go test -run 'FollowsThe.*Model' ./managed/
@@ -36,14 +38,18 @@ dir=$2
 count=${3:-200}
 seed=${4:-}
 step=step
+spec=$model
+steps=30
 case "$model" in
   lease) main=leaseMVP ;;
+  joined) spec=managed main=managedLarge step=walk steps=60 ;;
+  joined2) spec=managed main=managedTwoSetsLarge step=walk steps=60 ;;
   # walk takes the steps that are always possible less often than step.
   budget) main=budgetMVP step=walk ;;
   *) echo "unknown model: $model" >&2; exit 2 ;;
 esac
 mkdir -p "$dir"
 # shellcheck disable=SC2086
-$quint run "spec/$model.qnt" --main="$main" --step="$step" --mbt --max-steps=30 \
+$quint run "spec/$spec.qnt" --main="$main" --step="$step" --mbt --max-steps="$steps" \
   --max-samples="$count" --n-traces="$count" ${seed:+--seed="$seed"} \
   --out-itf="$dir/${model}_{seq}.itf.json"
