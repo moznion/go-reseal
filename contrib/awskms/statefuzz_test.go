@@ -17,10 +17,8 @@ import (
 // It checks that the Provider answers only with the key KMS has for the
 // real key ID; that an answer without a request to KMS falls into the
 // period of an earlier request for that key, which no Purge or Forget
-// ended; that a key is usable for a seal no longer than a period after
-// its request began, and never again once it was not; and that the memory
-// never holds more keys than MaxKeys, nor a key whose period ended once
-// a sweep ran or the keys were counted.
+// ended; and that the memory never holds more keys than MaxKeys, nor a key
+// whose period ended once a sweep ran or the keys were counted.
 func FuzzProviderStates(f *testing.F) {
 	f.Add([]byte{0, 0, 0, 0, 1, 11, 0, 0, 1, 1, 0, 0})             // the period ends between two requests
 	f.Add([]byte{0, 0, 0, 1, 0, 2, 0, 0, 6, 0})                    // a third key takes the place of another
@@ -40,26 +38,8 @@ func FuzzProviderStates(f *testing.F) {
 			rows[id] = w
 		}
 
-		type handed struct {
-			id     string
-			usable func() bool
-			asked  time.Time // when the Resolve that returned it began
-			over   bool
-		}
-		var keys []*handed
 		requested := map[string]time.Time{} // when the last request to KMS for the key began
 		check := func() {
-			now := x.clock.Now()
-			for _, k := range keys {
-				switch usable := k.usable(); {
-				case usable && k.over:
-					t.Fatalf("%s: usable again", k.id)
-				case usable && !now.Before(k.asked.Add(period)):
-					t.Fatalf("%s: usable at %v, asked for at %v", k.id, now, k.asked)
-				case !usable:
-					k.over = true
-				}
-			}
 			if n := x.p.ResidentKeys(); n > maxKeys {
 				t.Fatalf("%d keys in memory, at most %d allowed", n, maxKeys)
 			}
@@ -84,9 +64,9 @@ func FuzzProviderStates(f *testing.F) {
 			switch op {
 			case 0: // a key is asked for
 				asked, before := x.clock.Now(), x.kms.calls()
-				key, usable, err := x.p.ResolveRevocable(ctx, id)
+				key, err := x.p.Resolve(ctx, id)
 				if err != nil {
-					if !errors.Is(err, awskms.ErrUnavailable) || key != ([32]byte{}) || usable != nil {
+					if !errors.Is(err, awskms.ErrUnavailable) || key != ([32]byte{}) {
 						t.Fatalf("%s: %v", id, err)
 					}
 					break
@@ -99,26 +79,14 @@ func FuzzProviderStates(f *testing.F) {
 				} else if at, ok := requested[id]; !ok || !asked.Before(at.Add(period)) {
 					t.Fatalf("%s: answered at %v without a request to KMS; the last one began at %v (%v)", id, asked, at, ok)
 				}
-				// A key from memory has the period of its request.
-				keys = append(keys, &handed{id: id, usable: usable, asked: requested[id]})
 			case 1: // time passes
 				x.clock.add(time.Duration(arg) * 5 * time.Second)
 			case 2: // Purge
 				x.p.Purge()
 				clear(requested)
-				for _, k := range keys {
-					if k.usable() {
-						t.Fatalf("%s: usable after Purge", k.id)
-					}
-				}
 			case 3: // Forget
 				x.p.Forget(id)
 				delete(requested, id)
-				for _, k := range keys {
-					if k.id == id && k.usable() {
-						t.Fatalf("%s: usable after Forget", k.id)
-					}
-				}
 			case 4: // KMS fails, or works again
 				x.kms.set(func() {
 					x.kms.fail = nil

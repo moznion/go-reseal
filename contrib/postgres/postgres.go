@@ -12,9 +12,8 @@
 // Every connection of every process must resolve the names of the tables to
 // the ones the key administrator maintains.
 //
-// With the option [InSchema] the statements of a KeyStore, a
-// WrappedKeyStore or an IdentityStore name their tables in one schema. Such
-// a name does not depend on the search_path, and no temporary table stands
+// With the option [InSchema] the statements of a KeyStore or a
+// WrappedKeyStore name their tables in one schema. Such a name does not depend on the search_path, and no temporary table stands
 // in for it: use the option wherever the schema is known when the program
 // is written.
 //
@@ -29,7 +28,7 @@
 // Either way the KeyStore uses a table only when it is a permanent one: a
 // temporary table that the name resolves to, or an unlogged table, which a
 // crash empties, is answered like a table without rows. The WrappedKeyStore
-// and the IdentityStore fail with [ErrNotPermanent] for such a table.
+// fails with [ErrNotPermanent] for such a table.
 //
 // # Notifications
 //
@@ -87,27 +86,6 @@ package postgres
 
 import "errors"
 
-// Error classes of this package, for use with [errors.Is].
-var (
-	// ErrInvalidArgument reports a nil database, or a name or an ID the
-	// tables cannot hold.
-	ErrInvalidArgument = errors.New("reseal/postgres: invalid argument")
-	// ErrNotDurable reports that the server does not write commits through
-	// to disk (fsync is off), or that the transaction could not be made to
-	// wait for its commit: a commit that a crash can lose confirms nothing.
-	ErrNotDurable = errors.New("reseal/postgres: commits are not durable")
-)
-
-// prepare makes the commit of the transaction wait until it is on disk,
-// and on the synchronous standbys when the server has any, whatever
-// synchronous_commit the role, the database or the session sets: a stronger
-// setting is kept, a weaker one is replaced by on for this transaction. It
-// also reads whether the server writes through to disk at all and whether
-// it is in recovery.
-const prepare = `
-SELECT pg_catalog.set_config('synchronous_commit',
-           CASE WHEN pg_catalog.current_setting('synchronous_commit') IN ('on', 'remote_apply')
-                THEN pg_catalog.current_setting('synchronous_commit') ELSE 'on' END,
-           true),
-       pg_catalog.current_setting('fsync'),
-       pg_catalog.pg_is_in_recovery()`
+// ErrInvalidArgument reports a nil database, or a name or an ID the tables
+// cannot hold.
+var ErrInvalidArgument = errors.New("reseal/postgres: invalid argument")

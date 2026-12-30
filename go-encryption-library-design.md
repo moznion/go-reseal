@@ -130,7 +130,7 @@ type KeyProvider interface {
 
 - In a static configuration, the only row of a key set whose CanEncrypt is true is the current generation. Keys are resolved by KeyID; an arbitrary AEAD is not accepted. Keys always returns the same secret key for the same ID and an error when the key is missing. Keys must support concurrent calls.
 - Decryption uses the generation number, which is not verified yet, only as a hint for the lookup. It looks up the ledger by the pair of key set name and generation, checks CanDecrypt and uses only the corresponding KeyID. A value stays readable after the write expiry as long as CanDecrypt is set. When authentication fails, there is no fallback to another key or to plaintext.
-- The mapping (KeyName, Version) → KeyID is append-only. Replacing a key, reusing the number of a retired generation and wrapping around uint32 are forbidden. Plan a migration to a new format before the limit comes close. The same key material uses the same real key ID even under another name. Test the restoration with the old ledger, the IDs and the keys for restoration matched to each other.
+- The mapping (KeyName, Version) → KeyID is append-only. Replacing a key, reusing the number of a retired generation and wrapping around uint32 are forbidden. Plan a migration to a new format before the limit comes close. The same key material uses the same real key ID even under another name. Within its lifetime, an Engine refuses to encrypt with a KeyID that comes with another key than before, and with a key that was used under another KeyID. Between processes and across restarts, operators decrypt a stored value of the current generation before a process begins to write. Test the restoration with the old ledger, the IDs and the keys for restoration matched to each other.
 
 ### 4.1 Operating conditions of the static configuration
 
@@ -199,51 +199,47 @@ managed is an optional subpackage of the same Go module and shares the internal 
 
 ### 6.1 Rotation policy of a managed configuration
 
-**The expiry is strictly enforced; the number of uses and the number of generations kept in production are targets.** The number of cache entries, the generations that can be decrypted and the retention period for restoration are managed separately. Eviction from memory does not remove a decryption permission or the history of generations. The following example applies when dynamic synchronization is selected.
+**The expiry is strictly enforced; the number of generations kept in production is a target.** The number of cache entries, the generations that can be decrypted and the retention period for restoration are managed separately. Eviction from memory does not remove a decryption permission or the history of generations. The following example applies when dynamic synchronization is selected.
 
 #### When to switch keys
 
-**Policy:** An external management process monitors the age and the number of encryptions of each key set and starts a switch in time for whichever limit is reached first. An operator can also start it. target_generations is a target that determines the priority of migrations and does not block the distribution of a new key.
+**Policy:** An external management process monitors the age of the current real key of each key set and starts a switch in time for its expiry. An operator can also start it. target_generations is a target that determines the priority of migrations and does not block the distribution of a new key.
 
 ```yaml
 keys:
   pii:
     rotation:
       max_age: 90d
-      max_encryptions: 1000000000
       target_generations: 3
     synchronization:
       poll_interval: 30s
       lease_duration: 120s
 ```
 
-The synchronization defaults are 30 seconds for poll_interval and 120 seconds for lease_duration. The other numbers are operating examples. 90d is defined as 90 × 24 hours. The age, the count and the number of generations must be positive. A temporary excess of generations is no reason to stop the introduction of a safe new key. The configuration file holds only the policy; the current generation, the time the use began and the number of encryptions are persisted in the management system.
+The synchronization defaults are 30 seconds for poll_interval and 120 seconds for lease_duration. The other numbers are operating examples. 90d is defined as 90 × 24 hours. The age and the number of generations must be positive. A temporary excess of generations is no reason to stop the introduction of a safe new key. The configuration file holds only the policy; the current generation and the time the use began are persisted in the management system.
 
 | Trigger | Decision and action |
 |---|---|
 | Age | Counted from the UTC time at which the real key was first enabled for writing. A restart or a rollback does not change the starting point. New encryptions at or after the expiry are refused |
-| Number of uses | A number the administrator plans, added up over all processes and all columns that use the same real key. Neither the Core nor managed counts encryptions or refuses one because of it: the management process supplies the number. A configuration with a number above 2^32 is refused, and one without a number judges only the age |
 | Manual instruction | A planned migration brings the usual distribution and switching procedure forward. When a leak is suspected, order the revocation at once, isolate old writers if necessary (§6.5) and switch to a safe new key immediately. Old data is handled by the incident response procedure |
 
-The management process compares the shorter of the remaining time and "remaining planned encryptions ÷ expected peak encryptions per second" with the time needed for distribution, the necessary cleanup of old generations, verification and retries. It starts the preparation with a margin and monitors the expiry and the number of encryptions. A forecast only indicates when to start preparing. At 1,000 encryptions per second, for example, one billion is reached in about 11.6 days, so a 90-day cycle is too long.
+The management process compares the remaining time with the time needed for distribution, the necessary cleanup of old generations, verification and retries, and starts the preparation with a margin.
 
-RotationPolicy of managed takes as its configuration the maximum age, the maximum number of encryptions, the time needed to prepare a switch and the target number of generations. The management process asks for a decision and passes the time at which the real key was enabled for writing, the number of encryptions recorded so far, the expected maximum rate of encryption and the number of generations in production. There are three decisions, returned together with the reason, the deadline and the remaining planned encryptions.
+RotationPolicy of managed takes as its configuration the maximum age, the time needed to prepare a switch and the target number of generations. The management process asks for a decision and passes the time at which the real key was enabled for writing, the current time and the number of generations in production. There are three decisions, returned together with the deadline.
 
 | Decision | Condition |
 |---|---|
-| Stop writing | The expiry was reached, or the planned number of encryptions was reached or exceeded. The management process switches to the next generation at once |
-| Prepare a switch | The time left until the expiry, or until the planned number is reached at the maximum rate, is no longer than the time needed for the preparation |
+| Stop writing | The expiry was reached. Every Engine refuses new encryptions, and the management process switches to the next generation at once |
+| Prepare a switch | The time left until the expiry is no longer than the time needed for the preparation |
 | Continue | Neither of the above |
 
-What happens after "stop writing" depends on the reason. If the expiry was reached, every Engine refuses new encryptions. If the planned number was reached, the writers continue to encrypt until the switch reaches them.
-
-When the number of generations in production exceeds the target, the policy also reports, separately from the decision, that old generations need to be migrated. Records that cannot be true, such as an evaluation before the key was enabled, are an error. More encryptions than planned are not: the decision is then to stop writing.
+When the number of generations in production exceeds the target, the policy also reports, separately from the decision, that old generations need to be migrated. Records that cannot be true, such as an evaluation before the key was enabled, are an error.
 
 #### Who decides and who carries it out
 
 | Party | Contract |
 |---|---|
-| RotationPolicy of the operational extension | Takes the configuration and the operating state and returns the decision to continue, prepare a switch or stop writing, with the reason. Offers an API for decisions and support of generation switches that external processes can call |
+| RotationPolicy of the operational extension | Takes the configuration and the operating state and returns the decision to continue, prepare a switch or stop writing. Offers an API for decisions and support of generation switches that external processes can call |
 | External key management system and management jobs | Generate new keys, confirm the distribution to all readers, switch the current generation and audit. They switch atomically on the condition of the key set and the Revision before the change, and treat duplicate requests as idempotent |
 | Synchronization and Engine | Before encryption, check the expiry, the revocation state and the Key Lease (§6.5) of the generation that the synchronized current pointer refers to. An application never advances a generation on its own |
 | Dedicated batch | Performs the migration of §6.4 asynchronously to the usual switch of the write target. Monitors the remaining count, failures and retries |
@@ -442,7 +438,7 @@ contrib/postgres provides the trigger that sends the notifications and the chann
   |---|---|
   | An encrypted real key cannot be swapped into the place of another real key ID | The EncryptionContext contains the real key ID as reseal:key_id. KMS refuses a decryption with a real key ID other than the one at generation |
   | A real key wrapped with a KMS key that is not permitted is not used | The Decrypt request specifies the KMS key |
-  | Disabling a KMS key reaches all processes | The cache period counts from the time before the request to KMS is sent. A real key past the period is not used, and it is erased from memory if KMS refuses |
+  | Disabling a KMS key reaches all processes | The cache period counts from the time before the request to KMS is sent. The KeyProvider does not hand out a real key past the period, and it is erased from memory if KMS refuses. The period is judged when the key is handed to the Engine, not again before Seal |
   | Requests do not pile up while KMS fails | Simultaneous requests for the same real key ID are combined into one. For 1 second after a failure, a failure is returned without calling KMS |
   | The plaintext real key does not reach the administrator's machine | GenerateDataKeyWithoutPlaintext is used to generate a real key |
   | The content of an AWS error does not leave the module | A failure is returned as a single kind of error, and the cause is passed only to the destination the user configured |

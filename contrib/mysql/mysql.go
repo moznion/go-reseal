@@ -14,8 +14,8 @@
 // Every connection of every process must resolve the names of the tables to
 // the ones the key administrator maintains.
 //
-// With the option [InDatabase] the statements of a KeyStore, a
-// WrappedKeyStore or an IdentityStore name their tables in one database:
+// With the option [InDatabase] the statements of a KeyStore or a
+// WrappedKeyStore name their tables in one database:
 // use the option wherever the database is known when the program is
 // written. Without it the statements name the tables without a database,
 // and every connection must use the same default database: name it in the
@@ -81,17 +81,9 @@ package mysql
 
 import "errors"
 
-// Error classes of this package, for use with [errors.Is].
-var (
-	// ErrInvalidArgument reports a nil database, or a name or an ID the
-	// tables cannot hold.
-	ErrInvalidArgument = errors.New("reseal/mysql: invalid argument")
-	// ErrNotDurable reports that the server does not write every commit
-	// through to disk: innodb_flush_log_at_trx_commit is not 1, or the
-	// binary log is on and sync_binlog is not 1. A commit that a crash can
-	// lose confirms nothing.
-	ErrNotDurable = errors.New("reseal/mysql: commits are not durable")
-)
+// ErrInvalidArgument reports a nil database, or a name or an ID the tables
+// cannot hold.
+var ErrInvalidArgument = errors.New("reseal/mysql: invalid argument")
 
 // maxKeyID is the length of the columns for names and key IDs in bytes.
 const maxKeyID = 255

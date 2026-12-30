@@ -19,7 +19,7 @@ go get github.com/moznion/go-reseal
 |---|---|
 | `Scope` | What a value is for (`ID`) and which key set protects it (`KeyName`). Both are authenticated. |
 | `KeyMetadata` | One ledger row: generation `Version` of key set `KeyName` is the real key `KeyID`. |
-| `KeyProvider` | Returns the 32-byte key for a `KeyID`. A `RevocableKeyProvider` also tells the Engine, immediately before a seal, whether the key is still allowed. |
+| `KeyProvider` | Returns the 32-byte key for a `KeyID`. |
 | `Engine` | Built by `NewStatic` from the above. Never changes afterwards. |
 | `Cipher` | An `Engine` bound to one `Scope` by `Engine.For`. |
 
@@ -398,12 +398,12 @@ keys, err := awskms.NewProvider(awskms.Config{
   encryption context `reseal:key_id`, which appears in CloudTrail; pairs of
   your own can be added with `Context`.
 - Disabling the KMS key or removing `kms:Decrypt` stops every process
-  within the cache period. A process does not use a key beyond it. The
+  within the cache period. The Provider hands out no key beyond it. The
   period counts from before the request to KMS, and an answer that arrives
-  after it is not used. The Engine asks the Provider immediately before the
-  seal whether the period has ended, and starts over with a new request to
-  KMS when it has. For a Provider without a cache the period is
-  `UseWithin`.
+  after it is not used. For a Provider without a cache the period is
+  `UseWithin`. The Provider decides this when it hands the key to the
+  Engine. An encryption whose process or host is suspended between that and
+  its seal still seals with that key when it resumes.
 - A key leaves the Provider's memory when its cache period ends, also when
   nobody asks for it again. `MaxKeys` limits how many keys are held,
   `Forget` erases the key of a retired real key, and `Purge` all of
@@ -457,36 +457,24 @@ the key, distributes it and publishes the new generation through the store.
 ```go
 policy := managed.RotationPolicy{
 	MaxAge:            90 * 24 * time.Hour,
-	MaxEncryptions:    1_000_000_000,      // optional: how many the administrator plans
 	PrepareWithin:     7 * 24 * time.Hour, // what the switch takes
 	TargetGenerations: 3,
 }
-decision, err := policy.Evaluate(managed.RotationState{
-	ActivatedAt: activatedAt, // first enabled for writing; never moves
-	Allocated:   encryptions, // as the administrator counts them
-	PeakRate:    1000,        // encryptions per second, at peak
-	Generations: 4,
-	Now:         time.Now(),
-})
+// activatedAt: when the key was first enabled for writing; it never moves.
+// 4: the generations in production, the current one included.
+decision, err := policy.Evaluate(activatedAt, time.Now(), 4)
 ```
 
-- `RotationStop`: the deadline has come (`RotationAgeReached`) or the
-  planned number of encryptions is reached or exceeded
-  (`RotationUsageReached`); switch at once. From the deadline on every
-  Engine refuses to encrypt. The library does not count encryptions, so
-  writers go on after the planned number until the switch reaches them.
-- `RotationPrepare`: the deadline, or the planned number at `PeakRate`, is
-  within `PrepareWithin`. At 1000 per second a key of 10^9 lasts about
-  11.6 days, far less than 90 days.
+- `RotationStop`: the deadline has come, and every Engine refuses to
+  encrypt; switch at once.
+- `RotationPrepare`: the deadline is within `PrepareWithin`; bring the next
+  generation into use now.
 - `MigrationDue` reports more generations than the target. It asks for
   re-encryption of old values and never holds back a new generation.
 - `policy.Generation` returns the ledger row of a new generation with the
   policy's deadline.
-- A policy may leave `MaxEncryptions` 0. Then only the deadline is judged:
-  `Allocated` and `PeakRate` are not read, and no decision names the usage
-  as a reason.
-- A state that cannot be true, such as a real key enabled in the
-  future, is an error: treat the key as not usable until the records are
+- Records that cannot be true, such as a real key enabled in the
+  future, are an error: treat the key as not usable until the records are
   corrected.
 
 ## Wrapped real keys in the database
@@ -530,55 +518,6 @@ wrapped, err = store.Load(ctx, "pii-key-001")            // every process: the n
   and the values of its real key cannot be read again.
 - When a replacement does not unwrap, the earlier wrapped key is still in
   the table: insert it again as the next `wrapping` of its real key.
-
-## Identities of real keys
-
-A real key ID has one key, and a key has one real key ID. An Engine notices
-a `KeyProvider` that breaks this for the keys it sealed with itself. A
-`managed.KeyIdentityStore` in `EngineConfig.Identities` records the pairs
-for every process that shares it:
-
-```go
-identities, err := postgres.NewIdentityStore(db) // the table of postgres.IdentitySchema
-engine, err := managed.NewEngine(ctx, managed.EngineConfig{
-	// ...
-	Identities: identities,
-})
-```
-
-`contrib/postgres`, `contrib/mysql` and `contrib/sqlite` each provide an
-`IdentityStore` with its schema.
-
-- Before a real key ID seals for the first time in an Engine, the Engine
-  claims the pair of the ID and the key's fingerprint in the store. The
-  store records a pair once and never changes or deletes it. A claim that
-  contradicts the record, a store that fails and a store that does not
-  answer within `LoadTimeout` all end the call with `ErrKeyUnavailable`.
-  Decrypting does not ask the store.
-- An Engine remembers a pair the store confirmed and does not ask again,
-  so the stores of `contrib/postgres` and `contrib/mysql` confirm a pair
-  only after its commit, in a transaction of their own, on a server that
-  writes the commit through to disk. The PostgreSQL store makes its commit
-  wait for the disk whatever `synchronous_commit` the session sets and
-  refuses a server with `fsync` off; the MySQL store refuses a server on
-  which `innodb_flush_log_at_trx_commit` or `sync_binlog` is not 1, and
-  works with or without autocommit. Both refuse a replica. The SQLite
-  store sets `PRAGMA synchronous` to `EXTRA` and `PRAGMA fullfsync` on
-  its connection and refuses a file that keeps no journal on disk.
-- A failover to a server that was behind, or a restore, can still lose
-  pairs, and the next process that starts records them again with the key
-  it holds then. Before writers resume after either, compare the table
-  with the one the old primary had, or stop sealing with the real keys in
-  use.
-- The store holds fingerprints, never keys: HMAC-SHA-256 with the real key
-  as the HMAC key over a fixed label. Whoever reads the store learns which
-  real key IDs share a key, and can test a guess of a key against its
-  fingerprint. That does not help against a key of 32 random bytes; it
-  does against a key that was made from a password or another guessable
-  value. Give only the components that hold keys access to the table.
-- The check finds a key that reaches Engines under two IDs. It does not
-  find a key that is also used outside go-reseal, and it covers only the
-  processes that are configured with the same store.
 
 ## Stored format v1
 
@@ -738,10 +677,15 @@ store the application must survive.
   source. An Engine refuses to seal with a key that it sealed with under
   another `KeyID`, and with another key than a `KeyID` sealed with
   before (`ErrKeyUnavailable`). It compares fingerprints that it keeps in
-  memory, so the check alone covers one Engine for as long as it lives.
-  With `EngineConfig.Identities` a `managed.Engine` extends it to every
-  process that shares the store, and to earlier runs: see "Identities of
-  real keys" below.
+  memory, so the check covers one Engine for as long as it lives, and no
+  other process and no earlier run.
+- Before a process begins to write, it decrypts a stored value of the
+  current generation of each key set, once there is one. This finds a
+  `KeyID` that comes with another key than in the process that wrote the
+  value: `Decrypt` fails with `ErrAuthenticationFailed`. Otherwise the
+  generation would hold values of two keys, and those of the wrong key are
+  lost with it. The same key under a new `KeyID` is not found this way:
+  generate every key anew, and never copy one.
 - `KeyProvider` returns the same key for the same ID and is safe for
   concurrent use. Nothing is encrypted under a key of 32
   zero bytes, which a provider returns when it reports no error for a key
@@ -767,13 +711,13 @@ value is sealed only with the current generation of the applied Revision,
 within its lease and its deadline.
 `FuzzProviderStates` in `contrib/awskms` drives a Provider through
 requests, time, `Purge`, `Forget`, a failing KMS and withdrawn keys, and
-checks that no key is answered or usable after its cache period.
+checks that no key is answered after its cache period.
 
 `internal/mutate` checks the tests themselves: `mutations.json` lists bugs
 that each break one promise of the library, such as a value that is not
 authenticated or a check that is skipped. `.github/workflows/mutation.yml`
-seeds them one at a time, for the core and for each `contrib` module with
-its database. A bug counts as found when a test fails on it. The run fails
+seeds them one at a time, for the core and `managed`, for `contrib/awskms`
+and for the stores of `contrib/postgres` on a PostgreSQL. A bug counts as found when a test fails on it. The run fails
 when the tests pass with a bug in place, when the text of a bug is no longer
 in the source, when the changed source does not compile, when `go test`
 fails without a failing test, or when the tests a bug selects do not pass on
@@ -804,13 +748,11 @@ simulation covers a larger one. Variants that drop one rule each must
 violate a property.
 
 Further sizes of the same model add what the environment may do, one
-assumption at a time: two key sets that share the real keys; real keys that
-the provider allows for a period and the administrator withdraws; and a
-wall clock that is set back. They check in addition that nothing is sealed
-with a real key a period or more after it was withdrawn, and that a lease
-ends although the wall clock went back. The model does not contain the
-encryption deadline, a store whose Revisions go back, or late answers of
-the provider; `spec/keyperiod.qnt` covers the last.
+assumption at a time: two key sets that share the real keys, and a wall
+clock that is set back. They check in addition that a lease ends although
+the wall clock went back. The model does not contain the encryption
+deadline, a store whose Revisions go back, or the time for which a provider
+gives out a key; `spec/keyperiod.qnt` covers the last.
 
 The code is tested against the lease model and the joined model (model-based
 testing). Quint writes runs of a model as traces; a test makes the code take
@@ -821,8 +763,8 @@ compares what the code holds with the state of the model after every step.
 model, with one and with two key sets, on two Engines: it holds a writer
 where the model's writer can be interrupted, while it resolves its key and
 between the key and the seal, and checks in addition that `Encrypt` refuses
-where the model's process may not begin to write. The sizes of the joined
-model with a key period and a wall clock that is set back are not replayed.
+where the model's process may not begin to write. The size of the joined
+model with a wall clock that is set back is not replayed.
 `go test` replays the traces in `managed/testdata/mbt`; CI writes new ones
 on every run. To write and replay your own:
 
@@ -850,11 +792,12 @@ between the first check of the deadline, the wait for the key, the last
 check and the seal, with several writers. It checks that nothing is sealed
 at or after the deadline.
 
-`spec/keyperiod.qnt` models a real key that a key management service
-allows for a period, as a `reseal.RevocableKeyProvider` gives it out:
-requests, late answers, a writer that is held up and the withdrawal of the
-key. It checks that nothing is sealed a period or more after the key was
-withdrawn; a variant without the check before the seal must violate that.
+`spec/keyperiod.qnt` models a provider that gives out a real key for a
+period after a key management service allowed it, as `contrib/awskms` does:
+requests, answers that arrive late, the key in memory and its withdrawal.
+It checks that the key is not given out a period or more after it was
+withdrawn; a variant that uses late answers, and one whose period counts
+from the answer, must violate that.
 
 `testdata/v1_vectors.json` holds ciphertexts produced independently of this
 implementation (`testdata/gen_vectors.rb`). From the first release on they

@@ -41,6 +41,7 @@ type fakeKMS struct {
 	generates int
 	inputs    []*kms.DecryptInput
 	fail      error
+	failFrom  int              // when set, Decrypt fails from this request on
 	failKey   map[string]error // failures of single KMS keys
 	plaintext []byte           // when set, Decrypt returns it
 	entered   chan struct{}    // when set, Decrypt announces itself here
@@ -79,7 +80,7 @@ func (f *fakeKMS) Decrypt(ctx context.Context, in *kms.DecryptInput, _ ...func(*
 	f.mu.Lock()
 	f.decrypts++
 	f.inputs = append(f.inputs, in)
-	entered, release := f.entered, f.release
+	entered, release, n := f.entered, f.release, f.decrypts
 	f.mu.Unlock()
 	if entered != nil {
 		entered <- struct{}{}
@@ -95,6 +96,9 @@ func (f *fakeKMS) Decrypt(ctx context.Context, in *kms.DecryptInput, _ ...func(*
 	defer f.mu.Unlock()
 	if f.fail != nil {
 		return nil, f.fail
+	}
+	if f.failFrom != 0 && n >= f.failFrom {
+		return nil, errors.New("DisabledException: " + detail)
 	}
 	if err := f.failKey[aws.ToString(in.KeyId)]; err != nil {
 		return nil, err
@@ -944,8 +948,8 @@ func TestPanicDoesNotBlockTheKey(t *testing.T) {
 	}
 }
 
-// A key that was asked for before a purge reaches its callers but is not
-// kept: the next caller asks KMS again.
+// A key that was asked for before a purge is not used: its caller asks KMS
+// again, and that key is kept.
 func TestPurgeCoversARequestInFlight(t *testing.T) {
 	x := newFixture(t, nil, "k1", "k2")
 	ctx := context.Background()
@@ -962,16 +966,21 @@ func TestPurgeCoversARequestInFlight(t *testing.T) {
 		done <- err
 	}()
 	<-x.kms.entered
+	before := x.kms.calls()
 	x.p.Purge()
 	close(x.kms.release)
+	select {
+	case <-x.kms.entered: // the second request for k1
+	case err := <-done:
+		t.Fatalf("the caller of the purged request made no other one: %v", err)
+	}
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	if n := x.p.HeldKeys(); n != 0 {
-		t.Fatalf("%d keys in memory after the purge", n)
+	if n := x.p.HeldKeys(); n != 1 {
+		t.Fatalf("%d keys in memory after the second request", n)
 	}
 	x.kms.set(func() { x.kms.entered, x.kms.release = nil, nil })
-	before := x.kms.calls()
 	for _, id := range []string{"k1", "k2"} {
 		if _, err := x.p.Resolve(ctx, id); err != nil {
 			t.Fatal(err)
@@ -1012,7 +1021,9 @@ func TestPurgeEndsTheFailureHold(t *testing.T) {
 
 // A Resolve that begins after a purge does not take the result of a request
 // from before it, key or failure: it waits until that request is over and
-// asks KMS itself. What it obtains stays in the cache.
+// takes the one of a request after the purge, its own or that of the caller
+// from before, whose key was not used. What KMS answers then stays in the
+// cache.
 func TestCallerAfterPurgeAsksAgain(t *testing.T) {
 	for name, fail := range map[string]bool{"key": false, "failure": true} {
 		x := newFixture(t, nil, "k1")
@@ -1036,14 +1047,21 @@ func TestCallerAfterPurgeAsksAgain(t *testing.T) {
 		go resolve(waitSpy{context.Background(), waiting}, after)
 		<-waiting
 		close(x.kms.release)
-		if err := <-before; fail != errors.Is(err, awskms.ErrUnavailable) || (!fail && err != nil) {
-			t.Fatalf("%s: the request from before the purge: %v", name, err)
+		if fail {
+			if err := <-before; !errors.Is(err, awskms.ErrUnavailable) {
+				t.Fatalf("%s: the request from before the purge: %v", name, err)
+			}
 		}
 		x.kms.set(func() { x.kms.fail = nil })
 		select {
 		case <-x.kms.entered:
 		case err := <-after:
-			t.Fatalf("%s: the caller after the purge got %v without a request of its own", name, err)
+			t.Fatalf("%s: the caller after the purge got %v without another request", name, err)
+		}
+		if !fail {
+			if err := <-before; err != nil {
+				t.Fatalf("%s: the caller from before the purge: %v", name, err)
+			}
 		}
 		if err := <-after; err != nil {
 			t.Fatalf("%s: the caller after the purge: %v", name, err)

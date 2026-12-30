@@ -42,9 +42,6 @@ func TestInSchema(t *testing.T) {
 		if _, err := postgres.NewWrappedKeyStore(db, postgres.InSchema(schema)); !errors.Is(err, postgres.ErrInvalidArgument) {
 			t.Errorf("WrappedKeyStore, %s: %v", name, err)
 		}
-		if _, err := postgres.NewIdentityStore(db, postgres.InSchema(schema)); !errors.Is(err, postgres.ErrInvalidArgument) {
-			t.Errorf("IdentityStore, %s: %v", name, err)
-		}
 		_ = db.Close()
 	}
 	statement := func(opts ...postgres.Option) string {
