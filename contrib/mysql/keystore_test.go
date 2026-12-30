@@ -554,6 +554,7 @@ func TestRandomAdministration(t *testing.T) {
 func acceptedByEngine(t *testing.T, s *mysql.KeyStore) bool {
 	t.Helper()
 	e, err := managed.NewEngine(context.Background(), managed.EngineConfig{
+		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
 		Store: s, Keys: noKeys{}, KeyNames: []string{"pii"},
 		Consume:       func(context.Context, reseal.UsageRequest) error { return errors.New("unused") },
 		LeaseDuration: time.Hour, LoadTimeout: time.Minute,
@@ -672,6 +673,7 @@ type fakeDB struct {
 	queries           atomic.Int64
 	begins, rollbacks atomic.Int64
 	last              atomic.Value // the last query's text and arguments
+	ddl               string       // what SHOW CREATE TABLE answers; empty for a permanent InnoDB table
 }
 
 type query struct {
@@ -707,6 +709,9 @@ func (t fakeTx) Rollback() error {
 	return nil
 }
 func (c *fakeConn) QueryContext(_ context.Context, text string, args []driver.NamedValue) (driver.Rows, error) {
+	if rows, ok := describe(text, c.db.ddl); ok {
+		return rows, nil
+	}
 	c.db.queries.Add(1)
 	q := query{text: text}
 	for _, a := range args {
