@@ -1,6 +1,7 @@
 package managed
 
 import (
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -56,6 +57,41 @@ func TestLeaseEndsOnBothClocks(t *testing.T) {
 		}
 		if got := set.fresh(now); got != tc.fresh {
 			t.Errorf("%s: fresh is %v, want %v", name, got, tc.fresh)
+		}
+	}
+}
+
+// A policy judges wall-clock instants, as the ledger stores them: the same
+// times give the same answer with and without their monotonic readings, also
+// after the wall clock was set back.
+func TestRotationJudgesTheWallClock(t *testing.T) {
+	p := RotationPolicy{MaxAge: 90 * time.Hour, PrepareWithin: 7 * time.Hour, TargetGenerations: 1}
+	activated := time.Now()
+	if _, ok := shiftMonotonic(activated, time.Second); !ok {
+		t.Skip("time.Time has another layout: the clocks cannot be moved apart")
+	}
+	for name, tc := range map[string]struct {
+		wall, monotonic time.Duration // since the activation
+		want            RotationAction
+		invalid         bool
+	}{
+		"set back before the activation":    {-time.Hour, time.Hour, 0, true},
+		"the monotonic clock is behind":     {time.Hour, -time.Hour, RotationContinue, false},
+		"only the wall clock is near":       {83 * time.Hour, time.Hour, RotationPrepare, false},
+		"only the monotonic clock is past":  {time.Hour, 90 * time.Hour, RotationContinue, false},
+		"only the wall clock is at the end": {90 * time.Hour, time.Hour, RotationStop, false},
+	} {
+		now, ok := shiftMonotonic(activated.Add(tc.wall), tc.monotonic-tc.wall)
+		if !ok {
+			t.Fatalf("%s: the clocks could not be moved apart", name)
+		}
+		d, err := p.Evaluate(activated, now, 1)
+		stored, storedErr := p.Evaluate(activated.Round(0), now.Round(0), 1)
+		if d != stored || (err == nil) != (storedErr == nil) {
+			t.Errorf("%s: %+v, %v; from storage %+v, %v", name, d, err, stored, storedErr)
+		}
+		if tc.invalid != errors.Is(err, ErrInvalidState) || d.Action != tc.want {
+			t.Errorf("%s: %+v, %v", name, d, err)
 		}
 	}
 }

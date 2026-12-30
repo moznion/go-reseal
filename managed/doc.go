@@ -27,9 +27,9 @@
 // # Rotation policy
 //
 // [RotationPolicy] judges when the current real key of a key set needs a
-// successor: it is used up at its deadline, and the next generation is due
-// when the deadline is closer than the time the switch takes. The
-// administrator's job evaluates the policy with its own records and
+// successor. The key is used up at its deadline, and preparation of the next
+// generation is due when the time remaining until the deadline is at most
+// PrepareWithin, the time the switch takes. The administrator's job evaluates the policy with its own records and
 // publishes the next generation through the store. The policy never switches
 // or stops anything itself: an Engine refuses to encrypt from the deadline
 // of a generation on, whatever the policy says.

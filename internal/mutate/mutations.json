@@ -524,5 +524,12 @@
     "file": "managed/rotation.go",
     "old": "\tcase left <= p.PrepareWithin:",
     "new": "\tcase left < p.PrepareWithin:"
+  },
+  {
+    "name": "rotation: the monotonic clock decides whether the records are valid",
+    "module": ".",
+    "file": "managed/rotation.go",
+    "old": "\tactivatedAt, now = activatedAt.Round(0), now.Round(0)\n",
+    "new": "\t_ = now.Round(0)\n"
   }
 ]
