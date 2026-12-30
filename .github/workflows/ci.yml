@@ -21,8 +21,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 1.24 is the minimum version declared in go.mod.
-        go: ["1.24.x", "stable"]
+        # 1.24 is the minimum version declared in go.mod; oldstable and
+        # stable are the releases of Go that receive security fixes.
+        go: ["1.24.x", "oldstable", "stable"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -62,7 +63,8 @@ jobs:
     timeout-minutes: 10
     services:
       postgres:
-        image: postgres:16
+        # postgres:16, pinned to its content.
+        image: postgres@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084
         env:
           POSTGRES_PASSWORD: test
         ports:
@@ -134,7 +136,8 @@ jobs:
     timeout-minutes: 10
     services:
       mysql:
-        image: mysql:8.4
+        # mysql:8.4, pinned to its content.
+        image: mysql@sha256:40cbe63f35f4ebcf8261d4bf3eceabce8a7d0043fef38b36315206a0c91a60ea
         env:
           MYSQL_ROOT_PASSWORD: test
         ports:

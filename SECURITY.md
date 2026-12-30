@@ -44,6 +44,42 @@ controls the key ledger, the database or the key management service
 controls the keys; a process that keeps running with a wall clock that was
 set back does not see deadlines.
 
+## Dependencies
+
+Every module of this repository is checked with `govulncheck`, on each of
+the two Go releases that receive security fixes, when the code changes and
+once a day. A pull request that adds a dependency with a known
+vulnerability fails. Dependabot proposes updates of the modules and of the
+actions of the workflows, which are pinned to commits.
+
+The standard library provides the cryptography of reseal. Build with a Go
+release that receives security fixes, at its latest patch release.
+
+## Releases
+
+A release is published by the `Release` workflow from a tag on `main`:
+`v1.2.3` for the root module, `contrib/awskms/v1.2.3` for the module in
+`contrib/awskms`. It holds
+
+- the source of the module (`.tar.gz`),
+- its SBOM in CycloneDX format (`.cdx.json`), which lists the modules it
+  depends on and the standard library,
+- the SHA-256 sums of both (`.sha256`).
+
+The source and the SBOM carry an attestation: a statement, signed through
+Sigstore with the identity of the workflow, of the commit and the workflow
+run that produced them (SLSA provenance). A second attestation binds the
+SBOM to the source archive. Verify a downloaded file with the GitHub CLI:
+
+```sh
+gh attestation verify go-reseal-v1.2.3.tar.gz --repo moznion/go-reseal
+gh attestation verify go-reseal-v1.2.3.tar.gz --repo moznion/go-reseal \
+  --predicate-type https://cyclonedx.org/bom
+```
+
+The `go` command does not use these files. It verifies a module it
+downloads against the Go checksum database.
+
 ## Review status
 
 The library has not been reviewed by independent cryptographers.
