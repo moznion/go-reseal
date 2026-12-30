@@ -1698,3 +1698,42 @@ func TestAnotherSchemeResolvesNoKey(t *testing.T) {
 		t.Fatalf("partial result, or %d keys resolved", provider.calls.Load())
 	}
 }
+
+// closingContext closes an Engine from inside its n-th call of Err: a Close
+// that arrives at exactly that point of an operation.
+type closingContext struct {
+	context.Context
+	calls, at int
+	fired     bool
+	close     func()
+}
+
+func (c *closingContext) Err() error {
+	c.calls++
+	if c.calls == c.at {
+		c.fired = true
+		c.close()
+	}
+	return c.Context.Err()
+}
+
+// Whatever the point at which Close arrives during an Encrypt, nothing is
+// sealed afterwards: the last check runs under the lock that orders sealing,
+// after the last point where the call can be interrupted.
+func TestNothingIsSealedAfterClose(t *testing.T) {
+	for at := 1; ; at++ {
+		f := newEngine(t, newStore(piiV1()), "pii")
+		c := &closingContext{Context: ctx, at: at, close: func() { _ = f.e.Close() }}
+		out, err := f.e.Encrypt(c, email, []byte("v"))
+		if !c.fired {
+			// The call ended before its at-th check: every point was tried.
+			if err != nil || at == 1 {
+				t.Fatalf("no check of the context was reached: %v", err)
+			}
+			return
+		}
+		if out != nil || !errors.Is(err, managed.ErrClosed) {
+			t.Fatalf("Close at check %d of the context: got %x, %v, want ErrClosed", at, out, err)
+		}
+	}
+}
