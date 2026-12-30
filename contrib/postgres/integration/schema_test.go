@@ -36,7 +36,7 @@ func TestTablesAreNamedInTheirSchema(t *testing.T) {
 	exec(t, db, "CREATE SCHEMA "+quoted)
 	t.Cleanup(func() { _, _ = db.Exec("DROP SCHEMA " + quoted + " CASCADE") })
 	exec(t, db, "SET search_path = "+quoted)
-	for _, ddl := range []string{postgres.KeySetSchema, postgres.WrappedKeySchema, postgres.IdentitySchema} {
+	for _, ddl := range []string{postgres.KeySetSchema, postgres.WrappedKeySchema} {
 		exec(t, db, ddl)
 	}
 	exec(t, db, addSet, "pii")

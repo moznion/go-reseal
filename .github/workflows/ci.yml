@@ -358,23 +358,25 @@ jobs:
         run: |
           spec/expect-violation.sh sealMVP neverSeals '_?seals(:| =) 1'
           spec/expect-violation.sh sealWithoutRecheck noLateSeal 'lateSeals(:| =) 1'
-      # spec/keyperiod.qnt models the time for which a key of a
-      # reseal.RevocableKeyProvider is used. TLC explores every reachable
-      # state. noSealAfterWithdrawal is no property of the system; its
-      # violation shows that the model seals within the period.
+      # spec/keyperiod.qnt models the time for which a provider gives out a
+      # key that a key management service allowed. TLC explores every
+      # reachable state. notGivenAfterWithdrawal is no property of the
+      # system; its violation shows that the key is given out within the
+      # period.
       - name: Typecheck the key period model
         run: $QUINT typecheck spec/keyperiod.qnt
       - name: Simulate the key period model
         run: $QUINT run spec/keyperiod.qnt --main=keyperiodMVP --invariant=safety --max-steps=40 --max-samples=20000
       - name: Verify the key period model
         run: $QUINT verify spec/keyperiod.qnt --main=keyperiodMVP --invariant=safety --backend=tlc
-      - name: The key period model seals within the period, and after it without the last check
+      - name: The key period model gives out a key within the period, and its variants after it
         env:
           SPEC: spec/keyperiod.qnt
           BACKEND: tlc
         run: |
-          spec/expect-violation.sh keyperiodMVP noSealAfterWithdrawal '_seals = 1'
-          spec/expect-violation.sh keyperiodWithoutRecheck noSealAfterThePeriod '_lateSeals = 1'
+          spec/expect-violation.sh keyperiodMVP notGivenAfterWithdrawal 'givenAfter = 1'
+          spec/expect-violation.sh keyperiodLateAnswer notGivenAfterThePeriod 'givenLate = 1'
+          spec/expect-violation.sh keyperiodFromAnswer notGivenAfterThePeriod 'givenLate = 1'
       # spec/lease.qnt models the managed Engine: refresh, lease and writer.
       - name: Typecheck the lease model
         run: $QUINT typecheck spec/lease.qnt
@@ -480,15 +482,11 @@ jobs:
       - name: Set the Quint command
         run: echo "QUINT=npx --yes @informalsystems/quint@${QUINT_VERSION}" >> "$GITHUB_ENV"
       # The same model with what the environment may do beyond that, one
-      # assumption at a time: two key sets that share the real keys, real
-      # keys with a period that can be withdrawn, and a wall clock that is
-      # set back. TLC explores
-      # every reachable state of each; the simulations cover larger sizes
-      # and all of it at once.
+      # assumption at a time: two key sets that share the real keys, and a
+      # wall clock that is set back. TLC explores every reachable state of
+      # each; the simulations cover larger sizes and all of it at once.
       - name: Verify the joined model with two key sets
         run: $QUINT verify spec/managed.qnt --main=managedTwoSets --invariant=safety --backend=tlc
-      - name: Verify the joined model with a key period
-        run: $QUINT verify spec/managed.qnt --main=managedKeyPeriod --invariant=safety --backend=tlc
       - name: Verify the joined model with a wall clock that is set back
         run: $QUINT verify spec/managed.qnt --main=managedClock --invariant=safety --backend=tlc
       - name: Simulate the joined model with two key sets and two processes
@@ -503,5 +501,4 @@ jobs:
           BACKEND: tlc
         run: |
           spec/expect-violation.sh managedTwoSets neverSealsInTheSecondSet 'sealedSecondSet = TRUE'
-          spec/expect-violation.sh managedKeyPeriodWithoutCheck keysWithinPeriod 'sealedWithdrawn = TRUE'
           spec/expect-violation.sh managedWallClockOnly sealsUseTheAppliedState 'sealedLate = TRUE'

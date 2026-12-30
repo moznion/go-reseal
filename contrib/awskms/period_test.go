@@ -147,17 +147,13 @@ func TestWaitingCallerAsksAgainAfterThePeriod(t *testing.T) {
 		go func() { _, err := x.p.Resolve(ctx, "k1"); first <- err }()
 		<-x.kms.entered
 		waiting := make(chan struct{}, 8)
-		type result struct {
-			usable func() bool
-			err    error
-		}
-		second := make(chan result, 1)
+		second := make(chan error, 1)
 		go func() {
-			key, usable, err := x.p.ResolveRevocable(waitSpy{ctx, waiting}, "k1")
+			key, err := x.p.Resolve(waitSpy{ctx, waiting}, "k1")
 			if err == nil && key != x.key("k1") {
 				err = errors.New("another key")
 			}
-			second <- result{usable, err}
+			second <- err
 		}()
 		<-waiting
 		// The next reading accepts the answer in time; the period ends
@@ -167,22 +163,18 @@ func TestWaitingCallerAsksAgainAfterThePeriod(t *testing.T) {
 		if err := <-first; err != nil {
 			t.Fatalf("%s: the caller of the request, whose answer was in time: %v", name, err)
 		}
-		var got result
+		var got error
 		select {
 		case <-x.kms.entered: // the request of the caller that waited
 			got = <-second
 		case got = <-second:
-			t.Fatalf("%s: the caller that waited made no request of its own (%v): it used a key after its period", name, got.err)
+			t.Fatalf("%s: the caller that waited made no request of its own (%v): it used a key after its period", name, got)
 		}
-		if got.err != nil {
-			t.Fatalf("%s: the caller that waited: %v", name, got.err)
+		if got != nil {
+			t.Fatalf("%s: the caller that waited: %v", name, got)
 		}
 		if n := x.kms.calls(); n != 2 {
 			t.Fatalf("%s: %d requests, want 2: the caller that waited used a key after its period", name, n)
-		}
-		// Its key is the one of its own request, within a period of its own.
-		if !got.usable() {
-			t.Fatalf("%s: the key of the second request is not usable", name)
 		}
 	}
 }
@@ -383,8 +375,63 @@ func TestForget(t *testing.T) {
 	}
 }
 
-// The key of a request that was in flight when Forget ran reaches its
-// caller but is not kept.
+// The key of a request that was in flight when Purge or Forget ran is not
+// used: its caller, and one that waited for it, ask KMS again, and fail when
+// KMS no longer allows the key.
+func TestOvertakenRequestIsNotUsed(t *testing.T) {
+	for name, erase := range map[string]func(x *fixture){
+		"Purge":  func(x *fixture) { x.p.Purge() },
+		"Forget": func(x *fixture) { x.p.Forget("k1") },
+	} {
+		for _, disabled := range []bool{false, true} {
+			for _, cache := range []time.Duration{time.Minute, -1} {
+				x := newFixture(t, func(c *awskms.Config) { c.CacheDuration = cache }, "k1")
+				entered, release := make(chan struct{}), make(chan struct{})
+				x.kms.entered, x.kms.release = entered, release
+				ctx := context.Background()
+				type result struct {
+					key [32]byte
+					err error
+				}
+				done := make(chan result, 2)
+				resolve := func(ctx context.Context) {
+					key, err := x.p.Resolve(ctx, "k1")
+					done <- result{key, err}
+				}
+				go resolve(ctx)
+				<-entered
+				waiting := make(chan struct{}, 8)
+				go resolve(waitSpy{ctx, waiting})
+				<-waiting
+				erase(x)
+				x.kms.set(func() {
+					x.kms.entered, x.kms.release = nil, nil
+					if disabled {
+						x.kms.failFrom = 2
+					}
+				})
+				close(release)
+				for range 2 {
+					r := <-done
+					if disabled {
+						unavailable(t, name, r.key, r.err)
+					} else if r.err != nil || r.key != x.key("k1") {
+						t.Fatalf("%s: %v", name, r.err)
+					}
+				}
+				if n := x.kms.calls(); n < 2 {
+					t.Fatalf("%s: %d requests: the key from before was used", name, n)
+				}
+				if n := x.p.ResidentKeys(); disabled && n != 0 {
+					t.Fatalf("%s: %d keys in memory", name, n)
+				}
+			}
+		}
+	}
+}
+
+// The caller of a request that was in flight when Forget ran receives the
+// key of a second request.
 func TestForgetCoversARequestInFlight(t *testing.T) {
 	x := newFixture(t, nil, "k1")
 	ctx := context.Background()
@@ -394,13 +441,13 @@ func TestForgetCoversARequestInFlight(t *testing.T) {
 	<-x.kms.entered
 	x.p.Forget("k1")
 	close(x.kms.release)
+	<-x.kms.entered // the second request
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	if n := x.p.ResidentKeys(); n != 0 {
-		t.Fatalf("%d keys in memory after Forget", n)
+	if n := x.p.ResidentKeys(); n != 1 {
+		t.Fatalf("%d keys in memory after the second request", n)
 	}
-	x.kms.set(func() { x.kms.entered, x.kms.release = nil, nil })
 	if _, err := x.p.Resolve(ctx, "k1"); err != nil || x.kms.calls() != 2 {
 		t.Fatalf("after Forget: %v, %d requests, want 2", err, x.kms.calls())
 	}

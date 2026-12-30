@@ -21,9 +21,6 @@ func TestInDatabaseRefusesNamesItCannotQuote(t *testing.T) {
 	}
 	defer func() { _ = db.Close() }()
 	for _, name := range []string{"", "a`b", "a'b", `a"b`, `a\b`, "a\x00b", "\xff", strings.Repeat("a", 65)} {
-		if _, err := mysql.NewIdentityStore(db, mysql.InDatabase(name)); !errors.Is(err, mysql.ErrInvalidArgument) {
-			t.Errorf("IdentityStore, %q: %v", name, err)
-		}
 		if _, err := mysql.NewKeyStore(db, mysql.InDatabase(name)); !errors.Is(err, mysql.ErrInvalidArgument) {
 			t.Errorf("KeyStore, %q: %v", name, err)
 		}

@@ -130,7 +130,7 @@ type KeyProvider interface {
 
 - In a static configuration, the only row of a key set whose CanEncrypt is true is the current generation. Keys are resolved by KeyID; an arbitrary AEAD is not accepted. Keys always returns the same secret key for the same ID and an error when the key is missing. Keys must support concurrent calls.
 - Decryption uses the generation number, which is not verified yet, only as a hint for the lookup. It looks up the ledger by the pair of key set name and generation, checks CanDecrypt and uses only the corresponding KeyID. A value stays readable after the write expiry as long as CanDecrypt is set. When authentication fails, there is no fallback to another key or to plaintext.
-- The mapping (KeyName, Version) → KeyID is append-only. Replacing a key, reusing the number of a retired generation and wrapping around uint32 are forbidden. Plan a migration to a new format before the limit comes close. The same key material uses the same real key ID even under another name. Test the restoration with the old ledger, the IDs and the keys for restoration matched to each other.
+- The mapping (KeyName, Version) → KeyID is append-only. Replacing a key, reusing the number of a retired generation and wrapping around uint32 are forbidden. Plan a migration to a new format before the limit comes close. The same key material uses the same real key ID even under another name. Within its lifetime, an Engine refuses to encrypt with a KeyID that comes with another key than before, and with a key that was used under another KeyID. Between processes and across restarts, operators decrypt a stored value of the current generation before a process begins to write. Test the restoration with the old ledger, the IDs and the keys for restoration matched to each other.
 
 ### 4.1 Operating conditions of the static configuration
 
@@ -442,7 +442,7 @@ contrib/postgres provides the trigger that sends the notifications and the chann
   |---|---|
   | An encrypted real key cannot be swapped into the place of another real key ID | The EncryptionContext contains the real key ID as reseal:key_id. KMS refuses a decryption with a real key ID other than the one at generation |
   | A real key wrapped with a KMS key that is not permitted is not used | The Decrypt request specifies the KMS key |
-  | Disabling a KMS key reaches all processes | The cache period counts from the time before the request to KMS is sent. A real key past the period is not used, and it is erased from memory if KMS refuses |
+  | Disabling a KMS key reaches all processes | The cache period counts from the time before the request to KMS is sent. The KeyProvider does not hand out a real key past the period, and it is erased from memory if KMS refuses. The period is judged when the key is handed to the Engine, not again before Seal |
   | Requests do not pile up while KMS fails | Simultaneous requests for the same real key ID are combined into one. For 1 second after a failure, a failure is returned without calling KMS |
   | The plaintext real key does not reach the administrator's machine | GenerateDataKeyWithoutPlaintext is used to generate a real key |
   | The content of an AWS error does not leave the module | A failure is returned as a single kind of error, and the cause is passed only to the destination the user configured |

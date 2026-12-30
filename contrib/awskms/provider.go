@@ -7,8 +7,8 @@
 // key sets, in a file or in a parameter store. A [Provider] reads the
 // wrapped key of a real key ID, has KMS decrypt it, and keeps the result in
 // memory for a limited time, so that an Engine calls KMS once per real key
-// and cache period and not once per value. The stored format of reseal and
-// every limit of an Engine are the same as with any other KeyProvider.
+// and cache period and not once per value. The stored format of reseal
+// is the same as with any other KeyProvider.
 //
 // # What KMS checks
 //
@@ -33,7 +33,7 @@
 //
 // Disabling the KMS key, or removing the permission kms:Decrypt, stops
 // every process within Config.CacheDuration after AWS applies the change
-// everywhere: a cached key is not used beyond that time. While
+// everywhere: a cached key is not handed out beyond that time. While
 // Config.PreviousKMSKeyIDs names a KMS key, that one has to be disabled
 // too. Until then a process encrypts and decrypts with the
 // key it holds; where that is too long, revoke the key in the key set
@@ -45,12 +45,11 @@
 // no key, and its period is Config.UseWithin, 10 seconds by default: it
 // refuses an answer that took longer in the same way.
 //
-// The Provider implements reseal.RevocableKeyProvider, so an Engine asks it
-// immediately before the seal whether the period of the key has ended, and
-// starts over with a new request to KMS when it has. The time between that
-// question and the seal, and the caller's write of the value, are not
-// bounded. This holds without a cache too, with Config.UseWithin as the
-// period.
+// Resolve decides whether a key may be used at the time it returns it. The
+// time from there to the seal, and the caller's write of the value, are not
+// bounded: an encryption that is held up there, for example because its
+// process or host is suspended, seals with the key it was given, also after
+// the period ended. An Engine makes no request to another system in between.
 //
 // # Keys in memory
 //
@@ -135,8 +134,8 @@ const (
 	// a request to KMS.
 	failureHold = time.Second
 	keySize     = 32
-	// DefaultUseWithin is how long a Provider without a cache lets a key
-	// be used after it asked KMS for it, when Config.UseWithin is zero.
+	// DefaultUseWithin is how long after its request a Provider without a
+	// cache uses an answer of KMS, when Config.UseWithin is zero.
 	DefaultUseWithin = 10 * time.Second
 	// DefaultMaxKeys is how many real keys a Provider keeps in memory when
 	// Config.MaxKeys is zero.
@@ -178,11 +177,10 @@ type Config struct {
 	// off: every Resolve calls Wrapped and KMS, or shares the result of a
 	// request that is in flight for the same real key.
 	CacheDuration time.Duration
-	// UseWithin is, with the cache off, how long a key is used after the
-	// request to KMS for it began: an answer that takes longer fails the
-	// call, and an encryption that takes longer to reach its seal asks
-	// KMS again. Zero means DefaultUseWithin. With a
-	// cache the cache period is that time, and UseWithin is not used.
+	// UseWithin is, with the cache off, how long after the request to KMS
+	// began its answer is used: one that takes longer fails the call. Zero
+	// means DefaultUseWithin. With a cache the cache period is that time,
+	// and UseWithin is not used.
 	UseWithin time.Duration
 	// MaxKeys is how many real keys the Provider keeps in memory at most.
 	// Zero means DefaultMaxKeys. When a further key arrives, the key whose
@@ -215,7 +213,6 @@ type Provider struct {
 	mu      sync.Mutex
 	entries map[string]*entry
 	purges  uint64    // how often Purge ran
-	forgets uint64    // how often Forget ran
 	sweepAt time.Time // the earliest scheduled sweep, zero without one
 }
 
@@ -237,28 +234,25 @@ type request struct {
 	done    chan struct{}
 	outcome int
 	key     [keySize]byte
-	dropped bool // Forget ran for the real key after the request began
-	period
-}
-
-// period is the time a key that Resolve returned may be used.
-type period struct {
+	purges  uint64 // how often Purge had run when the request began
+	dropped bool   // Forget ran for the real key after the request began
 	// The key is used before these times, as in an entry.
 	until, untilWall time.Time
-	// How often Purge and Forget had run when the key was requested, or
-	// taken from the cache.
-	purges, forgets uint64
 }
 
 const (
 	abandoned = iota // the caller's context ended
 	succeeded
 	failed
-	late // KMS answered after the cache period
+	unused // the answer came after the period, or Purge or Forget overtook it
 )
 
 // errLate is the cause OnError receives for an answer that came too late.
 var errLate = errors.New("decrypt: the answer arrived after the cache period of the request")
+
+// errOvertaken reports inside the package that Purge or Forget ran while the
+// request was in flight: its key is not used, and the caller asks again.
+var errOvertaken = errors.New("decrypt: the key was erased while it was requested")
 
 // NewProvider returns a Provider. It calls neither Wrapped nor KMS; the
 // first Resolve of a real key does.
@@ -325,42 +319,12 @@ func NewProvider(cfg Config) (*Provider, error) {
 // A key it returns is within its period at that time, the cache period or,
 // without a cache, Config.UseWithin: an answer of KMS that took longer
 // than the period fails the call, and a caller that waited for such a
-// request, or received its key after the period, asks again.
+// request, or received its key after the period, asks again. So does every
+// caller whose request a Purge or a Forget of the real key overtook.
 //
 // It fails with [ErrUnavailable], or with the error of ctx when ctx ended.
 func (p *Provider) Resolve(ctx context.Context, keyID string) ([keySize]byte, error) {
-	key, _, err := p.resolve(ctx, keyID)
-	return key, err
-}
-
-var _ reseal.RevocableKeyProvider = (*Provider)(nil)
-
-// ResolveRevocable returns the real key as Resolve does, and a function
-// that reports whether the Provider would still use that key: the cache
-// period of the key has not ended, and neither Purge nor Forget ran since
-// the key was requested. An Engine asks it immediately before it seals a
-// value, so that an encryption that was held up beyond the period is not
-// sealed with the key from before.
-//
-// Without a cache the period is Config.UseWithin, counted from the request
-// to KMS.
-func (p *Provider) ResolveRevocable(ctx context.Context, keyID string) ([keySize]byte, func() bool, error) {
-	key, of, err := p.resolve(ctx, keyID)
-	if err != nil {
-		return key, nil, err
-	}
-	return key, func() bool {
-		p.mu.Lock()
-		defer p.mu.Unlock()
-		if p.purges != of.purges || p.forgets != of.forgets {
-			return false
-		}
-		return p.within(p.now(), of.until, of.untilWall)
-	}, nil
-}
-
-func (p *Provider) resolve(ctx context.Context, keyID string) ([keySize]byte, period, error) {
-	fail := func(err error) ([keySize]byte, period, error) { return [keySize]byte{}, period{}, err }
+	fail := func(err error) ([keySize]byte, error) { return [keySize]byte{}, err }
 	if keyID == "" || !utf8.ValidString(keyID) {
 		return fail(fmt.Errorf("%w: invalid real key ID", ErrUnavailable))
 	}
@@ -372,9 +336,9 @@ func (p *Provider) resolve(ctx context.Context, keyID string) ([keySize]byte, pe
 		now := p.now()
 		e := p.entries[keyID]
 		if e != nil && e.hasKey && p.within(now, e.until, e.untilWall) {
-			key, of := e.key, period{e.until, e.untilWall, p.purges, p.forgets}
+			key := e.key
 			p.mu.Unlock()
-			return key, of, nil
+			return key, nil
 		}
 		// What is asked for is not in memory: the time to drop what
 		// nobody may use any more.
@@ -403,27 +367,25 @@ func (p *Provider) resolve(ctx context.Context, keyID string) ([keySize]byte, pe
 				if !p.within(p.now(), r.until, r.untilWall) {
 					continue
 				}
-				return r.key, r.period, nil
+				return r.key, nil
 			case failed:
 				return fail(fmt.Errorf("%w: the key could not be unwrapped", ErrUnavailable))
 			}
-			// Its caller gave up, or the answer came too late: ask
-			// again.
+			// Its caller gave up, or its answer is not used: ask again.
 			continue
 		}
 		if !e.failedAt.IsZero() && now.Sub(e.failedAt) >= 0 && now.Sub(e.failedAt) < failureHold {
 			p.mu.Unlock()
 			return fail(fmt.Errorf("%w: the last attempt failed", ErrUnavailable))
 		}
-		r := &request{done: make(chan struct{}), period: period{purges: p.purges, forgets: p.forgets}}
+		r := &request{done: make(chan struct{}), purges: p.purges}
 		e.pending = r
 		p.mu.Unlock()
 		key, err := p.lead(ctx, keyID, e, r, now)
-		if err != nil {
-			return fail(err)
+		if errors.Is(err, errOvertaken) {
+			continue
 		}
-		// The result of r is written; only this goroutine did.
-		return key, r.period, nil
+		return key, err
 	}
 }
 
@@ -466,23 +428,24 @@ func (p *Provider) lead(ctx context.Context, keyID string, e *entry, r *request,
 		cause = errLate
 	}
 	current := p.purges == r.purges && !r.dropped
+	if cause == nil && !current {
+		cause = errOvertaken
+	}
 	switch {
 	case cause == nil:
 		r.key, r.outcome = key, succeeded
 		r.until, r.untilWall = until, untilWall
-		if current {
-			e.failedAt = time.Time{}
-			e.until, e.untilWall = until, untilWall
-			if p.cache > 0 {
-				p.makeRoom(e)
-				e.key, e.hasKey = key, true
-				p.sweepLater()
-			}
+		e.failedAt = time.Time{}
+		e.until, e.untilWall = until, untilWall
+		if p.cache > 0 {
+			p.makeRoom(e)
+			e.key, e.hasKey = key, true
+			p.sweepLater()
 		}
-	case errors.Is(cause, errLate):
+	case errors.Is(cause, errLate), errors.Is(cause, errOvertaken):
 		// The request says nothing about the key either: whoever waits
 		// asks again, and so does the next caller, without a hold.
-		r.outcome = late
+		r.outcome = unused
 	case ctx.Err() != nil:
 		// The caller gave up; that says nothing about the key.
 		// Whoever waits asks again.
@@ -501,6 +464,9 @@ func (p *Provider) lead(ctx context.Context, keyID string, e *entry, r *request,
 		return key, nil
 	}
 	clear(key[:])
+	if errors.Is(cause, errOvertaken) {
+		return [keySize]byte{}, errOvertaken
+	}
 	if err := ctx.Err(); err != nil && !errors.Is(cause, errLate) {
 		return [keySize]byte{}, err
 	}
@@ -660,11 +626,10 @@ func (p *Provider) HeldKeys() int {
 // Forget erases the key of one real key from the Provider's cache and ends
 // the hold of an earlier failure, as Purge does for all of them: call it
 // when a real key is retired. The Provider asks KMS again if the key is
-// resolved afterwards.
+// resolved afterwards, also for the callers of a request in flight.
 func (p *Provider) Forget(keyID string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.forgets++
 	e := p.entries[keyID]
 	if e == nil {
 		return
@@ -680,11 +645,10 @@ func (p *Provider) Forget(keyID string) {
 
 // Purge erases the keys in the Provider's cache and ends the hold of an
 // earlier failure; a Resolve that begins after Purge returned asks KMS
-// again. A request that is in flight is not stopped:
-// the callers that were already waiting for it still receive its key, but
-// the cache does not keep it, and a Resolve that begins after the purge
-// waits until that request is over and then makes its own. Keys that
-// Resolve returned earlier are the callers' and are not reached.
+// again. A request that is in flight is not stopped, but nobody receives its
+// key: the callers that wait for it, and a Resolve that begins after the
+// purge, wait until it is over and then ask KMS again. Keys that Resolve
+// returned earlier are the callers' and are not reached.
 //
 // For a second after a failed request that began after the purge, Resolve
 // fails without a request, as at any other time.

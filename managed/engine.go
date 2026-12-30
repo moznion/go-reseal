@@ -112,38 +112,7 @@ type EngineConfig struct {
 	// reseal.RefuseUnbound, refuses it: every value is then bound to its
 	// record.
 	Unbound reseal.UnboundScopes
-	// Identities, when set, is asked before a real key ID seals for the
-	// first time in this Engine; see [KeyIdentityStore]. One call is
-	// bounded by LoadTimeout. Optional.
-	Identities KeyIdentityStore
 }
-
-// KeyIdentityStore records, for every process that shares it and beyond
-// their restarts, which key each real key ID seals with.
-//
-// An Engine notices a key that is handed out under two real key IDs when it
-// has sealed with both itself. With a KeyIdentityStore it also notices a key
-// that another process, or an earlier run of this one, sealed with under
-// another real key ID, and a real key ID that came with another key there.
-//
-// The store never sees a key. It sees a fingerprint: HMAC-SHA-256 with the
-// real key as the HMAC key over a fixed label. Whoever reads the store
-// learns which real key IDs share a key and can test a guess of a key
-// against its fingerprint, which is of no use against a key of 256 random
-// bits. Give only the components that hold keys access to it.
-type KeyIdentityStore interface {
-	// Claim records that keyID has the fingerprint, and succeeds when it
-	// is recorded so already. It fails with [ErrKeyIdentityConflict] when
-	// keyID is recorded with another fingerprint, or the fingerprint with
-	// another real key ID, and records nothing then. A record is never
-	// changed or deleted. When Claim fails for any reason, the Engine does
-	// not seal with the key.
-	Claim(ctx context.Context, keyID string, fingerprint [32]byte) error
-}
-
-// ErrKeyIdentityConflict is what a [KeyIdentityStore] reports when a real
-// key ID is recorded with another key, or a key with another real key ID.
-var ErrKeyIdentityConflict = errors.New("reseal/managed: the real key ID or the key is recorded with another one")
 
 // KeyNotifier tells an Engine that the state of key sets may have changed,
 // so that the Engine asks its store before the next poll is due. PostgreSQL
@@ -1043,102 +1012,44 @@ func (e *Engine) lookup(scope reseal.Scope, sealing bool) (*keySet, error) {
 
 // aead resolves the key and builds the AEAD, for sealing new values or for
 // opening only. It re-checks ctx because Resolve may wait.
-//
-// usable reports whether the provider still allows the key; it is nil when
-// the provider sets no end to that.
-func (e *Engine) aead(ctx context.Context, meta reseal.KeyMetadata, sealing bool) (aead *sealed.AEAD, usable func() bool, err error) {
-	var key [32]byte
-	if revoke, ok := e.cfg.Keys.(reseal.RevocableKeyProvider); ok && sealing {
-		key, usable, err = revoke.ResolveRevocable(ctx, meta.KeyID)
-	} else {
-		key, err = e.cfg.Keys.Resolve(ctx, meta.KeyID)
-	}
+func (e *Engine) aead(ctx context.Context, meta reseal.KeyMetadata, sealing bool) (*sealed.AEAD, error) {
+	key, err := e.cfg.Keys.Resolve(ctx, meta.KeyID)
 	defer clear(key[:])
 	if cerr := contextError(ctx); cerr != nil {
-		return nil, nil, cerr
+		return nil, cerr
 	}
 	if err != nil {
-		return nil, nil, fmt.Errorf("%w: key provider failed", reseal.ErrKeyUnavailable)
+		return nil, fmt.Errorf("%w: key provider failed", reseal.ErrKeyUnavailable)
 	}
 	build := sealed.NewAEAD
 	if sealing {
 		build = sealed.NewSealingAEAD
 	}
-	aead, err = build(&key)
+	aead, err := build(&key)
 	if err != nil {
-		return nil, nil, classified(err)
+		return nil, classified(err)
 	}
 	if sealing {
-		// Every real key ID has a key of its own.
-		if err := e.identify(ctx, meta.KeyID, &key); err != nil {
-			return nil, nil, err
+		// A real key ID seals with one key only, and a key under one
+		// real key ID only.
+		if err := e.identity.Check(meta.KeyID, &key); err != nil {
+			return nil, classified(err)
 		}
 	}
-	return aead, usable, nil
-}
-
-// identify checks that keyID seals with the key it sealed with before, and
-// no other real key ID with it: in this Engine, and in the store of
-// identities when one is configured. The store is asked once per real key
-// ID, before the pair is recorded here; a pair it refuses, or cannot
-// confirm, is not recorded and is asked for again by the next call.
-func (e *Engine) identify(ctx context.Context, keyID string, key *[32]byte) error {
-	print := sealed.Fingerprint(key)
-	known, err := e.identity.Known(keyID, print)
-	if err != nil {
-		return classified(err)
-	}
-	if known {
-		return nil
-	}
-	// A contradiction this Engine can see needs no question to the store.
-	if e.cfg.Identities != nil {
-		claim, cancel := context.WithTimeout(ctx, e.cfg.LoadTimeout)
-		err := e.claim(claim, keyID, print)
-		// A store that does not end with its context may confirm after
-		// LoadTimeout; such an answer is not used.
-		late := claim.Err() != nil
-		cancel()
-		if cerr := contextError(ctx); cerr != nil {
-			return cerr
-		}
-		if err != nil || late {
-			return fmt.Errorf("%w: the identity of the real key is not confirmed", reseal.ErrKeyUnavailable)
-		}
-	}
-	return classified(e.identity.Record(keyID, print))
-}
-
-// claim calls the store of identities; a panic of the store is a failure.
-func (e *Engine) claim(ctx context.Context, keyID string, print [32]byte) (err error) {
-	defer func() {
-		if recover() != nil {
-			err = errors.New("the store of identities panicked")
-		}
-	}()
-	return e.cfg.Identities.Claim(ctx, keyID, print)
+	return aead, nil
 }
 
 // sealAttempts bounds how often one call starts over because the state was
-// replaced, or the key provider's permission for the key ended, while it
-// waited. Both are rare; hitting the bound means the store is switching
-// continuously or the provider keeps withdrawing the key.
+// replaced while it waited for the key. That is rare; hitting the bound
+// means the store is switching continuously.
 const sealAttempts = 3
 
-// errKeyLapsed reports inside the package that the provider no longer
-// allowed the key when the value was about to be sealed.
-var errKeyLapsed = errors.New("reseal/managed: the key is no longer usable")
-
 func (e *Engine) seal(ctx context.Context, scope reseal.Scope, set *keySet, plaintext []byte) ([]byte, error) {
-	lapsed := false
 	for range sealAttempts {
 		out, err := e.sealOnce(ctx, scope, set, plaintext)
-		if lapsed = errors.Is(err, errKeyLapsed); !lapsed && !errors.Is(err, errStateChanged) {
+		if !errors.Is(err, errStateChanged) {
 			return out, err
 		}
-	}
-	if lapsed {
-		return nil, fmt.Errorf("%w: the key provider withdrew the key before the seal", reseal.ErrKeyUnavailable)
 	}
 	return nil, fmt.Errorf("%w: the key set state kept changing", reseal.ErrKeyUnavailable)
 }
@@ -1161,7 +1072,7 @@ func (e *Engine) sealOnce(ctx context.Context, scope reseal.Scope, set *keySet, 
 	if err != nil {
 		return nil, err
 	}
-	aead, usable, err := e.aead(ctx, meta, true)
+	aead, err := e.aead(ctx, meta, true)
 	if err != nil {
 		// Resolve may have waited, and Close may have ended it.
 		if e.closed.Load() {
@@ -1186,11 +1097,6 @@ func (e *Engine) sealOnce(ctx context.Context, scope reseal.Scope, set *keySet, 
 	}
 	if _, _, err := set.writable(e.now(), state); err != nil {
 		return nil, err
-	}
-	// Likewise for the provider's permission to use the key: the call
-	// starts over with a new key.
-	if usable != nil && !usable() {
-		return nil, errKeyLapsed
 	}
 	out, err := sealed.Seal(aead, scope.ID, scope.KeyName, meta.Version, plaintext)
 	return out, classified(err)
@@ -1220,7 +1126,7 @@ func (e *Engine) open(ctx context.Context, scope reseal.Scope, set *keySet, ciph
 	if err != nil {
 		return nil, err
 	}
-	aead, _, err := e.aead(ctx, meta, false)
+	aead, err := e.aead(ctx, meta, false)
 	if err != nil {
 		if e.closed.Load() {
 			return nil, ErrClosed
