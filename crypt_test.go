@@ -63,7 +63,7 @@ func TestEncryptUsesFreshNonce(t *testing.T) {
 	for range 64 {
 		ct, err := e.Encrypt(ctx, emailScope, []byte("same"))
 		noErr(t, err)
-		nonce := string(ct[6:18])
+		nonce := string(ct[5:29])
 		if seen[nonce] {
 			t.Fatal("nonce repeated")
 		}
@@ -171,13 +171,8 @@ func TestMalformedHeader(t *testing.T) {
 		{"empty", []byte{}, reseal.ErrInvalidLength},
 		{"format 0", set(0, 0), reseal.ErrInvalidFormat},
 		{"format 2", set(0, 2), reseal.ErrInvalidFormat},
-		{"scheme 0", set(1, 0), reseal.ErrInvalidFormat},
-		{"scheme 3", set(1, 3), reseal.ErrInvalidFormat},
-		// Scheme 0x02 is known, but it is not the scheme of the generation.
-		{"scheme of another generation", append(set(1, 2), make([]byte, 12)...), reseal.ErrInvalidFormat},
-		{"scheme 2, too short for it", set(1, 2), reseal.ErrInvalidLength},
-		{"generation 0", set(5, 0), reseal.ErrInvalidFormat},
-		{"unknown generation", set(5, 9), reseal.ErrKeyUnavailable},
+		{"generation 0", set(4, 0), reseal.ErrInvalidFormat},
+		{"unknown generation", set(4, 9), reseal.ErrKeyUnavailable},
 		{"plaintext passed as ciphertext", []byte("this is not a ciphertext but it is long enough"), reseal.ErrInvalidFormat},
 		{"short with bad format", []byte{9, 9, 9}, reseal.ErrInvalidLength},
 	}
@@ -217,7 +212,7 @@ func TestTamperDetection(t *testing.T) {
 			}
 			class := classOf(t, err)
 			switch {
-			case i >= 6:
+			case i >= 5:
 				if class != reseal.ErrAuthenticationFailed {
 					t.Fatalf("byte %d bit %d: %v", i, bit, err)
 				}
@@ -233,7 +228,7 @@ func TestTamperDetection(t *testing.T) {
 	// Header changed to generation 3 (same key material) and 5 (other key).
 	for _, g := range []byte{3, 5} {
 		mod := bytes.Clone(ct)
-		mod[5] = g
+		mod[4] = g
 		_, err := e.Decrypt(ctx, emailScope, mod)
 		wantErr(t, err, reseal.ErrAuthenticationFailed)
 	}

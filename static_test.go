@@ -33,7 +33,6 @@ func TestNewStaticValidation(t *testing.T) {
 		"two writers":        {Metadata: []reseal.KeyMetadata{rw("pii", "k1", 1), rw("pii", "k2", 2)}, Keys: keys, Consume: consume},
 		"write without read": {Metadata: []reseal.KeyMetadata{with(rw("pii", "k1", 1), func(m *reseal.KeyMetadata) { m.CanDecrypt = false })}, Keys: keys, Consume: consume},
 		"no deadline":        {Metadata: []reseal.KeyMetadata{with(rw("pii", "k1", 1), func(m *reseal.KeyMetadata) { m.ExpiresAt = time.Time{} })}, Keys: keys, Consume: consume},
-		"no max encryptions": {Metadata: []reseal.KeyMetadata{with(rw("pii", "k1", 1), func(m *reseal.KeyMetadata) { m.MaxEncryptions = 0 })}, Keys: keys, Consume: consume},
 		"max above 2^32":     {Metadata: []reseal.KeyMetadata{with(rw("pii", "k1", 1), func(m *reseal.KeyMetadata) { m.MaxEncryptions = 1<<32 + 1 })}, Keys: keys, Consume: consume},
 		"max above 2^32, ro": {Metadata: []reseal.KeyMetadata{with(ro("pii", "k1", 1), func(m *reseal.KeyMetadata) { m.MaxEncryptions = 1<<32 + 1 })}, Keys: keys},
 		"max differs, alias": {Metadata: []reseal.KeyMetadata{rw("pii", "k1", 1), with(rw("pii2", "k1", 1), func(m *reseal.KeyMetadata) { m.MaxEncryptions = 5 })}, Keys: keys, Consume: consume},

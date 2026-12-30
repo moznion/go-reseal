@@ -208,4 +208,4 @@ func noErr(t testing.TB, err error) {
 	}
 }
 
-func generationOf(ciphertext []byte) uint32 { return binary.BigEndian.Uint32(ciphertext[2:6]) }
+func generationOf(ciphertext []byte) uint32 { return binary.BigEndian.Uint32(ciphertext[1:5]) }

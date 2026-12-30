@@ -105,6 +105,29 @@
     "new": ""
   },
   {
+    "name": "sealed: AES-GCM that is not available is reported as a forged value",
+    "module": ".",
+    "file": "internal/sealed/xaes.go",
+    "old": "\tgcm, err := x.derive(ciphertext[:keyNonceSize])\n\tif err != nil {\n\t\treturn nil, err\n\t}\n",
+    "new": "\tgcm, err := x.derive(ciphertext[:keyNonceSize])\n\tif err != nil {\n\t\treturn nil, errNotAuthentic\n\t}\n",
+    "run": "TestFIPSOnlyModeIsAnError"
+  },
+  {
+    "name": "sealed: both halves of the derived key are the same",
+    "module": ".",
+    "file": "internal/sealed/xaes.go",
+    "old": "{0, counter, 'X', 0}",
+    "new": "{0, 1, 'X', 0}",
+    "run": "XAES|Vectors"
+  },
+  {
+    "name": "sealed: the key of zero bytes seals",
+    "module": ".",
+    "file": "internal/sealed/sealed.go",
+    "old": "subtle.ConstantTimeCompare(key[:], zero[:]) == 1",
+    "new": "subtle.ConstantTimeCompare(key[:], zero[:]) == 2"
+  },
+  {
     "name": "budget: other limit takes slots in memory",
     "module": ".",
     "file": "managed/budget.go",

@@ -184,7 +184,7 @@ var (
 	email = reseal.Scope{ID: "account.email.v1", KeyName: "pii"}
 )
 
-func generationOf(ct []byte) uint32 { return binary.BigEndian.Uint32(ct[2:6]) }
+func generationOf(ct []byte) uint32 { return binary.BigEndian.Uint32(ct[1:5]) }
 
 func mustEncrypt(t testing.TB, e *managed.Engine, scope reseal.Scope, plaintext string) []byte {
 	t.Helper()
@@ -302,11 +302,6 @@ func TestInvalidStatesAreNotApplied(t *testing.T) {
 			m.ExpiresAt = time.Time{}
 			return m
 		}()),
-		"write without limit": state("pii", 2, func() reseal.KeyMetadata {
-			m := good
-			m.MaxEncryptions = 0
-			return m
-		}()),
 		"limit above 2^32": state("pii", 2, func() reseal.KeyMetadata {
 			m := good
 			m.MaxEncryptions = 1<<32 + 1
@@ -335,7 +330,7 @@ func TestRoundTripAndScope(t *testing.T) {
 	f := newEngine(t, newStore(piiV1(), state("audit", 1, row("audit", "audit1", 1, true))), "pii", "audit")
 	for _, plaintext := range []string{"", "alice", strings.Repeat("x", 1<<20)} {
 		ct := mustEncrypt(t, f.e, email, plaintext)
-		if len(ct) != len(plaintext)+34 || generationOf(ct) != 1 {
+		if len(ct) != len(plaintext)+45 || generationOf(ct) != 1 {
 			t.Fatalf("length %d, generation %d", len(ct), generationOf(ct))
 		}
 		mustDecrypt(t, f.e, email, ct, plaintext)
@@ -369,9 +364,9 @@ func TestRoundTripAndScope(t *testing.T) {
 	}
 	for name, in := range map[string][]byte{
 		"empty":        nil,
-		"short":        ct[:33],
+		"short":        ct[:44],
 		"format":       append([]byte{2}, ct[1:]...),
-		"generation 0": append([]byte{1, 1, 0, 0, 0, 0}, ct[6:]...),
+		"generation 0": append([]byte{1, 0, 0, 0, 0}, ct[5:]...),
 	} {
 		_, err := f.e.Decrypt(ctx, email, in)
 		if !errors.Is(err, reseal.ErrInvalidLength) && !errors.Is(err, reseal.ErrInvalidFormat) {
@@ -379,7 +374,7 @@ func TestRoundTripAndScope(t *testing.T) {
 		}
 	}
 	unknown := bytes.Clone(ct)
-	unknown[5] = 9
+	unknown[4] = 9
 	_, err = f.e.Decrypt(ctx, email, unknown)
 	wantIs(t, err, reseal.ErrKeyUnavailable)
 	if f.slots.Used("k1") != 4 {
@@ -1594,126 +1589,28 @@ func TestZeroKeyIsRefused(t *testing.T) {
 	}
 }
 
-// xaesRow is a generation of scheme 0x02; a current one declares no limit.
-func xaesRow(name, keyID string, version uint32, write bool) reseal.KeyMetadata {
-	m := reseal.KeyMetadata{KeyName: name, KeyID: keyID, Version: version, Scheme: reseal.SchemeXAES256GCM, CanDecrypt: true}
-	if write {
-		m.CanEncrypt, m.ExpiresAt = true, farFuture
-	}
-	return m
-}
-
-// A generation of scheme 0x02 without a limit takes no usage slot. A switch
-// from a generation of scheme 0x01 to it moves values over with Reencrypt.
-func TestScheme2NeedsNoUsageSlot(t *testing.T) {
+// A generation without a limit takes no usage slot. A switch from a
+// generation with one moves values over with Reencrypt.
+func TestNoLimitNeedsNoUsageSlot(t *testing.T) {
 	store := newStore(piiV1())
 	f := newEngine(t, store, "pii")
 	v1 := mustEncrypt(t, f.e, email, "alice")
-	if v1[1] != 1 || f.slots.Used("k1") != 1 {
-		t.Fatalf("header %x, %d slots", v1[:6], f.slots.Used("k1"))
+	if f.slots.Used("k1") != 1 {
+		t.Fatalf("%d slots", f.slots.Used("k1"))
 	}
-	store.put(state("pii", 2, row("pii", "k1", 1, false), xaesRow("pii", "k2", 2, true)))
+	noLimit := row("pii", "k2", 2, true)
+	noLimit.MaxEncryptions = 0
+	store.put(state("pii", 2, row("pii", "k1", 1, false), noLimit))
 	refresh(t, f.e)
 	v2, err := f.e.Reencrypt(ctx, email, v1)
-	if err != nil || v2[1] != 2 || generationOf(v2) != 2 || len(v2) != len("alice")+46 {
-		t.Fatalf("header %x, %v", v2, err)
+	if err != nil || generationOf(v2) != 2 || len(v2) != len("alice")+45 {
+		t.Fatalf("%x, %v", v2, err)
 	}
 	if f.slots.Used("k2") != 0 || f.slots.Used("k1") != 1 {
 		t.Fatalf("slots: k1 %d, k2 %d", f.slots.Used("k1"), f.slots.Used("k2"))
 	}
-	for _, ct := range [][]byte{v1, v2} {
-		if pt, err := f.e.Decrypt(ctx, email, ct); err != nil || string(pt) != "alice" {
-			t.Fatalf("%q, %v", pt, err)
-		}
-	}
-	// The header of a value with the scheme of the other generation.
-	changed := bytes.Clone(v2)
-	changed[1] = 1
-	_, err = f.e.Decrypt(ctx, email, changed)
-	wantIs(t, err, reseal.ErrInvalidFormat)
-}
-
-// A generation keeps its scheme like its real key: a state that names
-// another one contradicts the applied state. A current generation of scheme
-// 0x01 without a limit is no valid state, and neither is an unknown scheme.
-func TestSchemeOfAGenerationIsFixed(t *testing.T) {
-	store := newStore(piiV1())
-	f := newEngine(t, store, "pii")
-	store.put(state("pii", 2, xaesRow("pii", "k1", 1, true)))
-	if err := f.e.Refresh(ctx); !errors.Is(err, managed.ErrStoreUnavailable) {
-		t.Fatalf("another scheme for generation 1: %v", err)
-	}
-	if got, _ := f.e.Status("pii"); got.Revision != 1 || !got.Conflict {
-		t.Fatalf("%+v", got)
-	}
-	_, err := f.e.Encrypt(ctx, email, []byte("v"))
-	wantIs(t, err, reseal.ErrKeyUnavailable)
-
-	noLimit := row("pii", "k1", 1, true)
-	noLimit.MaxEncryptions = 0
-	unknown := row("pii", "k1", 1, true)
-	unknown.Scheme = 3
-	for name, bad := range map[string]reseal.KeyMetadata{"scheme 0x01 without a limit": noLimit, "unknown scheme": unknown} {
-		g := newEngine(t, newStore(piiV1()), "pii")
-		g.store.put(state("pii", 2, bad))
-		if err := g.e.Refresh(ctx); !errors.Is(err, managed.ErrStoreUnavailable) {
-			t.Fatalf("%s: %v", name, err)
-		}
-		if got, _ := g.e.Status("pii"); got.Revision != 1 {
-			t.Fatalf("%s: applied: %+v", name, got)
-		}
-	}
-}
-
-// A real key is used with one scheme: two key sets that name different
-// schemes for it are not both applied.
-func TestOneSchemePerRealKey(t *testing.T) {
-	store := newStore(state("pii", 1, row("pii", "k1", 1, true)), state("audit", 1, xaesRow("audit", "k1", 1, true)))
-	slots := newCounter(map[string]int{"k1": 10})
-	_, err := managed.NewEngineWithClock(ctx, managed.EngineConfig{
-		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
-		Store: store, Keys: engineKeys, Consume: slots.Consume, KeyNames: []string{"pii", "audit"},
-		LeaseDuration: lease, LoadTimeout: loadTimeout,
-	}, newClock().Now)
-	if !errors.Is(err, managed.ErrStoreUnavailable) {
-		t.Fatalf("got %v, want ErrStoreUnavailable", err)
-	}
-}
-
-type countedKeys struct {
-	inner reseal.KeyProvider
-	calls atomic.Int64
-}
-
-func (k *countedKeys) Resolve(ctx context.Context, keyID string) ([32]byte, error) {
-	k.calls.Add(1)
-	return k.inner.Resolve(ctx, keyID)
-}
-
-// A value whose header names another scheme than the one of its generation
-// is refused from the header alone: the key is not resolved for it.
-func TestAnotherSchemeResolvesNoKey(t *testing.T) {
-	provider := &countedKeys{inner: engineKeys}
-	e, err := managed.NewEngineWithClock(ctx, managed.EngineConfig{
-		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
-		Store: newStore(state("pii", 1, xaesRow("pii", "k1", 1, true))), Keys: provider,
-		Consume: newCounter(nil).Consume, KeyNames: []string{"pii"},
-		LeaseDuration: lease, LoadTimeout: loadTimeout,
-	}, newClock().Now)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = e.Close() }()
-	asScheme1 := append([]byte{1, 1, 0, 0, 0, 1}, make([]byte, 40)...)
-	out, err := e.Decrypt(ctx, email, asScheme1)
-	wantIs(t, err, reseal.ErrInvalidFormat)
-	_, err = e.Reencrypt(ctx, email, asScheme1)
-	wantIs(t, err, reseal.ErrInvalidFormat)
-	_, err = e.NeedsRotation(ctx, email, asScheme1)
-	wantIs(t, err, reseal.ErrInvalidFormat)
-	if out != nil || provider.calls.Load() != 0 {
-		t.Fatalf("partial result, or %d keys resolved", provider.calls.Load())
-	}
+	mustDecrypt(t, f.e, email, v1, "alice")
+	mustDecrypt(t, f.e, email, v2, "alice")
 }
 
 // closingContext closes an Engine from inside its n-th call of Err: a Close

@@ -23,23 +23,6 @@ type Scope struct {
 	KeyName string
 }
 
-// Scheme is how a generation seals its values. It is stored in the header
-// of every value.
-type Scheme uint8
-
-const (
-	// SchemeAES256GCM is AES-256-GCM with a random 96-bit nonce, scheme
-	// 0x01 of the stored format. A real key seals at most 2^32 values with
-	// it, so every encryption takes a usage slot. It is the scheme of a row
-	// that names none.
-	SchemeAES256GCM Scheme = 1
-	// SchemeXAES256GCM is XAES-256-GCM with a random 192-bit nonce, scheme
-	// 0x02 of the stored format. The nonce is long enough that the number
-	// of values under one real key needs no limit: a row may leave
-	// MaxEncryptions 0, and its encryptions then take no usage slot.
-	SchemeXAES256GCM Scheme = 2
-)
-
 // KeyMetadata is one row of the key ledger: generation Version of the key
 // set KeyName is the real key KeyID.
 //
@@ -66,11 +49,6 @@ type KeyMetadata struct {
 	// Version is the generation stored in the ciphertext header. 0 is
 	// reserved.
 	Version uint32
-	// Scheme is the scheme the generation seals with, and the only one its
-	// values are opened with. 0 stands for SchemeAES256GCM. A real key is
-	// used with one scheme: rows that share a KeyID must name the same one.
-	// Like the real key, the scheme of a generation never changes.
-	Scheme Scheme
 	// CanEncrypt marks the current generation of the key set. At most one
 	// row per key set may set it, and that row must also set CanDecrypt.
 	CanEncrypt bool
@@ -89,11 +67,10 @@ type KeyMetadata struct {
 	ExpiresAt time.Time
 	// MaxEncryptions declares the total number of encryptions allowed for
 	// the real key KeyID over its whole life, summed over every process,
-	// alias and restart. With SchemeAES256GCM it is required when
-	// CanEncrypt is set and must be 1 to 2^32, the limit of AES-GCM with
-	// random 96-bit nonces. With SchemeXAES256GCM it may be 0: the Engine
-	// then calls Consume for no encryption of the generation. Rows that
-	// share a KeyID must declare the same value or leave it 0.
+	// alias and restart, at most 2^32. It may be 0: the 192-bit nonces of
+	// the format need no limit, and the Engine then calls Consume for no
+	// encryption of the generation. Rows that share a KeyID must declare
+	// the same value or leave it 0.
 	//
 	// NewStatic validates the declaration and the Engine passes it to
 	// StaticConfig.Consume in every UsageRequest. The Engine does not count:
@@ -150,7 +127,8 @@ type StaticConfig struct {
 	Keys KeyProvider
 	// Consume commits one usage slot of the real key req.KeyID and returns
 	// nil, or returns an error without granting a slot. It is required when
-	// any row sets CanEncrypt and must be safe for concurrent use.
+	// a row with CanEncrypt declares MaxEncryptions, and must be safe for
+	// concurrent use.
 	//
 	// The Engine calls it exactly once immediately before each seal and never
 	// gives a slot back, even when the operation fails afterwards. The
@@ -219,11 +197,9 @@ type Engine struct {
 // KeyName is malformed, a KeyID is empty, a Version is 0, a (KeyName,
 // Version) pair or a KeyID repeats within a key set, or a key set has more
 // than one CanEncrypt row. A CanEncrypt row additionally requires
-// CanDecrypt and a non-zero ExpiresAt, and with SchemeAES256GCM a
-// MaxEncryptions of at least 1. A CanEncrypt row with a MaxEncryptions
-// requires a non-nil Consume. An unknown Scheme, different Schemes for the
-// same KeyID, MaxEncryptions above 2^32, or different non-zero values for
-// the same KeyID, are rejected on any row.
+// CanDecrypt and a non-zero ExpiresAt, and one with a MaxEncryptions
+// requires a non-nil Consume. MaxEncryptions above 2^32, or different
+// non-zero values for the same KeyID, are rejected on any row.
 //
 // A key set without a CanEncrypt row is read-only: Encrypt and Reencrypt fail
 // with ErrKeyUnavailable. An ExpiresAt in the past is accepted so that a
@@ -248,7 +224,6 @@ func newStatic(cfg StaticConfig, now func() time.Time) (*Engine, error) {
 	}
 	sets := make(map[string]*keySet)
 	declared := make(map[string]uint64) // KeyID to its non-zero MaxEncryptions
-	schemes := make(map[string]Scheme)  // KeyID to its Scheme
 	type setKey struct{ keyName, keyID string }
 	usedKeyIDs := make(map[setKey]struct{}) // key IDs already used in a key set
 	for i, meta := range cfg.Metadata {
@@ -272,18 +247,6 @@ func newStatic(cfg StaticConfig, now func() time.Time) (*Engine, error) {
 		if _, dup := usedKeyIDs[setKey{meta.KeyName, meta.KeyID}]; dup {
 			return nil, errorf(ErrInvalidConfig, "metadata[%d]: key ID is already used by another version of its key set", i)
 		}
-		if meta.Scheme == 0 {
-			meta.Scheme = SchemeAES256GCM
-		}
-		if !sealed.ValidScheme(byte(meta.Scheme)) {
-			return nil, errorf(ErrInvalidConfig, "metadata[%d]: unknown scheme %d", i, meta.Scheme)
-		}
-		// The AEADs of two schemes under one key are not known to be
-		// independent of each other.
-		if other, ok := schemes[meta.KeyID]; ok && other != meta.Scheme {
-			return nil, errorf(ErrInvalidConfig, "metadata[%d]: scheme differs from another row of the same key ID", i)
-		}
-		schemes[meta.KeyID] = meta.Scheme
 		if meta.MaxEncryptions > maxEncryptionsPerKey {
 			return nil, errorf(ErrInvalidConfig, "metadata[%d]: max encryptions exceeds 2^32", i)
 		}
@@ -299,8 +262,6 @@ func newStatic(cfg StaticConfig, now func() time.Time) (*Engine, error) {
 				return nil, errorf(ErrInvalidConfig, "metadata[%d]: an encryption key must also be allowed to decrypt", i)
 			case meta.ExpiresAt.IsZero():
 				return nil, errorf(ErrInvalidConfig, "metadata[%d]: an encryption key requires an encryption deadline", i)
-			case meta.MaxEncryptions == 0 && meta.Scheme != SchemeXAES256GCM:
-				return nil, errorf(ErrInvalidConfig, "metadata[%d]: an encryption key of this scheme requires max encryptions", i)
 			case meta.MaxEncryptions != 0 && cfg.Consume == nil:
 				return nil, errorf(ErrInvalidConfig, "metadata[%d]: an encryption key requires consume", i)
 			case set.current != 0:

@@ -103,7 +103,7 @@ func TestNotifierOnPostgres(t *testing.T) {
 	waitFor("the notifier did not connect", func() bool { return connects.Load() == 1 })
 	switchTo(1, 2)
 	waitFor("the switch did not reach the Engine; it polls every 30 minutes", current(2))
-	if ct, err := e.Encrypt(ctx, scope, []byte("v")); err != nil || ct[5] != 2 {
+	if ct, err := e.Encrypt(ctx, scope, []byte("v")); err != nil || ct[4] != 2 {
 		t.Fatalf("after the switch: %v", err)
 	}
 
@@ -115,7 +115,7 @@ func TestNotifierOnPostgres(t *testing.T) {
 	waitFor("the notifier did not connect again", func() bool { return connects.Load() == 2 })
 	switchTo(2, 3)
 	waitFor("the switch after the reconnect did not reach the Engine", current(3))
-	if ct, err := e.Encrypt(ctx, scope, []byte("v")); err != nil || ct[5] != 3 {
+	if ct, err := e.Encrypt(ctx, scope, []byte("v")); err != nil || ct[4] != 3 {
 		t.Fatalf("after the second switch: %v", err)
 	}
 

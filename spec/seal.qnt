@@ -6,7 +6,7 @@
 // key, check again, consume one slot, check again, seal. Time advances and
 // writers give up (cancellation, crash) between any two steps.
 //
-// With LIMITED = false the real key is one of scheme 0x02 whose generation
+// With LIMITED = false the generation of the real key
 // declares no limit: a writer does not call Consume and goes from the second
 // deadline check straight to the third.
 //
@@ -167,7 +167,7 @@ module sealWithoutRecheck {
   import seal(WRITERS = Set("api", "worker", "batch"), ALLOTMENT = 2, DEADLINE = 3, RECHECK = false, LIMITED = true).*
 }
 
-// A real key of scheme 0x02 without a limit. Expected to violate
+// A real key without a limit. Expected to violate
 // sealsWithinAllotment, which is no property of the system.
 module sealUnlimited {
   import seal(WRITERS = Set("api", "worker", "batch"), ALLOTMENT = 2, DEADLINE = 3, RECHECK = true, LIMITED = false).*

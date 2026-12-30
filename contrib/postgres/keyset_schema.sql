@@ -8,7 +8,7 @@
 --
 --   * the revision of a key set increases with every change of its rows and
 --     never goes back;
---   * the real key and the scheme of a generation never change, and a
+--   * the real key of a generation never changes, and a
 --     generation is never deleted. To retire a generation, clear its permissions.
 --
 -- To change a key set only if nobody else changed it, start the transaction
@@ -42,16 +42,12 @@ CREATE TABLE encryption_key_versions (
     -- infinity: a deadline is an instant.
     expires_at timestamptz CHECK (isfinite(expires_at)),
     -- The limit of the real key, equal to max_encryptions of its row in
-    -- encryption_key_usage.
+    -- encryption_key_usage. NULL: no limit; its
+    -- encryptions take no usage slot.
     max_encryptions bigint CHECK (max_encryptions BETWEEN 1 AND 4294967296),
-    -- The scheme the generation seals with: 1 = AES-256-GCM, 2 =
-    -- XAES-256-GCM. Rows of the same key_id name the same scheme, also in
-    -- different key sets. A current generation of scheme 2 needs no limit;
-    -- without one its encryptions take no usage slot.
-    scheme smallint NOT NULL DEFAULT 1 CHECK (scheme IN (1, 2)),
     PRIMARY KEY (key_name, version),
     UNIQUE (key_name, key_id),
-    CHECK (NOT can_encrypt OR (can_decrypt AND expires_at IS NOT NULL AND (max_encryptions IS NOT NULL OR scheme = 2)))
+    CHECK (NOT can_encrypt OR (can_decrypt AND expires_at IS NOT NULL))
 );
 
 -- At most one generation of a key set is the current one.
@@ -85,8 +81,8 @@ BEGIN
     IF TG_OP = 'DELETE' THEN
         RAISE EXCEPTION 'reseal: a generation cannot be deleted; clear its permissions instead';
     END IF;
-    IF NEW.key_name <> OLD.key_name OR NEW.version <> OLD.version OR NEW.key_id <> OLD.key_id OR NEW.scheme <> OLD.scheme THEN
-        RAISE EXCEPTION 'reseal: the key set, the number, the real key and the scheme of a generation cannot change';
+    IF NEW.key_name <> OLD.key_name OR NEW.version <> OLD.version OR NEW.key_id <> OLD.key_id THEN
+        RAISE EXCEPTION 'reseal: the key set, the number and the real key of a generation cannot change';
     END IF;
     RETURN NEW;
 END

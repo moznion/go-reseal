@@ -36,7 +36,7 @@ func decodeAAD(aad []byte) (id, name string, header []byte, ok bool) {
 	if name, ok = field(); !ok {
 		return "", "", nil, false
 	}
-	return id, name, rest, len(rest) == 6
+	return id, name, rest, len(rest) == 5
 }
 
 func TestAADIsInjective(t *testing.T) {
@@ -69,7 +69,7 @@ func TestAADIsInjective(t *testing.T) {
 
 func TestHeaderRoundTrip(t *testing.T) {
 	roundTrip := func(generation uint32) bool {
-		ct := append(reseal.EncodeHeader(generation), make([]byte, 28)...)
+		ct := append(reseal.EncodeHeader(generation), make([]byte, 40)...)
 		got, err := reseal.ParseHeader(ct)
 		if generation == 0 {
 			return err != nil
