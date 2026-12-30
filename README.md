@@ -487,7 +487,10 @@ one statement per `Load`.
 - Give the store's role `SELECT` on the two tables and nothing else, and
   write access to the administrator's role only.
 - After a restore of the database to an older state, give every key set a
-  revision above the highest one the writers have seen. If the restore also
+  revision above the highest one the writers have seen. A process that
+  starts after the restore has seen nothing: pass the lowest revision it
+  may accept as `EngineConfig.MinRevisions`, from a place the restore does
+  not set back, and `NewEngine` refuses an older state. If the restore also
   set back `encryption_key_usage`, slots that were already handed out are
   no longer recorded, and no revision brings them back: stop encrypting with
   the affected real keys and switch to new ones before writing resumes, as
@@ -773,19 +776,41 @@ application or key store.
 
 With a `Scope.ID` that names only the purpose, whoever can write the
 storage can copy the stored value of one record to another record of the
-same purpose, and it decrypts there. To prevent that, put the record's
-identifier into the `Scope.ID`:
+same purpose, and it decrypts there. To prevent that, bind the `Scope` to
+the record with `BoundTo`:
 
 ```go
-scope := reseal.Scope{ID: "account.email.v1/" + userID, KeyName: "pii"}
+purpose := reseal.Scope{ID: "account.email.v1", KeyName: "pii"}
+scope, err := purpose.BoundTo(tenantID, userID)
 stored, err := engine.Encrypt(ctx, scope, email)
 ```
 
-The value then decrypts only under the same identifier. Use an identifier
-that never changes and that the purpose's name cannot be confused with; an
-ID is at most 65535 bytes. An older stored value of the same record still
-decrypts: to detect a roll-back, add a counter of the record that the
-storage cannot set back.
+The value then decrypts only under a `Scope` built from the same purpose
+and the same parts in the same order; anywhere else `Decrypt` fails with
+`ErrAuthenticationFailed`. `BoundTo` writes every part with its length
+into the `Scope.ID`, so that `("ab", "c")` and `("a", "bc")` are
+different records. Use identifiers that never change; the resulting ID is
+at most 65535 bytes. The parts are authenticated, not stored: the reader
+supplies them again.
+
+An older stored value of the same record still decrypts. To detect a
+roll-back, add a part that the storage cannot set back, such as a counter
+of the record that is kept elsewhere.
+
+### Permissions and retirement
+
+`CanEncrypt` and `CanDecrypt` are permissions, and a permission that was
+cleared can be set again:
+
+| Change | Effect | Can it be undone? |
+|---|---|---|
+| Clear `CanEncrypt` | Nothing new is sealed with the generation. | Yes. The usage record of the real key keeps counting, so the limit holds across the pause. |
+| Clear `CanDecrypt` | Values of the generation are not opened by Engines that have applied the change. | Yes: whoever may write the key ledger can set it again. It revokes nothing from a process that already holds the key or the plaintext. |
+| Destroy the real key | No value of the generation is opened again by anyone. | No. With `contrib/awskms` that is deleting the wrapped key, or the KMS key under which it was wrapped. |
+
+A generation that must never be read again is retired for good only by
+destroying its real key. The row of the generation stays in the ledger
+either way: a `Version` is never reused.
 
 ### When a real key is disclosed
 

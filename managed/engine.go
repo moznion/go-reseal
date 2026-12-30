@@ -88,6 +88,18 @@ type EngineConfig struct {
 	// background about this often. It must be shorter than LeaseDuration.
 	// With 0 the caller calls Refresh.
 	PollInterval time.Duration
+	// MinRevisions holds, for key sets of KeyNames, the lowest Revision
+	// the Engine accepts. A lower one is refused like one below a Revision
+	// the Engine has seen: NewEngine fails with ErrStoreUnavailable, and a
+	// later Refresh confirms nothing.
+	//
+	// An Engine remembers the Revisions it has seen only while it runs, so
+	// a process that starts after the store was restored to an older state
+	// would accept that state. To prevent it, keep the Revision that
+	// Status reports in a place the restore does not set back, and pass it
+	// here at the next start. Optional; a key set without an entry accepts
+	// every Revision from 1 on.
+	MinRevisions map[string]uint64
 	// Notifier, when set, makes the background polling refresh soon after
 	// the state of a key set changed instead of at its next turn. It
 	// requires a PollInterval. Optional.
@@ -188,6 +200,8 @@ type keySet struct {
 	// set in a valid state, applied or refused. Nothing below it is
 	// accepted.
 	highest uint64
+	// floor is the lowest Revision the configuration accepts.
+	floor uint64
 	// conflict is set when the store returned a state that contradicts the
 	// applied one: the same Revision with other content, or a higher
 	// Revision that drops a known generation or maps it to another real
@@ -267,8 +281,15 @@ func prepareEngine(cfg EngineConfig, now func() time.Time, wait func(context.Con
 		if _, dup := e.sets[name]; dup {
 			return nil, fmt.Errorf("%w: key names[%d] is a duplicate", ErrInvalidConfig, i)
 		}
-		e.sets[name] = &keySet{name: name}
+		e.sets[name] = &keySet{name: name, floor: cfg.MinRevisions[name]}
 	}
+	for name := range cfg.MinRevisions {
+		if _, ok := e.sets[name]; !ok {
+			return nil, fmt.Errorf("%w: min revisions names a key set that is not in key names", ErrInvalidConfig)
+		}
+	}
+	// The Engine keeps no reference to the caller's map.
+	e.cfg.MinRevisions = nil
 	return e, nil
 }
 
@@ -762,7 +783,7 @@ const (
 // judge says what next is to the key set. The caller holds mu.
 func (s *keySet) judge(next *setState) int {
 	switch {
-	case next.revision < s.highest:
+	case next.revision < s.highest || next.revision < s.floor:
 		return answerOutdated
 	case next.revision > s.highest:
 		if s.state != nil && next.contradicts(s.state) {
