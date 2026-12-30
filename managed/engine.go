@@ -47,6 +47,12 @@ type KeySetState struct {
 	// the same MaxEncryptions. A row with CanEncrypt that leaves it 0
 	// declares that the key has no limit; one without CanEncrypt that
 	// leaves it 0 declares nothing.
+	//
+	// The limit of a real key never changes, also not to none or from none:
+	// another limit needs a new real key. An Engine refuses a state that
+	// changes a limit it applied before. It keeps the limits in memory, so
+	// a new Engine takes the first state it reads as given: whoever
+	// maintains the store preserves the limit across restarts.
 	Versions []reseal.KeyMetadata
 	// Lease, when positive, shortens the lease of this state below
 	// EngineConfig.LeaseDuration. It never lengthens it.
@@ -220,6 +226,11 @@ type Engine struct {
 	// identity holds which key each real key ID sealed with.
 	identity sealed.KeyRegistry
 
+	// limits holds the MaxEncryptions that the applied states ever declared
+	// for a real key, 0 for none. A key keeps it for the life of the
+	// Engine. Only the holder of refreshing uses it.
+	limits map[string]uint64
+
 	// refreshing holds one token: the Refresh that has it runs, the others
 	// wait and can give up when their context ends.
 	refreshing chan struct{}
@@ -325,7 +336,7 @@ func prepareEngine(cfg EngineConfig, now func() time.Time, wait func(context.Con
 	case cfg.Notifier != nil && cfg.PollInterval == 0:
 		return nil, fmt.Errorf("%w: a notifier requires a poll interval", ErrInvalidConfig)
 	}
-	e := &Engine{cfg: cfg, now: now, wait: wait, sets: make(map[string]*keySet, len(cfg.KeyNames)), refreshing: make(chan struct{}, 1), wake: make(chan struct{}, 1), notified: make(chan struct{}, 1)}
+	e := &Engine{cfg: cfg, now: now, wait: wait, sets: make(map[string]*keySet, len(cfg.KeyNames)), limits: make(map[string]uint64), refreshing: make(chan struct{}, 1), wake: make(chan struct{}, 1), notified: make(chan struct{}, 1)}
 	e.cfg.KeyNames = append([]string(nil), cfg.KeyNames...)
 	for i, name := range e.cfg.KeyNames {
 		if !sealed.ValidName(name) {
@@ -627,6 +638,10 @@ func (e *Engine) Close() error {
 //     limits for one real key: against another state of this answer, or
 //     against the state that stays applied for a key set whose answer is
 //     missing, outdated or refused;
+//   - nor does a state that changes the limit this Engine applied for a real
+//     key before, to another one, to none or from none. A row that only
+//     decrypts may leave the limit out; the key keeps it. Another limit
+//     needs a new real key;
 //   - a state that contradicts the applied one — the same Revision with
 //     other content, or a higher Revision in which a generation the Engine
 //     knows is missing or names another real key — is not applied and stops
@@ -715,6 +730,7 @@ func (e *Engine) refresh(ctx context.Context) (renewed bool, err error) {
 		if set.apply(next, start, e.now, e.cfg.LeaseDuration) {
 			confirmed++
 		}
+		e.keepLimits(set)
 	}
 	if confirmed != len(e.sets) {
 		return confirmed > 0, fmt.Errorf("%w: %d of %d key sets confirmed", ErrStoreUnavailable, confirmed, len(e.sets))
@@ -722,9 +738,31 @@ func (e *Engine) refresh(ctx context.Context) (renewed bool, err error) {
 	return true, nil
 }
 
+// declaresLimit reports whether a row says what the limit of its real key
+// is. A row that may encrypt does also when MaxEncryptions is 0, none; any
+// other row without a limit says nothing.
+func declaresLimit(meta reseal.KeyMetadata) bool {
+	return meta.MaxEncryptions != 0 || meta.CanEncrypt
+}
+
+// keepLimits records the limits that the applied state of set declares.
+func (e *Engine) keepLimits(set *keySet) {
+	set.mu.RLock()
+	st := set.state
+	set.mu.RUnlock()
+	if st == nil {
+		return
+	}
+	for _, meta := range st.versions {
+		if declaresLimit(meta) {
+			e.limits[meta.KeyID] = meta.MaxEncryptions
+		}
+	}
+}
+
 // disputedSets returns the key sets whose answered state must not take
 // effect, because the key sets would then declare more than one limit for a
-// real key.
+// real key, or another one than before.
 //
 // What counts is the state each key set would hold after this Refresh: the
 // answered state where it would be applied or extended, and the applied
@@ -772,10 +810,9 @@ func (e *Engine) disputedSets(answered map[*keySet]*setState) map[*keySet]bool {
 }
 
 // disputedKeys returns the real keys for which the key sets declare more
-// than one limit, as reseal.NewStatic refuses them in one ledger. It reads
-// the given state of a key set, or the applied one where none is given.
-// A row that may encrypt declares its limit also when that is 0, none; any
-// other row without a limit declares nothing.
+// than one limit, as reseal.NewStatic refuses them in one ledger, or another
+// limit than an applied state declared before. It reads the given state of a
+// key set, or the applied one where none is given.
 func (e *Engine) disputedKeys(answered map[*keySet]*setState) map[string]struct{} {
 	declared := make(map[string]uint64)
 	var disputed map[string]struct{}
@@ -790,10 +827,14 @@ func (e *Engine) disputedKeys(answered map[*keySet]*setState) map[string]struct{
 			continue
 		}
 		for _, meta := range st.versions {
-			if meta.MaxEncryptions == 0 && !meta.CanEncrypt {
+			if !declaresLimit(meta) {
 				continue
 			}
-			if other, ok := declared[meta.KeyID]; ok && other != meta.MaxEncryptions {
+			other, ok := declared[meta.KeyID]
+			if !ok {
+				other, ok = e.limits[meta.KeyID]
+			}
+			if ok && other != meta.MaxEncryptions {
 				if disputed == nil {
 					disputed = make(map[string]struct{})
 				}

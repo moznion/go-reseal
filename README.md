@@ -187,9 +187,16 @@ for the same `KeyID`. A row with `CanEncrypt` and `MaxEncryptions` 0 declares
 that the key has no limit, so it is rejected next to a row of the same `KeyID`
 that declares one, also when the latter only decrypts. A row without
 `CanEncrypt` may leave it 0. A `managed.Engine` applies the same rule to its
-key sets, at the start and on every refresh. The `Engine` does not count: the
-number of slots that `Consume` grants for the key over its whole life must
-stay within the declared limit.
+key sets, at the start and on every refresh.
+
+The limit of a real key never changes, also not to none or from none: for
+another limit, switch to a new real key. A `managed.Engine` refuses a state
+that changes a limit it applied before, also after an interval in which the
+key only decrypted. It keeps the limits in memory. Across restarts, and
+between deployments of a static ledger, the administrator of the ledger or
+the key set store preserves them. The `Engine` does not count: the number of
+slots that `Consume` grants for the key over its whole life must stay within
+the declared limit.
 
 The `Engine` calls `Consume(ctx, UsageRequest{KeyID, MaxEncryptions})`
 exactly once immediately before each seal of a generation that declares a
@@ -969,8 +976,9 @@ store the application must survive.
   zero bytes, which a provider returns when it reports no error for a key
   it did not find.
 - The usage limit described above. Separate ledgers that use the same real
-  key all declare the same limit for it, or all none: an Engine compares only
-  the rows it is given, and a ledger without the limit seals without taking
+  key all declare the same limit for it, or all none, and keep it for the
+  life of the key, across restarts too: an Engine compares only the rows it
+  is given, and a ledger without the limit seals without taking
   slots.
 - A process that holds usage slots is not copied while it runs. A restored
   snapshot of a virtual machine or a container, a clone or a checkpoint of

@@ -762,7 +762,21 @@
     "name": "engine: an unlimited writable alias of a limited key is accepted",
     "module": ".",
     "file": "managed/engine.go",
-    "old": "if meta.MaxEncryptions == 0 && !meta.CanEncrypt {",
-    "new": "if meta.MaxEncryptions == 0 {"
+    "old": "return meta.MaxEncryptions != 0 || meta.CanEncrypt",
+    "new": "return meta.MaxEncryptions != 0"
+  },
+  {
+    "name": "engine: a real key may change its limit",
+    "module": ".",
+    "file": "managed/engine.go",
+    "old": "\t\t\t\tother, ok = e.limits[meta.KeyID]\n",
+    "new": ""
+  },
+  {
+    "name": "engine: a decrypt-only row clears the limit of its key",
+    "module": ".",
+    "file": "managed/engine.go",
+    "old": "\t\tif declaresLimit(meta) {\n",
+    "new": "\t\t{\n"
   }
 ]

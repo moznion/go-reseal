@@ -1487,11 +1487,21 @@ func TestOneLimitPerRealKey(t *testing.T) {
 	_, err = f.e.Encrypt(ctx, audit, []byte("v"))
 	wantIs(t, err, managed.ErrLeaseExpired)
 
-	// Both declare the new limit: confirmed again.
+	// Both declare the new limit: the real key keeps the one it had.
 	f.store.put(pii(2, 500))
+	wantIs(t, f.e.Refresh(ctx), managed.ErrStoreUnavailable)
+	for _, name := range []string{"pii", "audit"} {
+		if got, _ := f.e.Status(name); got.Revision != 1 {
+			t.Fatalf("%s: %+v", name, got)
+		}
+	}
+
+	// Both declare the old limit: confirmed again.
+	f.store.put(pii(3, 1000))
+	f.store.put(shared(3, 1000))
 	refresh(t, f.e)
 	for _, name := range []string{"pii", "audit"} {
-		if got, _ := f.e.Status(name); got.Revision != 2 {
+		if got, _ := f.e.Status(name); got.Revision != 3 {
 			t.Fatalf("%s: %+v", name, got)
 		}
 	}
@@ -1521,14 +1531,120 @@ func TestRefreshRefusesAnUnlimitedAlias(t *testing.T) {
 		// The states from before stay in effect until their lease ends.
 		mustEncrypt(t, f.e, email, "v")
 		mustEncrypt(t, f.e, audit, "v")
-		// Both declare the same again.
+		// Both agree on the new policy: the real key keeps the one it had.
 		f.store.put(of("pii", 2, limits.after))
+		wantIs(t, f.e.Refresh(ctx), managed.ErrStoreUnavailable)
+		// Both declare the old one again.
+		f.store.put(of("pii", 3, limits.before))
+		f.store.put(of("audit", 3, limits.before))
 		refresh(t, f.e)
 		for _, set := range []string{"pii", "audit"} {
-			if got, _ := f.e.Status(set); got.Revision != 2 {
+			if got, _ := f.e.Status(set); got.Revision != 3 {
 				t.Fatalf("%s, %s: %+v", name, set, got)
 			}
 		}
+	}
+}
+
+// A real key keeps its limit across the Revisions of one key set: no state
+// takes it away, brings one or changes it, also not after an interval in
+// which the key only decrypts and its row says nothing about the limit.
+func TestARealKeyKeepsItsLimit(t *testing.T) {
+	writes := func(revision, limit uint64) managed.KeySetState {
+		r := row("pii", "k1", 1, true)
+		r.MaxEncryptions = limit
+		return state("pii", revision, r)
+	}
+	reads := func(revision, limit uint64) managed.KeySetState {
+		r := row("pii", "k1", 1, false)
+		r.MaxEncryptions = limit
+		return state("pii", revision, r)
+	}
+	for name, tc := range map[string]struct{ first, other uint64 }{
+		"a limit, then none":    {1, 0},
+		"none, then a limit":    {0, 1},
+		"a limit, then higher":  {1, 2},
+		"a limit, then a lower": {2, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newEngine(t, newStore(writes(1, tc.first)), "pii")
+			var limits []uint64
+			f.slots.mu.Lock()
+			f.slots.before = func(req reseal.UsageRequest) { limits = append(limits, req.MaxEncryptions) }
+			f.slots.mu.Unlock()
+			applied := func(revision uint64) {
+				t.Helper()
+				if got, _ := f.e.Status("pii"); got.Revision != revision || got.Conflict {
+					t.Fatalf("%+v, want Revision %d", got, revision)
+				}
+			}
+			refused := func(st managed.KeySetState, revision uint64) {
+				t.Helper()
+				f.store.put(st)
+				wantIs(t, f.e.Refresh(ctx), managed.ErrStoreUnavailable)
+				applied(revision)
+			}
+			accepted := func(st managed.KeySetState) {
+				t.Helper()
+				f.store.put(st)
+				refresh(t, f.e)
+				applied(st.Revision)
+			}
+
+			mustEncrypt(t, f.e, email, "v")
+			refused(writes(2, tc.other), 1)
+			mustEncrypt(t, f.e, email, "v")
+			accepted(writes(3, tc.first))
+			mustEncrypt(t, f.e, email, "v")
+
+			// The row says nothing, twice: the limit is still known.
+			accepted(reads(4, 0))
+			accepted(reads(5, 0))
+			refused(writes(6, tc.other), 5)
+			if tc.other != 0 {
+				refused(reads(7, tc.other), 5)
+			}
+			accepted(writes(8, tc.first))
+			mustEncrypt(t, f.e, email, "v")
+
+			// Another real key starts with a policy of its own.
+			old, next := row("pii", "k1", 1, false), row("pii", "k2", 2, true)
+			old.MaxEncryptions, next.MaxEncryptions = tc.first, tc.other
+			for _, limit := range limits {
+				if limit != tc.first {
+					t.Fatalf("slots were requested with the limits %v", limits)
+				}
+			}
+			accepted(state("pii", 9, old, next))
+			mustEncrypt(t, f.e, email, "v")
+		})
+	}
+}
+
+// A state that is applied counts also when its lease ran out during the
+// Load, so that the key set was not confirmed.
+func TestALimitAppliedTooLateIsKept(t *testing.T) {
+	first := row("pii", "k1", 1, false)
+	first.MaxEncryptions = 0
+	limited := func(revision, limit uint64) managed.KeySetState {
+		r := row("pii", "k1", 1, true)
+		r.MaxEncryptions = limit
+		return state("pii", revision, r)
+	}
+	f := newEngine(t, newStore(state("pii", 1, first)), "pii")
+	late := limited(2, 1)
+	late.Lease = time.Nanosecond
+	f.store.put(late)
+	f.store.set(func(s *fakeStore) { s.during = func() { f.clock.Advance(time.Millisecond) } })
+	wantIs(t, f.e.Refresh(ctx), managed.ErrStoreUnavailable)
+	f.store.set(func(s *fakeStore) { s.during = nil })
+	if got, _ := f.e.Status("pii"); got.Revision != 2 {
+		t.Fatalf("%+v", got)
+	}
+	f.store.put(limited(3, 0))
+	wantIs(t, f.e.Refresh(ctx), managed.ErrStoreUnavailable)
+	if got, _ := f.e.Status("pii"); got.Revision != 2 {
+		t.Fatalf("%+v", got)
 	}
 }
 
