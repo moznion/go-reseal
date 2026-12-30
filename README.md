@@ -901,6 +901,17 @@ spec/mbt-traces.sh joined2 /tmp/traces 500
 RESEAL_MBT_DIR=/tmp/traces go test -run 'Follows?The.*Model' ./managed/
 ```
 
+Calls that run at the same time are checked for linearizability:
+`internal/lincheck` records when each call started and returned and
+searches for one order of the calls, each at some instant of its duration,
+in which a sequential description gives every call its result.
+`TestConsumeIsLinearizable` checks a `managed.UsageBudget` (exactly the
+slots of the limit, and a refusal only when all are spent),
+`TestEncryptAndRefreshAreLinearizable` a `managed.Engine` whose key set
+is switched and revoked while callers encrypt and refresh, and
+`TestAllocateIsLinearizable` the allocators of PostgreSQL, MySQL and
+SQLite with several processes on one usage record.
+
 `quint verify` runs the Apalache model checker and needs Java; `mise.toml`
 pins Java and Node for it. The module `sealWithoutRecheck` omits the deadline
 check after `Consume`. `spec/expect-violation.sh` checks that it violates
