@@ -42,7 +42,7 @@ or retain their inputs, and return no partial result on failure.
 engine, err := reseal.NewStatic(reseal.StaticConfig{
 	Metadata: []reseal.KeyMetadata{{
 		KeyName: "pii", KeyID: "pii-key-001", Version: 1,
-		CanEncrypt: true, CanDecrypt: true,
+		Status:    reseal.KeyCurrent,
 		ExpiresAt: encryptionDeadline, // required for an encryption key
 	}},
 	Keys: keys, // your KeyProvider
@@ -83,7 +83,7 @@ AES-GCM with a nonce the standard library did not generate, which Go refuses
 in that mode: every operation that needs a key fails with
 `ErrKeyUnavailable`.
 
-A key set without a `CanEncrypt` row is read-only: `Decrypt` works, `Encrypt`
+A key set without a `KeyCurrent` row is read-only: `Decrypt` works, `Encrypt`
 and `Reencrypt` fail with `ErrKeyUnavailable`.
 
 Runnable versions of the snippets on this page are in
@@ -93,11 +93,11 @@ Runnable versions of the snippets on this page are in
 
 An `Engine` is immutable. A generation switch is a redeployment:
 
-1. Add the new generation as decrypt-only and deploy it to **every** reader.
+1. Add the new generation as `KeyDecryptOnly` and deploy it to **every** reader.
 2. Stop the old writers and drain their in-flight work, transactions and
    delayed writes.
 3. Rebuild the `Engine` and every `Cipher` with the new generation as the
-   `CanEncrypt` row and the old one as decrypt-only, then resume writes.
+   `KeyCurrent` row and the old one as `KeyDecryptOnly`, then resume writes.
    A `Cipher` created earlier keeps using the `Engine` it came from.
 4. Migrate stored values. The application scans its store and, for each value,
    calls `NeedsRotation` and `Reencrypt`, then writes the result back with
@@ -147,9 +147,9 @@ Destroying key material is a separate, irreversible decision.
 
 ## Encryption deadline
 
-`ExpiresAt` is required on the `CanEncrypt` row. From that instant on,
+`ExpiresAt` is required on the `KeyCurrent` row. From that instant on,
 `Encrypt` and `Reencrypt` fail with `ErrEncryptionExpired`. `Decrypt` keeps
-working while `CanDecrypt` is set, also in a process started after the
+working until the generation is `KeyDisabled`, also in a process started after the
 deadline.
 
 The deadline is an absolute wall-clock instant. A monotonic clock reading in
@@ -224,7 +224,7 @@ that state, with the generations and permissions of that time.
   contradiction. That is the applied `Revision` with other content, or a
   higher `Revision` in which a known generation is missing or names
   another real key. A generation keeps its real key and stays in its key
-  set; to retire it, clear both of its permissions.
+  set; to retire it, set its status to `KeyDisabled`.
 - A state whose lease has already run out when the answer arrives — a slow
   store, or a short lease set by the administrator — is not a confirmation:
   `Refresh` and `NewEngine` return an error.
@@ -266,10 +266,11 @@ one statement per `Load`.
 
 - Triggers increase the revision of a key set with every change of its rows
   and refuse to lower it, to change the real key of a
-  generation and to delete a generation or a key set. To retire a generation, clear its
-  permissions.
-- To switch the current generation, clear `can_encrypt` of the old row and
-  set it on the new one in one transaction. To change a key set only if
+  generation and to delete a generation or a key set. To retire a generation, set its
+  `status` to `disabled`.
+- To switch the current generation, set the `status` of the old row to
+  `decrypt_only` and then that of the new one to `current`, in one
+  transaction. To change a key set only if
   nobody else changed it, begin that transaction with
   `UPDATE encryption_key_sets SET revision = revision + 1 WHERE key_name = $1 AND revision = $2`
   and go on only when it updated a row.
@@ -533,28 +534,26 @@ of the record that is kept elsewhere.
 `StaticConfig.Unbound` and `EngineConfig.Unbound` say what an Engine does
 with a `Scope` that `BoundTo` did not build:
 
-| Policy | `Decrypt`, `NeedsRotation` | `Encrypt`, `Reencrypt` |
-|---|---|---|
-| `RefuseUnbound` (the zero value) | `ErrInvalidScope` | `ErrInvalidScope` |
-| `DecryptUnbound` | allowed | `ErrInvalidScope` |
-| `AllowUnbound` | allowed | allowed |
+| Policy | Every operation with such a `Scope` |
+|---|---|
+| `RefuseUnbound` (the zero value) | fails with `ErrInvalidScope` |
+| `AllowUnbound` | is allowed |
 
-- `DecryptUnbound` serves while values that were stored without a binding
-  are read under their old `Scope` and encrypted again under the `Scope` of
-  their record.
 - `AllowUnbound` serves for values that belong to no record, and for
   callers that put the record into the `ID` themselves.
 - A refused call asks for no key.
 
 ### Permissions and retirement
 
-`CanEncrypt` and `CanDecrypt` are permissions, and a permission that was
-cleared can be set again:
+The `Status` of a generation says what it may be used for: `KeyCurrent`
+encrypts and decrypts, `KeyDecryptOnly` decrypts, and `KeyDisabled`, the
+zero value, does neither. A permission that was taken back can be given
+again:
 
 | Change | Effect | Can it be undone? |
 |---|---|---|
-| Clear `CanEncrypt` | Nothing new is sealed with the generation. | Yes. |
-| Clear `CanDecrypt` | Values of the generation are not opened by Engines that have applied the change. | Yes: whoever may write the key ledger can set it again. It revokes nothing from a process that already holds the key or the plaintext. |
+| Set `KeyDecryptOnly` | Nothing new is sealed with the generation. | Yes. |
+| Set `KeyDisabled` | Values of the generation are not opened by Engines that have applied the change. | Yes: whoever may write the key ledger can set the status again. It revokes nothing from a process that already holds the key or the plaintext. |
 | Destroy the real key | No value of the generation is opened again by anyone. | No. With `contrib/awskms` that is deleting the wrapped key, or the KMS key under which it was wrapped. |
 
 A generation that must never be read again is retired for good only by
@@ -566,8 +565,8 @@ either way: a `Version` is never reused.
 One real key encrypts every value of its generation, and an old generation
 stays readable in backups, replicas and logs after the stored values were
 encrypted again. When a real key is disclosed: switch to a new generation,
-encrypt every value again with `Reencrypt`, clear `CanDecrypt` of the old
-generation, and treat every copy of the old stored values as disclosed.
+encrypt every value again with `Reencrypt`, set the old
+generation to `KeyDisabled`, and treat every copy of the old stored values as disclosed.
 
 ### Keys in memory
 

@@ -165,9 +165,9 @@ var engineKeys = keys{"k1": {1}, "k2": {2}, "k3": {3}, "audit1": {9}}
 var farFuture = time.Date(2031, 1, 1, 0, 0, 0, 0, time.UTC)
 
 func row(name, keyID string, version uint32, write bool) reseal.KeyMetadata {
-	m := reseal.KeyMetadata{KeyName: name, KeyID: keyID, Version: version, CanDecrypt: true}
+	m := reseal.KeyMetadata{KeyName: name, KeyID: keyID, Version: version, Status: reseal.KeyDecryptOnly}
 	if write {
-		m.CanEncrypt, m.ExpiresAt = true, farFuture
+		m.Status, m.ExpiresAt = reseal.KeyCurrent, farFuture
 	}
 	return m
 }
@@ -177,7 +177,7 @@ func state(name string, revision uint64, rows ...reseal.KeyMetadata) managed.Key
 }
 
 // pii at revision 1: generation 1 (k1) is current.
-// retired is a generation without permissions.
+// retired is a disabled generation.
 func retired(keyName, keyID string, version uint32) reseal.KeyMetadata {
 	return reseal.KeyMetadata{KeyName: keyName, KeyID: keyID, Version: version}
 }
@@ -328,9 +328,9 @@ func TestInvalidStatesAreNotApplied(t *testing.T) {
 		"duplicate version":      state("pii", 2, row("pii", "k1", 2, false), good),
 		"key ID used twice":      state("pii", 2, row("pii", "k2", 1, false), good),
 		"two encryption keys":    state("pii", 2, row("pii", "k1", 1, true), good),
-		"write without read": state("pii", 2, func() reseal.KeyMetadata {
+		"unknown status": state("pii", 2, func() reseal.KeyMetadata {
 			m := good
-			m.CanDecrypt = false
+			m.Status = reseal.KeyCurrent + 1
 			return m
 		}()),
 		"write without deadline": state("pii", 2, func() reseal.KeyMetadata {
@@ -432,7 +432,7 @@ func TestSameFormatAsTheCore(t *testing.T) {
 		ct, _ := hex.DecodeString(v.Ciphertext)
 		e, err := managed.NewEngine(ctx, managed.EngineConfig{
 			NoMinRevisions: true, Unbound: reseal.AllowUnbound,
-			Store:    newStore(state(v.KeyName, 1, reseal.KeyMetadata{KeyName: v.KeyName, KeyID: "vector", Version: v.Generation, CanDecrypt: true})),
+			Store:    newStore(state(v.KeyName, 1, reseal.KeyMetadata{KeyName: v.KeyName, KeyID: "vector", Version: v.Generation, Status: reseal.KeyDecryptOnly})),
 			Keys:     keys{"vector": key},
 			KeyNames: []string{v.KeyName}, LeaseDuration: lease, LoadTimeout: loadTimeout,
 		})
@@ -668,7 +668,7 @@ func TestRevocation(t *testing.T) {
 	}
 
 	unreadable := row("pii", "k2", 2, false)
-	unreadable.CanDecrypt = false
+	unreadable.Status = reseal.KeyDisabled
 	f.store.put(state("pii", 3, row("pii", "k1", 1, false), unreadable))
 	refresh(t, f.e)
 	_, err = f.e.Decrypt(ctx, email, v2)
@@ -813,7 +813,7 @@ func TestRemappedReadableGenerationIsRefused(t *testing.T) {
 	wantIs(t, err, reseal.ErrKeyUnavailable)
 	mustDecrypt(t, f.e, email, old, "old")
 
-	// Retiring a generation by clearing its permissions and adding a new
+	// Retiring a generation by disabling it and adding a new
 	// one is no contradiction.
 	f.store.put(state("pii", 4, retired("pii", "k1", 1), row("pii", "k2", 2, false), row("pii", "k3", 3, true)))
 	refresh(t, f.e)
@@ -1189,7 +1189,7 @@ func TestStateChangeWhileResolvingTheKey(t *testing.T) {
 	provider.during = func(string) {
 		once.Do(func() {
 			unreadable := row("pii", "k1", 1, false)
-			unreadable.CanDecrypt = false
+			unreadable.Status = reseal.KeyDisabled
 			store.put(state("pii", 3, unreadable, row("pii", "k2", 2, true)))
 			refresh(t, e)
 		})

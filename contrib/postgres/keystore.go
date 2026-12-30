@@ -36,7 +36,7 @@ var ErrNotPrimary = errors.New("reseal/postgres: the database is in recovery")
 // temporary table comes before every schema of the search_path.
 const loadKeySets = `
 SELECT pg_is_in_recovery(), s.key_name, s.revision, s.lease_seconds,
-       v.version, v.key_id, v.can_encrypt, v.can_decrypt, v.expires_at
+       v.version, v.key_id, v.status, v.expires_at
 FROM encryption_key_sets AS s
 LEFT JOIN encryption_key_versions AS v ON v.key_name = s.key_name
 WHERE s.key_name IN (SELECT jsonb_array_elements_text($1::jsonb))
@@ -101,7 +101,7 @@ func (s *KeyStore) Load(ctx context.Context, keyNames []string) ([]managed.KeySe
 	for rows.Next() {
 		var r keySetRow
 		if err := rows.Scan(&r.recovery, &r.keyName, &r.revision, &r.lease,
-			&r.version, &r.keyID, &r.canEncrypt, &r.canDecrypt, &r.expiresAt); err != nil {
+			&r.version, &r.keyID, &r.status, &r.expiresAt); err != nil {
 			return nil, fmt.Errorf("reseal/postgres: load key sets: %w", err)
 		}
 		if r.recovery {
@@ -142,15 +142,21 @@ func (s *KeyStore) Load(ctx context.Context, keyNames []string) ([]managed.KeySe
 
 // keySetRow is one row of loadKeySets.
 type keySetRow struct {
-	recovery   bool
-	keyName    string
-	revision   int64
-	lease      sql.NullInt64
-	version    sql.NullInt64
-	keyID      sql.NullString
-	canEncrypt sql.NullBool
-	canDecrypt sql.NullBool
-	expiresAt  sql.NullTime
+	recovery  bool
+	keyName   string
+	revision  int64
+	lease     sql.NullInt64
+	version   sql.NullInt64
+	keyID     sql.NullString
+	status    sql.NullString
+	expiresAt sql.NullTime
+}
+
+// keyStatuses holds the values of the column status.
+var keyStatuses = map[string]reseal.KeyStatus{
+	"current":      reseal.KeyCurrent,
+	"decrypt_only": reseal.KeyDecryptOnly,
+	"disabled":     reseal.KeyDisabled,
 }
 
 // maxLeaseSeconds is the longest lease that fits a time.Duration.
@@ -172,16 +178,16 @@ func (r *keySetRow) state() (managed.KeySetState, bool) {
 }
 
 func (r *keySetRow) metadata() (reseal.KeyMetadata, bool) {
-	if r.version.Int64 < 1 || r.version.Int64 > math.MaxUint32 || !r.keyID.Valid ||
-		!r.canEncrypt.Valid || !r.canDecrypt.Valid {
+	// The zero value of a missing status is no key of the map either.
+	status, known := keyStatuses[r.status.String]
+	if r.version.Int64 < 1 || r.version.Int64 > math.MaxUint32 || !r.keyID.Valid || !known {
 		return reseal.KeyMetadata{}, false
 	}
 	meta := reseal.KeyMetadata{
-		KeyName:    r.keyName,
-		KeyID:      r.keyID.String,
-		Version:    uint32(r.version.Int64),
-		CanEncrypt: r.canEncrypt.Bool,
-		CanDecrypt: r.canDecrypt.Bool,
+		KeyName: r.keyName,
+		KeyID:   r.keyID.String,
+		Version: uint32(r.version.Int64),
+		Status:  status,
 	}
 	if r.expiresAt.Valid {
 		meta.ExpiresAt = r.expiresAt.Time

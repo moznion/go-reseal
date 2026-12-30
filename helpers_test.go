@@ -97,11 +97,11 @@ func (k *testKeys) TotalCalls() int {
 }
 
 func rw(name, keyID string, version uint32) reseal.KeyMetadata {
-	return reseal.KeyMetadata{KeyName: name, KeyID: keyID, Version: version, CanEncrypt: true, CanDecrypt: true, ExpiresAt: expiry}
+	return reseal.KeyMetadata{KeyName: name, KeyID: keyID, Version: version, Status: reseal.KeyCurrent, ExpiresAt: expiry}
 }
 
 func ro(name, keyID string, version uint32) reseal.KeyMetadata {
-	return reseal.KeyMetadata{KeyName: name, KeyID: keyID, Version: version, CanDecrypt: true}
+	return reseal.KeyMetadata{KeyName: name, KeyID: keyID, Version: version, Status: reseal.KeyDecryptOnly}
 }
 
 func mustEngine(t testing.TB, clock *fakeClock, keys reseal.KeyProvider, rows ...reseal.KeyMetadata) *reseal.Engine {

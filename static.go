@@ -48,13 +48,11 @@ type KeyMetadata struct {
 	// Version is the generation stored in the ciphertext header. 0 is
 	// reserved.
 	Version uint32
-	// CanEncrypt marks the current generation of the key set. At most one
-	// row per key set may set it, and that row must also set CanDecrypt.
-	CanEncrypt bool
-	// CanDecrypt allows decrypting values of this generation.
-	CanDecrypt bool
-	// ExpiresAt is the encryption deadline. It is required when CanEncrypt
-	// is set. From this instant on, Encrypt and Reencrypt fail with
+	// Status says what the generation may be used for. The zero value,
+	// KeyDisabled, allows nothing.
+	Status KeyStatus
+	// ExpiresAt is the encryption deadline. It is required for
+	// KeyCurrent. From this instant on, Encrypt and Reencrypt fail with
 	// ErrEncryptionExpired; decryption is not affected.
 	//
 	// The deadline is an absolute wall-clock instant. NewStatic drops a
@@ -65,6 +63,22 @@ type KeyMetadata struct {
 	// wall clock that is set back is not detected.
 	ExpiresAt time.Time
 }
+
+// KeyStatus says what a generation of a key set may be used for. A status
+// can change in every direction: a generation that was taken back can be
+// allowed again. Its row stays in the ledger whatever the status.
+type KeyStatus int
+
+const (
+	// KeyDisabled allows neither encryption nor decryption. It is the zero
+	// value.
+	KeyDisabled KeyStatus = iota
+	// KeyDecryptOnly allows decrypting values of the generation.
+	KeyDecryptOnly
+	// KeyCurrent marks the current generation of the key set: it encrypts
+	// until ExpiresAt, and decrypts. At most one row per key set has it.
+	KeyCurrent
+)
 
 // KeyProvider supplies key material by real key ID.
 //
@@ -106,7 +120,7 @@ func (s *keySet) readable(generation uint32) (KeyMetadata, error) {
 	if !ok {
 		return KeyMetadata{}, errorf(ErrKeyUnavailable, "unknown generation %d", generation)
 	}
-	if !meta.CanDecrypt {
+	if meta.Status == KeyDisabled {
 		return KeyMetadata{}, errorf(ErrKeyUnavailable, "generation %d is not allowed to decrypt", generation)
 	}
 	return meta, nil
@@ -135,12 +149,12 @@ type Engine struct {
 // NewStatic validates and copies the ledger of cfg and returns an Engine.
 //
 // It fails with ErrInvalidConfig when the ledger is empty, Keys is nil, a
-// KeyName is malformed, a KeyID is empty, a Version is 0, a (KeyName,
-// Version) pair or a KeyID repeats within a key set, or a key set has more
-// than one CanEncrypt row. A CanEncrypt row additionally requires
-// CanDecrypt and a non-zero ExpiresAt.
+// KeyName is malformed, a KeyID is empty, a Version is 0, a Status is none of
+// the three, a (KeyName, Version) pair or a KeyID repeats within a key set, or
+// a key set has more than one KeyCurrent row. A KeyCurrent row additionally
+// requires a non-zero ExpiresAt.
 //
-// A key set without a CanEncrypt row is read-only: Encrypt and Reencrypt fail
+// A key set without a KeyCurrent row is read-only: Encrypt and Reencrypt fail
 // with ErrKeyUnavailable. An ExpiresAt in the past is accepted so that a
 // process can restart and keep decrypting after the deadline.
 //
@@ -185,16 +199,18 @@ func newStatic(cfg StaticConfig, now func() time.Time) (*Engine, error) {
 		if _, dup := usedKeyIDs[setKey{meta.KeyName, meta.KeyID}]; dup {
 			return nil, errorf(ErrInvalidConfig, "metadata[%d]: key ID is already used by another version of its key set", i)
 		}
-		if meta.CanEncrypt {
+		switch meta.Status {
+		case KeyDisabled, KeyDecryptOnly:
+		case KeyCurrent:
 			switch {
-			case !meta.CanDecrypt:
-				return nil, errorf(ErrInvalidConfig, "metadata[%d]: an encryption key must also be allowed to decrypt", i)
 			case meta.ExpiresAt.IsZero():
 				return nil, errorf(ErrInvalidConfig, "metadata[%d]: an encryption key requires an encryption deadline", i)
 			case set.current != 0:
 				return nil, errorf(ErrInvalidConfig, "metadata[%d]: its key set has more than one encryption key", i)
 			}
 			set.current = meta.Version
+		default:
+			return nil, errorf(ErrInvalidConfig, "metadata[%d]: unknown status", i)
 		}
 		// Round(0) drops the monotonic clock reading: the deadline is a
 		// wall-clock instant however the caller built it.

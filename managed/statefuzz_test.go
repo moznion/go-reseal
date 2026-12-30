@@ -93,12 +93,12 @@ func (s *fuzzStore) publish(set int, detail byte, start time.Time) {
 	for v := uint32(1); v <= uint32(n); v++ {
 		m := reseal.KeyMetadata{KeyName: name, KeyID: realKeys[v-1], Version: v}
 		if v == current {
-			m.CanDecrypt, m.CanEncrypt, m.ExpiresAt = true, true, farFuture
+			m.Status, m.ExpiresAt = reseal.KeyCurrent, farFuture
 			if detail&0x80 != 0 {
 				m.ExpiresAt = start.Add(5 * time.Minute)
 			}
-		} else {
-			m.CanDecrypt = detail>>(3+v)&1 != 0
+		} else if detail>>(3+v)&1 != 0 {
+			m.Status = reseal.KeyDecryptOnly
 		}
 		rows = append(rows, m)
 	}
@@ -116,7 +116,7 @@ func rowOf(st managed.KeySetState, version uint32) (reseal.KeyMetadata, bool) {
 
 func currentOf(st managed.KeySetState) (reseal.KeyMetadata, bool) {
 	for _, m := range st.Versions {
-		if m.CanEncrypt {
+		if m.Status == reseal.KeyCurrent {
 			return m, true
 		}
 	}
@@ -270,7 +270,7 @@ func FuzzEngineStates(f *testing.F) {
 				// Only the real key of the generation opens it.
 				reader, err := reseal.NewStatic(reseal.StaticConfig{
 					Unbound:  reseal.AllowUnbound,
-					Metadata: []reseal.KeyMetadata{{KeyName: name, KeyID: cur.KeyID, Version: cur.Version, CanDecrypt: true}},
+					Metadata: []reseal.KeyMetadata{{KeyName: name, KeyID: cur.KeyID, Version: cur.Version, Status: reseal.KeyDecryptOnly}},
 					Keys:     fuzzKeys,
 				})
 				if err != nil {
@@ -293,7 +293,7 @@ func FuzzEngineStates(f *testing.F) {
 				if err == nil {
 					m, ok := rowOf(store.history[own.name][st.Revision-1], generationOf(v.ct))
 					switch {
-					case !ok || !m.CanDecrypt:
+					case !ok || m.Status == reseal.KeyDisabled:
 						t.Fatalf("%s: opened with generation %d, which Revision %d does not allow to read", own.name, generationOf(v.ct), st.Revision)
 					case !bytes.Equal(pt, v.plaintext):
 						t.Fatalf("%s: opened to another plaintext", own.name)

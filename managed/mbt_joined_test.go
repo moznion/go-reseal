@@ -227,9 +227,9 @@ func joinedScope(s int64) reseal.Scope {
 func joinedState(m joinedModel, s, revision int64) managed.KeySetState {
 	rows := make([]reseal.KeyMetadata, 0, 2)
 	for v := int64(1); v <= 2; v++ {
-		row := reseal.KeyMetadata{KeyName: joinedSet(s), KeyID: joinedKey(v), Version: uint32(v), CanDecrypt: true}
+		row := reseal.KeyMetadata{KeyName: joinedSet(s), KeyID: joinedKey(v), Version: uint32(v), Status: reseal.KeyDecryptOnly}
 		if v == m.num("keyOf", s, revision) && m.flag("writable", s, revision) {
-			row.CanEncrypt, row.ExpiresAt = true, farFuture
+			row.Status, row.ExpiresAt = reseal.KeyCurrent, farFuture
 		}
 		rows = append(rows, row)
 	}

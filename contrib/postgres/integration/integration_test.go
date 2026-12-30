@@ -86,7 +86,7 @@ func TestManagedEngineOnPostgres(t *testing.T) {
 	}
 	expires := time.Now().Add(time.Hour)
 	exec("INSERT INTO encryption_key_sets (key_name) VALUES ('pii')")
-	exec("INSERT INTO encryption_key_versions (key_name, version, key_id, can_encrypt, expires_at) VALUES ('pii', 1, 'k1', true, $1)", expires)
+	exec("INSERT INTO encryption_key_versions (key_name, version, key_id, status, expires_at) VALUES ('pii', 1, 'k1', 'current', $1)", expires)
 
 	store, err := postgres.NewKeyStore(db)
 	if err != nil {
@@ -118,13 +118,13 @@ func TestManagedEngineOnPostgres(t *testing.T) {
 	}
 	for _, q := range []string{
 		"INSERT INTO encryption_key_versions (key_name, version, key_id) VALUES ('pii', 2, 'k2')",
-		"UPDATE encryption_key_versions SET can_encrypt = false WHERE key_name = 'pii' AND version = 1",
+		"UPDATE encryption_key_versions SET status = 'decrypt_only' WHERE key_name = 'pii' AND version = 1",
 	} {
 		if _, err := tx.Exec(q); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, err := tx.Exec("UPDATE encryption_key_versions SET can_encrypt = true, expires_at = $1 WHERE key_name = 'pii' AND version = 2", expires); err != nil {
+	if _, err := tx.Exec("UPDATE encryption_key_versions SET status = 'current', expires_at = $1 WHERE key_name = 'pii' AND version = 2", expires); err != nil {
 		t.Fatal(err)
 	}
 	// Not committed yet: a refresh confirms the old state.
@@ -159,7 +159,7 @@ func TestManagedEngineOnPostgres(t *testing.T) {
 	}
 
 	// Revocation of writing: reading goes on.
-	exec("UPDATE encryption_key_versions SET can_encrypt = false WHERE key_name = 'pii' AND version = 2")
+	exec("UPDATE encryption_key_versions SET status = 'decrypt_only' WHERE key_name = 'pii' AND version = 2")
 	if err := e.Refresh(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -195,7 +195,7 @@ func TestPollingOnPostgres(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := db.Exec("INSERT INTO encryption_key_versions (key_name, version, key_id, can_encrypt, expires_at) VALUES ('pii', 1, 'k1', true, $1), ('pii', 2, 'k2', false, $1)", expires); err != nil {
+	if _, err := db.Exec("INSERT INTO encryption_key_versions (key_name, version, key_id, status, expires_at) VALUES ('pii', 1, 'k1', 'current', $1), ('pii', 2, 'k2', 'decrypt_only', $1)", expires); err != nil {
 		t.Fatal(err)
 	}
 	store, err := postgres.NewKeyStore(db)
@@ -216,8 +216,8 @@ func TestPollingOnPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, q := range []string{
-		"UPDATE encryption_key_versions SET can_encrypt = false WHERE key_name = 'pii' AND version = 1",
-		"UPDATE encryption_key_versions SET can_encrypt = true WHERE key_name = 'pii' AND version = 2",
+		"UPDATE encryption_key_versions SET status = 'decrypt_only' WHERE key_name = 'pii' AND version = 1",
+		"UPDATE encryption_key_versions SET status = 'current' WHERE key_name = 'pii' AND version = 2",
 	} {
 		if _, err := tx.Exec(q); err != nil {
 			t.Fatal(err)

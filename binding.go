@@ -134,31 +134,16 @@ const (
 	// RefuseUnbound refuses every operation with a Scope that BoundTo did
 	// not build, with ErrInvalidScope. It is the zero value.
 	RefuseUnbound UnboundScopes = iota
-	// DecryptUnbound lets Decrypt and NeedsRotation use such a Scope, and
-	// refuses Encrypt and Reencrypt: for reading the values that were
-	// stored without a binding while they are encrypted again under a
-	// Scope of BoundTo.
-	DecryptUnbound
-	// AllowUnbound allows such a Scope everywhere: for values that belong
-	// to no record, and for callers that bind the record in the ID
-	// themselves.
+	// AllowUnbound allows such a Scope: for values that belong to no
+	// record, and for callers that bind the record in the ID themselves.
 	AllowUnbound
 )
 
-// Allows reports whether the policy lets an operation use scope; sealing
-// says whether the operation encrypts. It serves the Engines of this
-// module.
-func (u UnboundScopes) Allows(scope Scope, sealing bool) bool {
-	switch {
-	case scope.Bound():
-		return true
-	case u == AllowUnbound:
-		return true
-	case u == DecryptUnbound:
-		return !sealing
-	}
-	return false
+// Allows reports whether the policy lets an operation use scope. It serves
+// the Engines of this module.
+func (u UnboundScopes) Allows(scope Scope) bool {
+	return u == AllowUnbound || scope.Bound()
 }
 
-// Valid reports whether u is one of the three policies.
+// Valid reports whether u is one of the two policies.
 func (u UnboundScopes) Valid() bool { return u >= RefuseUnbound && u <= AllowUnbound }

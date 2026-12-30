@@ -9,7 +9,7 @@ import (
 )
 
 // By default a managed Engine refuses a Scope that is bound to no record;
-// the two other policies allow it for reading, or for everything.
+// the other policy allows it.
 func TestUnboundScopes(t *testing.T) {
 	record, err := email.BoundTo("user-1")
 	if err != nil {
@@ -32,10 +32,9 @@ func TestUnboundScopes(t *testing.T) {
 		t.Fatal(err)
 	}
 	old := mustEncrypt(t, writer, email, "v")
-	for policy, allowed := range map[reseal.UnboundScopes]struct{ read, seal bool }{
-		reseal.RefuseUnbound:  {false, false},
-		reseal.DecryptUnbound: {true, false},
-		reseal.AllowUnbound:   {true, true},
+	for policy, allowed := range map[reseal.UnboundScopes]bool{
+		reseal.RefuseUnbound: false,
+		reseal.AllowUnbound:  true,
 	} {
 		e, keys, err := build(policy)
 		if err != nil {
@@ -48,23 +47,23 @@ func TestUnboundScopes(t *testing.T) {
 			}
 		}
 		_, err = e.Decrypt(ctx, email, old)
-		check("Decrypt", allowed.read, err)
+		check("Decrypt", allowed, err)
 		reads := keys.Calls("k1")
 		_, err = e.NeedsRotation(ctx, email, old)
-		check("NeedsRotation", allowed.read, err)
+		check("NeedsRotation", allowed, err)
 		_, err = e.For(email)
-		check("For", allowed.read, err)
+		check("For", allowed, err)
 		out, err := e.Encrypt(ctx, email, []byte("v"))
-		check("Encrypt", allowed.seal, err)
+		check("Encrypt", allowed, err)
 		again, err := e.Reencrypt(ctx, email, old)
-		check("Reencrypt", allowed.seal, err)
-		if !allowed.seal && (out != nil || again != nil || keys.Calls("k1") != reads) {
+		check("Reencrypt", allowed, err)
+		if !allowed && (out != nil || again != nil || keys.Calls("k1") != reads) {
 			t.Errorf("policy %d: a refused call returned a value or reached the key provider", policy)
 		}
 		// A bound Scope works under every policy.
 		mustDecrypt(t, e, record, mustEncrypt(t, e, record, "v"), "v")
 	}
-	for _, policy := range []reseal.UnboundScopes{-1, 3} {
+	for _, policy := range []reseal.UnboundScopes{-1, 2} {
 		if e, _, err := build(policy); !errors.Is(err, managed.ErrInvalidConfig) || e != nil {
 			t.Errorf("policy %d: %v", policy, err)
 		}

@@ -28,7 +28,7 @@ func Example() {
 	engine, err := reseal.NewStatic(reseal.StaticConfig{
 		Metadata: []reseal.KeyMetadata{{
 			KeyName: "pii", KeyID: "pii-key-001", Version: 1,
-			CanEncrypt: true, CanDecrypt: true,
+			Status:    reseal.KeyCurrent,
 			ExpiresAt: time.Now().Add(90 * 24 * time.Hour),
 		}},
 		Keys: exampleKeys{"pii-key-001": {1, 2, 3}}, // test-only key
@@ -104,7 +104,7 @@ func Example_rotation() {
 
 	// 1. Generation 1 is current.
 	before := build(
-		reseal.KeyMetadata{KeyName: "pii", KeyID: "pii-key-001", Version: 1, CanEncrypt: true, CanDecrypt: true, ExpiresAt: deadline},
+		reseal.KeyMetadata{KeyName: "pii", KeyID: "pii-key-001", Version: 1, Status: reseal.KeyCurrent, ExpiresAt: deadline},
 	)
 	stored, err := before.Encrypt(ctx, scope, []byte("alice@example.com"))
 	if err != nil {
@@ -116,8 +116,8 @@ func Example_rotation() {
 	//    the old writers, drain their work, and rebuild the Engine with
 	//    generation 2 as current. Generation 1 stays decrypt-only.
 	after := build(
-		reseal.KeyMetadata{KeyName: "pii", KeyID: "pii-key-001", Version: 1, CanDecrypt: true},
-		reseal.KeyMetadata{KeyName: "pii", KeyID: "pii-key-002", Version: 2, CanEncrypt: true, CanDecrypt: true, ExpiresAt: deadline},
+		reseal.KeyMetadata{KeyName: "pii", KeyID: "pii-key-001", Version: 1, Status: reseal.KeyDecryptOnly},
+		reseal.KeyMetadata{KeyName: "pii", KeyID: "pii-key-002", Version: 2, Status: reseal.KeyCurrent, ExpiresAt: deadline},
 	)
 
 	// 3. Migrate: the application scans its store, and for each candidate
@@ -139,7 +139,7 @@ func Example_rotation() {
 	// 4. Only after every stored value, backup and replica no longer needs
 	//    generation 1 may the ledger drop it.
 	final := build(
-		reseal.KeyMetadata{KeyName: "pii", KeyID: "pii-key-002", Version: 2, CanEncrypt: true, CanDecrypt: true, ExpiresAt: deadline},
+		reseal.KeyMetadata{KeyName: "pii", KeyID: "pii-key-002", Version: 2, Status: reseal.KeyCurrent, ExpiresAt: deadline},
 	)
 	plaintext, err := final.Decrypt(ctx, scope, stored)
 	if err != nil {
@@ -159,7 +159,7 @@ func Example_migrationFailure() {
 	scope := bound(reseal.Scope{ID: "account.email.v1", KeyName: "pii"}, "user-42")
 	keys := exampleKeys{"pii-key-001": {1}, "pii-key-002": {2}} // test-only keys
 	deadline := time.Now().Add(90 * 24 * time.Hour)
-	old := reseal.KeyMetadata{KeyName: "pii", KeyID: "pii-key-001", Version: 1, CanEncrypt: true, CanDecrypt: true, ExpiresAt: deadline}
+	old := reseal.KeyMetadata{KeyName: "pii", KeyID: "pii-key-001", Version: 1, Status: reseal.KeyCurrent, ExpiresAt: deadline}
 	writer, err := reseal.NewStatic(reseal.StaticConfig{
 		Metadata: []reseal.KeyMetadata{old}, Keys: keys,
 	})
@@ -172,11 +172,11 @@ func Example_migrationFailure() {
 	}
 
 	// The encryption deadline of the new key has passed.
-	old.CanEncrypt = false
+	old.Status = reseal.KeyDecryptOnly
 	migrator, err := reseal.NewStatic(reseal.StaticConfig{
 		Metadata: []reseal.KeyMetadata{
 			old,
-			{KeyName: "pii", KeyID: "pii-key-002", Version: 2, CanEncrypt: true, CanDecrypt: true, ExpiresAt: time.Now().Add(-time.Hour)},
+			{KeyName: "pii", KeyID: "pii-key-002", Version: 2, Status: reseal.KeyCurrent, ExpiresAt: time.Now().Add(-time.Hour)},
 		},
 		Keys: keys,
 	})
@@ -214,64 +214,39 @@ func Example_migrationFailure() {
 	// writes: 0, stored value still reads: alice@example.com
 }
 
-// Values that were stored under a Scope without a record are moved to a
-// bound one: with DecryptUnbound the Engine still reads them and seals
-// nothing new that way.
-func Example_bindingStoredValues() {
+// A value is bound to its record: copied to another record, it does not
+// decrypt. An Engine refuses a Scope without a record.
+func Example_binding() {
 	ctx := context.Background()
-	build := func(unbound reseal.UnboundScopes) *reseal.Engine {
-		engine, err := reseal.NewStatic(reseal.StaticConfig{
-			Metadata: []reseal.KeyMetadata{{
-				KeyName: "pii", KeyID: "pii-key-001", Version: 1,
-				CanEncrypt: true, CanDecrypt: true,
-				ExpiresAt: time.Now().Add(90 * 24 * time.Hour),
-			}},
-			Keys:    exampleKeys{"pii-key-001": {1, 2, 3}}, // test-only key
-			Unbound: unbound,
-		})
-		if err != nil {
-			panic(err)
-		}
-		return engine
+	engine, err := reseal.NewStatic(reseal.StaticConfig{
+		Metadata: []reseal.KeyMetadata{{
+			KeyName: "pii", KeyID: "pii-key-001", Version: 1,
+			Status:    reseal.KeyCurrent,
+			ExpiresAt: time.Now().Add(90 * 24 * time.Hour),
+		}},
+		Keys: exampleKeys{"pii-key-001": {1, 2, 3}}, // test-only key
+	})
+	if err != nil {
+		panic(err)
 	}
 	purpose := reseal.Scope{ID: "account.email.v1", KeyName: "pii"}
 
-	// A value from before: every record of the purpose shares its Scope.
-	old, err := build(reseal.AllowUnbound).Encrypt(ctx, purpose, []byte("alice@example.com"))
+	stored, err := engine.Encrypt(ctx, bound(purpose, "user-1"), []byte("alice@example.com"))
 	if err != nil {
 		panic(err)
 	}
-
-	// The migration reads it under the old Scope and stores it under the
-	// Scope of its record.
-	engine := build(reseal.DecryptUnbound)
-	plaintext, err := engine.Decrypt(ctx, purpose, old)
-	if err != nil {
-		panic(err)
-	}
-	stored, err := engine.Encrypt(ctx, bound(purpose, "user-1"), plaintext)
-	if err != nil {
-		panic(err)
-	}
-	_, err = engine.Encrypt(ctx, purpose, plaintext)
-	fmt.Println("sealing without a record is refused:", errors.Is(err, reseal.ErrInvalidScope))
-
-	// Afterwards the default policy serves: the value reads for its
-	// record, and not when it is copied to another one.
-	engine = build(reseal.RefuseUnbound)
-	plaintext, err = engine.Decrypt(ctx, bound(purpose, "user-1"), stored)
+	plaintext, err := engine.Decrypt(ctx, bound(purpose, "user-1"), stored)
 	if err != nil {
 		panic(err)
 	}
 	fmt.Printf("%s\n", plaintext)
 	_, err = engine.Decrypt(ctx, bound(purpose, "user-2"), stored)
 	fmt.Println("copied to another record:", errors.Is(err, reseal.ErrAuthenticationFailed))
-	_, err = engine.Decrypt(ctx, purpose, old)
-	fmt.Println("the old value without its migration:", errors.Is(err, reseal.ErrInvalidScope))
+	_, err = engine.Encrypt(ctx, purpose, []byte("alice@example.com"))
+	fmt.Println("sealing without a record is refused:", errors.Is(err, reseal.ErrInvalidScope))
 
 	// Output:
-	// sealing without a record is refused: true
 	// alice@example.com
 	// copied to another record: true
-	// the old value without its migration: true
+	// sealing without a record is refused: true
 }
