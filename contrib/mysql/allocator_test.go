@@ -304,20 +304,20 @@ func TestDeclaredLimitMustMatchTheRecord(t *testing.T) {
 	if n, err := a.Allocate(ctx, "k", 100, 10); err != nil || n != 10 {
 		t.Fatalf("got %d, %v", n, err)
 	}
-	// Also after slots were granted, and after the administrator changed
-	// the recorded limit: the old declaration no longer matches.
+	// Also after slots were granted. The recorded limit cannot be changed
+	// to match another declaration.
 	n, err := a.Allocate(ctx, "k", 4, 10)
 	notGranted(t, "declared 4 after a grant", n, err)
-	if _, err := db.Exec("UPDATE encryption_key_usage SET max_encryptions = 50 WHERE key_id = 'k'"); err != nil {
-		t.Fatal(err)
+	for _, limit := range []int{50, 101} {
+		if _, err := db.Exec(fmt.Sprintf("UPDATE encryption_key_usage SET max_encryptions = %d WHERE key_id = 'k'", limit)); err == nil {
+			t.Fatalf("the limit was changed to %d", limit)
+		}
 	}
-	n, err = a.Allocate(ctx, "k", 100, 10)
-	notGranted(t, "old limit", n, err)
-	if n, err := a.Allocate(ctx, "k", 50, 100); err != nil || n != 40 {
-		t.Fatalf("got %d, %v, want the 40 that are left", n, err)
+	if n, err := a.Allocate(ctx, "k", 100, 100); err != nil || n != 90 {
+		t.Fatalf("got %d, %v, want the 90 that are left", n, err)
 	}
-	if allocated(t, db, "k") != 50 {
-		t.Fatalf("allocated %d, want 50", allocated(t, db, "k"))
+	if allocated(t, db, "k") != 100 {
+		t.Fatalf("allocated %d, want 100", allocated(t, db, "k"))
 	}
 }
 
@@ -523,9 +523,9 @@ func TestRandomRequestsMatchTheModel(t *testing.T) {
 				t.Fatal(err)
 			}
 		default:
-			m.limit += uint64(r.Intn(5))
-			if _, err := db.Exec("UPDATE encryption_key_usage SET max_encryptions = ? WHERE key_id = ?", m.limit, []byte(id)); err != nil {
-				t.Fatal(err)
+			// The limit of a record does not change.
+			if _, err := db.Exec("UPDATE encryption_key_usage SET max_encryptions = ? WHERE key_id = ?", m.limit+uint64(r.Intn(5))+1, []byte(id)); err == nil {
+				t.Fatalf("seed %d, step %d: the limit of %q was raised", seed, step, id)
 			}
 		}
 		for id, m := range model {

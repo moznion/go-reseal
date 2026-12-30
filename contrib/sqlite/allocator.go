@@ -42,7 +42,10 @@
 // record it saw committed for each real key, and reports
 // [ErrRecordWentBack] for the key from then on when the record shows less.
 // This finds only what the running process saw: a process that starts
-// after the restore is not covered.
+// after the restore is not covered. Neither is a file that is written over
+// in place while a process has it open, which SQLite does not support: the
+// process can go on with the pages it holds in memory, and then sees
+// nothing of the older record.
 //
 // The Allocator recognizes its file by device and inode number. A file
 // system can give the number of a removed file to the next file that is
@@ -111,9 +114,9 @@
 // component trusted with the usage record.
 //
 // The triggers of [Schema] refuse the statements that would hand out slots
-// a second time by mistake: lowering allocated, changing the key ID of a
-// row, deleting a row, and inserting a row for a key that has one, also
-// with OR REPLACE. They guard against mistakes, not against a process that
+// a second time by mistake: lowering allocated, changing the key ID or the
+// limit of a row, deleting a row, and inserting a row for a key that has
+// one, also with OR REPLACE. They guard against mistakes, not against a process that
 // may change the schema of the file.
 //
 // # Errors
