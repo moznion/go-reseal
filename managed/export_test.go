@@ -87,6 +87,17 @@ func (u *UsageBudget) Prefetch(req reseal.UsageRequest) error {
 	return err
 }
 
+// Start starts a request for a block of req.KeyID, as a Consume that finds
+// no slot in memory does, without waiting for it.
+func (u *UsageBudget) Start(req reseal.UsageRequest) error {
+	b, err := u.budget(req.KeyID)
+	if err != nil {
+		return err
+	}
+	_, err = b.refill(min(u.cfg.BlockSize, req.MaxEncryptions), req.MaxEncryptions, false)
+	return err
+}
+
 // InFlight reports whether a request for keyID is in flight.
 func (u *UsageBudget) InFlight(keyID string) bool {
 	b := u.lookup(keyID)

@@ -37,7 +37,7 @@ CREATE TABLE encryption_wrapped_keys (
 -- statement
 CREATE TRIGGER encryption_wrapped_keys_guard_insert BEFORE INSERT ON encryption_wrapped_keys FOR EACH ROW
 BEGIN
-    IF NEW.wrapping <> (SELECT COALESCE(MAX(wrapping), 0) + 1 FROM encryption_wrapped_keys WHERE key_id = NEW.key_id) THEN
+    IF NOT NEW.wrapping <=> (SELECT COALESCE(MAX(wrapping), 0) + 1 FROM encryption_wrapped_keys WHERE key_id = NEW.key_id) THEN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'reseal: the wrapping of a wrapped key must be the next one of its real key';
     END IF;
 END

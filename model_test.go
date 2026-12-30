@@ -85,7 +85,7 @@ func TestAgainstReferenceModel(t *testing.T) {
 					rows = append(rows, m)
 				}
 				budget := budgetOf(map[string]int{"k1": 100, "k2": 100})
-				cfg := reseal.StaticConfig{Metadata: rows, Keys: keys}
+				cfg := reseal.StaticConfig{Unbound: reseal.AllowUnbound, Metadata: rows, Keys: keys}
 				if withConsume {
 					cfg.Consume = budget.Consume
 				}

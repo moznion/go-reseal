@@ -104,6 +104,8 @@ var expiry = time.Date(2031, 2, 3, 4, 5, 6, 0, time.UTC)
 const (
 	addSet     = "INSERT INTO encryption_key_sets (key_name) VALUES ($1)"
 	addVersion = "INSERT INTO encryption_key_versions (key_name, version, key_id, can_encrypt, can_decrypt, expires_at, max_encryptions) VALUES ($1, $2, $3, $4, $5, $6, $7)"
+	// addSchemeVersion is addVersion with the scheme of the generation.
+	addSchemeVersion = "INSERT INTO encryption_key_versions (key_name, version, key_id, can_encrypt, can_decrypt, expires_at, max_encryptions, scheme) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)"
 )
 
 // sameStates compares states with times compared as instants.
@@ -170,13 +172,13 @@ func TestKeyStoreLoad(t *testing.T) {
 	got := load(t, s, "pii", "missing", odd, "empty", "pii")
 	want := []managed.KeySetState{
 		{KeyName: odd, Revision: 2, Lease: 45 * time.Second, Versions: []reseal.KeyMetadata{
-			{KeyName: odd, KeyID: "k1", Version: 4294967295, CanEncrypt: true, CanDecrypt: true, ExpiresAt: expiry, MaxEncryptions: 1},
+			{KeyName: odd, KeyID: "k1", Version: 4294967295, Scheme: reseal.SchemeAES256GCM, CanEncrypt: true, CanDecrypt: true, ExpiresAt: expiry, MaxEncryptions: 1},
 		}},
 		{KeyName: "empty", Revision: 1},
 		{KeyName: "pii", Revision: 4, Versions: []reseal.KeyMetadata{
-			{KeyName: "pii", KeyID: "k1", Version: 1, CanDecrypt: true, MaxEncryptions: 1000},
-			{KeyName: "pii", KeyID: "k2", Version: 2, CanEncrypt: true, CanDecrypt: true, ExpiresAt: expiry, MaxEncryptions: 1 << 32},
-			{KeyName: "pii", KeyID: "k3", Version: 3},
+			{KeyName: "pii", KeyID: "k1", Version: 1, Scheme: reseal.SchemeAES256GCM, CanDecrypt: true, MaxEncryptions: 1000},
+			{KeyName: "pii", KeyID: "k2", Version: 2, Scheme: reseal.SchemeAES256GCM, CanEncrypt: true, CanDecrypt: true, ExpiresAt: expiry, MaxEncryptions: 1 << 32},
+			{KeyName: "pii", KeyID: "k3", Version: 3, Scheme: reseal.SchemeAES256GCM},
 		}},
 	}
 	byName := map[string]managed.KeySetState{}
@@ -320,6 +322,8 @@ func TestSchemaRefuses(t *testing.T) {
 	refused(t, db, "current generation without decryption", "UPDATE encryption_key_versions SET can_decrypt = false WHERE key_name = 'pii' AND version = 2")
 	refused(t, db, "current generation without deadline", "UPDATE encryption_key_versions SET expires_at = NULL WHERE key_name = 'pii' AND version = 2")
 	refused(t, db, "current generation without limit", "UPDATE encryption_key_versions SET max_encryptions = NULL WHERE key_name = 'pii' AND version = 2")
+	refused(t, db, "another scheme for a generation", "UPDATE encryption_key_versions SET scheme = 2 WHERE key_name = 'pii' AND version = 1")
+	refused(t, db, "another scheme for the current generation", "UPDATE encryption_key_versions SET scheme = 2 WHERE key_name = 'pii' AND version = 2")
 	refused(t, db, "generation 0", addVersion, "pii", 0, "k0", false, true, nil, 10)
 	refused(t, db, "generation 2^32", addVersion, "pii", int64(1)<<32, "k0", false, true, nil, 10)
 	refused(t, db, "generation number reused", addVersion, "pii", 1, "k0", false, true, nil, 10)
@@ -550,6 +554,7 @@ func TestRandomAdministration(t *testing.T) {
 func acceptedByEngine(t *testing.T, s *mysql.KeyStore) bool {
 	t.Helper()
 	e, err := managed.NewEngine(context.Background(), managed.EngineConfig{
+		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
 		Store: s, Keys: noKeys{}, KeyNames: []string{"pii"},
 		Consume:       func(context.Context, reseal.UsageRequest) error { return errors.New("unused") },
 		LeaseDuration: time.Hour, LoadTimeout: time.Minute,
@@ -668,6 +673,7 @@ type fakeDB struct {
 	queries           atomic.Int64
 	begins, rollbacks atomic.Int64
 	last              atomic.Value // the last query's text and arguments
+	ddl               string       // what SHOW CREATE TABLE answers; empty for a permanent InnoDB table
 }
 
 type query struct {
@@ -703,6 +709,9 @@ func (t fakeTx) Rollback() error {
 	return nil
 }
 func (c *fakeConn) QueryContext(_ context.Context, text string, args []driver.NamedValue) (driver.Rows, error) {
+	if rows, ok := describe(text, c.db.ddl); ok {
+		return rows, nil
+	}
 	c.db.queries.Add(1)
 	q := query{text: text}
 	for _, a := range args {
@@ -720,7 +729,7 @@ type fakeRows struct {
 	err  error
 }
 
-func (r *fakeRows) Columns() []string { return make([]string, 12) }
+func (r *fakeRows) Columns() []string { return make([]string, 13) }
 func (r *fakeRows) Close() error      { return nil }
 func (r *fakeRows) Next(dest []driver.Value) error {
 	if len(r.rows) == 0 {
@@ -740,7 +749,23 @@ func row(name string, revision int64, lease any, version any, keyID any, enc, de
 	if id, ok := keyID.(string); ok {
 		keyID = []byte(id)
 	}
-	return []driver.Value{int64(0), int64(1), []byte("REPEATABLE-READ"), []byte(name), revision, lease, version, keyID, enc, dec, expires, limit}
+	return []driver.Value{int64(0), int64(1), []byte("REPEATABLE-READ"), []byte(name), revision, lease, version, keyID, enc, dec, expires, limit, schemeFor(version)}
+}
+
+// schemeFor is the scheme column of a row: scheme 1 for a generation, NULL
+// for a key set without one.
+func schemeFor(version any) any {
+	if version == nil {
+		return nil
+	}
+	return int64(1)
+}
+
+// withScheme returns r with another value in the scheme column.
+func withScheme(r []driver.Value, scheme any) []driver.Value {
+	r = append([]driver.Value(nil), r...)
+	r[len(r)-1] = scheme
+	return r
 }
 
 func good(name string, version int64) []driver.Value {
@@ -919,5 +944,69 @@ func TestOpenTransactionOnTheConnectionFailsTheLoad(t *testing.T) {
 	states, err := newKeyStore(t, shared).Load(context.Background(), []string{"pii"})
 	if err == nil && !sameStates(states, []managed.KeySetState{current}) {
 		t.Fatalf("read the old snapshot: %+v, want %+v or an error", states, current)
+	}
+}
+
+// A generation names its scheme. One of scheme 2 can be the current one
+// without a limit, one of scheme 1 cannot, and the scheme of a generation
+// never changes.
+func TestSchemeOfAGeneration(t *testing.T) {
+	db := openKeyDB(t)
+	s := newKeyStore(t, db)
+	exec(t, db, addSet, "pii")
+	exec(t, db, addVersion, "pii", 1, "k1", false, true, nil, 10)
+	exec(t, db, addSchemeVersion, "pii", 2, "x2", true, true, expiry, nil, 2)
+	exec(t, db, addSchemeVersion, "pii", 3, "x3", false, true, nil, 500, 2)
+	got := one(t, s, "pii")
+	if len(got.Versions) != 3 {
+		t.Fatalf("%+v", got)
+	}
+	v1, v2, v3 := got.Versions[0], got.Versions[1], got.Versions[2]
+	if v1.Scheme != reseal.SchemeAES256GCM || v1.MaxEncryptions != 10 ||
+		v2.Scheme != reseal.SchemeXAES256GCM || !v2.CanEncrypt || v2.MaxEncryptions != 0 || !v2.ExpiresAt.Equal(expiry) ||
+		v3.Scheme != reseal.SchemeXAES256GCM || v3.MaxEncryptions != 500 {
+		t.Fatalf("%+v", got.Versions)
+	}
+
+	refused(t, db, "scheme 2 changed to 1", "UPDATE encryption_key_versions SET scheme = 1 WHERE key_name = 'pii' AND version = 3")
+	refused(t, db, "scheme 1 changed to 2", "UPDATE encryption_key_versions SET scheme = 2 WHERE key_name = 'pii' AND version = 1")
+	exec(t, db, addSet, "audit")
+	refused(t, db, "current generation of scheme 1 without limit", addSchemeVersion, "audit", 1, "k9", true, true, expiry, nil, 1)
+	refused(t, db, "current generation of scheme 2 without deadline", addSchemeVersion, "audit", 1, "k9", true, true, nil, nil, 2)
+	refused(t, db, "scheme 0", addSchemeVersion, "audit", 1, "k9", false, true, nil, 10, 0)
+	refused(t, db, "scheme 3", addSchemeVersion, "audit", 1, "k9", false, true, nil, 10, 3)
+	refused(t, db, "no scheme", addSchemeVersion, "audit", 1, "k9", false, true, nil, 10, nil)
+	if after := load(t, s, "pii", "audit"); len(after) != 2 || len(after[0].Versions) != 0 || after[1].Revision != got.Revision {
+		t.Fatalf("a refused statement changed the tables: %+v", after)
+	}
+
+	// A current generation of scheme 2 may declare a limit all the same.
+	exec(t, db, "UPDATE encryption_key_versions SET max_encryptions = 7 WHERE key_name = 'pii' AND version = 2")
+	if after := one(t, s, "pii"); after.Versions[1].MaxEncryptions != 7 || after.Versions[1].Scheme != reseal.SchemeXAES256GCM || after.Revision <= got.Revision {
+		t.Fatalf("%+v", after)
+	}
+}
+
+// The scheme of a generation is read from its column. A generation of
+// scheme 2 may be the current one without a limit. A scheme the library
+// does not know leaves the key set out.
+func TestSchemeColumn(t *testing.T) {
+	fake := &fakeDB{rows: [][]driver.Value{good("a", 1), withScheme(row("x", 1, nil, int64(1), "k", int64(1), int64(1), expiry.UnixMicro(), nil), int64(2))}}
+	states, err := newKeyStore(t, sql.OpenDB(fake)).Load(context.Background(), []string{"a", "x"})
+	if err != nil || len(states) != 2 || len(states[0].Versions) != 1 || len(states[1].Versions) != 1 {
+		t.Fatalf("%+v, %v", states, err)
+	}
+	if v := states[0].Versions[0]; v.Scheme != 1 {
+		t.Errorf("scheme %d, want 1", v.Scheme)
+	}
+	if v := states[1].Versions[0]; v.Scheme != 2 || v.MaxEncryptions != 0 || !v.CanEncrypt {
+		t.Errorf("%+v", v)
+	}
+	for name, scheme := range map[string]any{"scheme 0": int64(0), "scheme 3": int64(3), "scheme -1": int64(-1), "scheme 257": int64(257), "no scheme": nil} {
+		fake := &fakeDB{rows: [][]driver.Value{good("a", 1), good("bad", 5), withScheme(good("bad", 6), scheme), good("c", 1)}}
+		states, err := newKeyStore(t, sql.OpenDB(fake)).Load(context.Background(), []string{"a", "bad", "c"})
+		if err != nil || len(states) != 2 || states[0].KeyName != "a" || states[1].KeyName != "c" {
+			t.Errorf("%s: %+v, %v", name, states, err)
+		}
 	}
 }

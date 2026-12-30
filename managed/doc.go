@@ -43,6 +43,13 @@
 // provided its clock runs; an immediate stop needs a block outside this
 // package.
 //
+// An Engine remembers the Revisions it has seen only while it runs.
+// EngineConfig.MinRevisions therefore names, for every key set, the lowest
+// Revision the Engine accepts at its start, so that a store that was
+// restored to an older state is refused; EngineConfig.NoMinRevisions gives
+// that check up. Like reseal.Engine, an Engine refuses a Scope that
+// reseal.Scope.BoundTo did not build unless EngineConfig.Unbound allows it.
+//
 // # Rotation policy
 //
 // [RotationPolicy] judges when the current real key of a key set needs a
@@ -53,6 +60,7 @@
 // allocator grants no more, but writers still spend the slots they
 // reserved; the judgement revokes none of them. The administrator's job
 // evaluates it with its own records and publishes the next generation
-// through the store. The policy never switches or stops anything itself,
+// through the store. A policy of scheme 0x02 may declare no limit; then
+// only the deadline is judged. The policy never switches or stops anything itself,
 // and the Engines enforce the limits of each generation whatever it says.
 package managed

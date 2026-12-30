@@ -91,6 +91,7 @@ func TestDriverErrorStopsAtTheBudget(t *testing.T) {
 	engineBudget := newBudget(t, a, 10)
 
 	e, err := reseal.NewStatic(reseal.StaticConfig{
+		Unbound: reseal.AllowUnbound,
 		Metadata: []reseal.KeyMetadata{{
 			KeyName: "pii", KeyID: "k", Version: 1, CanEncrypt: true, CanDecrypt: true,
 			ExpiresAt: time.Now().Add(time.Hour), MaxEncryptions: 100,
@@ -137,6 +138,7 @@ func TestEnginesShareTheLimitThroughPostgres(t *testing.T) {
 	}
 	engine := func(declared uint64, block uint64) *reseal.Engine {
 		e, err := reseal.NewStatic(reseal.StaticConfig{
+			Unbound: reseal.AllowUnbound,
 			Metadata: []reseal.KeyMetadata{{
 				KeyName: "pii", KeyID: "k", Version: 1, CanEncrypt: true, CanDecrypt: true,
 				ExpiresAt: time.Now().Add(time.Hour), MaxEncryptions: declared,
@@ -226,6 +228,7 @@ func TestManagedEngineOnPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	e, err := managed.NewEngine(ctx, managed.EngineConfig{
+		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
 		Store: store, Keys: keys{"k1": {1}, "k2": {2}}, Consume: newBudget(t, a, 2).Consume,
 		KeyNames: []string{"pii"}, LeaseDuration: time.Minute, LoadTimeout: 10 * time.Second,
 	})
@@ -346,6 +349,7 @@ func TestPollingOnPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	e, err := managed.NewEngine(ctx, managed.EngineConfig{
+		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
 		Store: store, Keys: keys{"k1": {1}, "k2": {2}}, Consume: newBudget(t, a, 2).Consume,
 		KeyNames: []string{"pii"}, LeaseDuration: time.Minute, LoadTimeout: 10 * time.Second,
 		PollInterval: 20 * time.Millisecond,
@@ -387,5 +391,94 @@ func TestPollingOnPostgres(t *testing.T) {
 	}
 	if _, err := e.Encrypt(ctx, reseal.Scope{ID: "account.email.v1", KeyName: "pii"}, []byte("v")); !errors.Is(err, managed.ErrClosed) {
 		t.Fatalf("after Close: %v", err)
+	}
+}
+
+// A managed.Engine on key sets of PostgreSQL whose current generation is of
+// scheme 2 without a limit: it seals with XAES-256-GCM and takes no usage
+// slot, and a value of the generation of scheme 1 is moved over.
+func TestManagedEngineSealsWithScheme2(t *testing.T) {
+	db := openKeyDB(t)
+	ctx := context.Background()
+	run := func(query string, args ...any) {
+		t.Helper()
+		if _, err := db.Exec(query, args...); err != nil {
+			t.Fatalf("%s: %v", query, err)
+		}
+	}
+	expires := time.Now().Add(time.Hour)
+	run("INSERT INTO encryption_key_sets (key_name) VALUES ('pii')")
+	run("INSERT INTO encryption_key_versions (key_name, version, key_id, can_encrypt, expires_at, max_encryptions) VALUES ('pii', 1, 'k1', true, $1, 5)", expires)
+
+	store, err := postgres.NewKeyStore(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var (
+		mu    sync.Mutex
+		slots = map[string]int{}
+	)
+	e, err := managed.NewEngine(ctx, managed.EngineConfig{
+		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
+		Store: store, Keys: keys{"k1": {1}, "x2": {2}},
+		Consume: func(_ context.Context, req reseal.UsageRequest) error {
+			mu.Lock()
+			defer mu.Unlock()
+			slots[req.KeyID]++
+			return nil
+		},
+		KeyNames: []string{"pii"}, LeaseDuration: time.Minute, LoadTimeout: 10 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = e.Close() }()
+	scope := reseal.Scope{ID: "account.email.v1", KeyName: "pii"}
+	old, err := e.Encrypt(ctx, scope, []byte("alice"))
+	if err != nil || old[1] != 1 || len(old) != len("alice")+34 {
+		t.Fatalf("scheme 1: %x, %v", old, err)
+	}
+
+	// The administrator adds a generation of scheme 2 and makes it the
+	// current one, in one transaction.
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec("UPDATE encryption_key_versions SET can_encrypt = false WHERE key_name = 'pii' AND version = 1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec("INSERT INTO encryption_key_versions (key_name, version, key_id, can_encrypt, expires_at, scheme) VALUES ('pii', 2, 'x2', true, $1, 2)", expires); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := e.Status("pii"); got.CurrentVersion != 2 {
+		t.Fatalf("after the switch: %+v", got)
+	}
+	for range 3 {
+		ct, err := e.Encrypt(ctx, scope, []byte("bob"))
+		if err != nil || ct[1] != 2 || ct[5] != 2 || len(ct) != len("bob")+46 {
+			t.Fatalf("scheme 2: %x, %v", ct, err)
+		}
+		if pt, err := e.Decrypt(ctx, scope, ct); err != nil || string(pt) != "bob" {
+			t.Fatalf("%q, %v", pt, err)
+		}
+	}
+	moved, err := e.Reencrypt(ctx, scope, old)
+	if err != nil || moved[1] != 2 || moved[5] != 2 {
+		t.Fatalf("reencrypt: %x, %v", moved, err)
+	}
+	if pt, err := e.Decrypt(ctx, scope, moved); err != nil || string(pt) != "alice" {
+		t.Fatalf("%q, %v", pt, err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if slots["k1"] != 1 || slots["x2"] != 0 {
+		t.Fatalf("usage slots: %v", slots)
 	}
 }

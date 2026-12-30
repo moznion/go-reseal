@@ -17,8 +17,8 @@ import (
 )
 
 // KeySetSchema is the DDL of the tables the KeyStore reads, with the
-// triggers that keep a key set's revision increasing and the real key of a
-// generation fixed. Run it once when the database is set up; the KeyStore
+// triggers that keep a key set's revision increasing and the real key and
+// the scheme of a generation fixed. Run it once when the database is set up; the KeyStore
 // never creates, alters or writes the tables.
 //
 //go:embed keyset_schema.sql
@@ -36,7 +36,7 @@ var ErrNotPrimary = errors.New("reseal/postgres: the database is in recovery")
 // temporary table comes before every schema of the search_path.
 const loadKeySets = `
 SELECT pg_is_in_recovery(), s.key_name, s.revision, s.lease_seconds,
-       v.version, v.key_id, v.can_encrypt, v.can_decrypt, v.expires_at, v.max_encryptions
+       v.version, v.key_id, v.can_encrypt, v.can_decrypt, v.expires_at, v.max_encryptions, v.scheme
 FROM encryption_key_sets AS s
 LEFT JOIN encryption_key_versions AS v ON v.key_name = s.key_name
 WHERE s.key_name IN (SELECT jsonb_array_elements_text($1::jsonb))
@@ -47,20 +47,25 @@ ORDER BY s.key_name, v.version`
 // KeyStore reads the state of key sets from PostgreSQL. It implements
 // managed.KeyMetadataStore and is safe for concurrent use.
 type KeyStore struct {
-	db *sql.DB
+	db   *sql.DB
+	load string
 }
 
 var _ managed.KeyMetadataStore = (*KeyStore)(nil)
 
 // NewKeyStore returns a KeyStore that reads through db. db must connect to
 // the primary, and every connection must resolve the tables of
-// [KeySetSchema] to the ones the administrator maintains; see the package
-// documentation.
-func NewKeyStore(db *sql.DB) (*KeyStore, error) {
+// [KeySetSchema] to the ones the administrator maintains: name their schema
+// with [InSchema], or see the package documentation.
+func NewKeyStore(db *sql.DB, opts ...Option) (*KeyStore, error) {
 	if db == nil {
 		return nil, fmt.Errorf("%w: nil database", ErrInvalidArgument)
 	}
-	return &KeyStore{db: db}, nil
+	o, err := apply(opts)
+	if err != nil {
+		return nil, err
+	}
+	return &KeyStore{db: db, load: o.in(loadKeySets)}, nil
 }
 
 // Load returns the current state of the named key sets, read with one
@@ -83,7 +88,7 @@ func (s *KeyStore) Load(ctx context.Context, keyNames []string) ([]managed.KeySe
 	if err != nil {
 		return nil, fmt.Errorf("%w: key set names", ErrInvalidArgument)
 	}
-	rows, err := s.db.QueryContext(ctx, loadKeySets, string(names))
+	rows, err := s.db.QueryContext(ctx, s.load, string(names))
 	if err != nil {
 		return nil, fmt.Errorf("reseal/postgres: load key sets: %w", err)
 	}
@@ -96,7 +101,7 @@ func (s *KeyStore) Load(ctx context.Context, keyNames []string) ([]managed.KeySe
 	for rows.Next() {
 		var r keySetRow
 		if err := rows.Scan(&r.recovery, &r.keyName, &r.revision, &r.lease,
-			&r.version, &r.keyID, &r.canEncrypt, &r.canDecrypt, &r.expiresAt, &r.maxEncryptions); err != nil {
+			&r.version, &r.keyID, &r.canEncrypt, &r.canDecrypt, &r.expiresAt, &r.maxEncryptions, &r.scheme); err != nil {
 			return nil, fmt.Errorf("reseal/postgres: load key sets: %w", err)
 		}
 		if r.recovery {
@@ -147,6 +152,7 @@ type keySetRow struct {
 	canDecrypt     sql.NullBool
 	expiresAt      sql.NullTime
 	maxEncryptions sql.NullInt64
+	scheme         sql.NullInt64
 }
 
 // maxLeaseSeconds is the longest lease that fits a time.Duration.
@@ -187,6 +193,12 @@ func (r *keySetRow) metadata() (reseal.KeyMetadata, bool) {
 			return reseal.KeyMetadata{}, false
 		}
 		meta.MaxEncryptions = uint64(r.maxEncryptions.Int64)
+	}
+	switch r.scheme.Int64 {
+	case int64(reseal.SchemeAES256GCM), int64(reseal.SchemeXAES256GCM):
+		meta.Scheme = reseal.Scheme(r.scheme.Int64)
+	default:
+		return reseal.KeyMetadata{}, false
 	}
 	return meta, true
 }

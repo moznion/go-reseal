@@ -19,8 +19,8 @@ import (
 var keySetSchema string
 
 // KeySetSchema is the DDL of the tables the KeyStore reads, with the
-// triggers that keep a key set's revision increasing and the real key of a
-// generation fixed: one statement per element, to be run in order, once,
+// triggers that keep a key set's revision increasing and the real key and
+// the scheme of a generation fixed: one statement per element, to be run in order, once,
 // when the database is set up. The KeyStore never creates, alters or writes
 // the tables.
 var KeySetSchema = statements(keySetSchema)
@@ -59,7 +59,7 @@ SELECT (@@global.read_only OR @@global.super_read_only OR @@global.innodb_read_o
        @@session.transaction_isolation,
        s.key_name, s.revision, s.lease_seconds,
        v.version, v.key_id, v.can_encrypt, v.can_decrypt,
-       TIMESTAMPDIFF(MICROSECOND, '1970-01-01 00:00:00', v.expires_at), v.max_encryptions
+       TIMESTAMPDIFF(MICROSECOND, '1970-01-01 00:00:00', v.expires_at), v.max_encryptions, v.scheme
 FROM encryption_key_sets AS s
 LEFT JOIN encryption_key_versions AS v ON v.key_name = s.key_name
 WHERE s.key_name IN (%s)
@@ -68,7 +68,9 @@ ORDER BY s.key_name, v.version`
 // KeyStore reads the state of key sets from MySQL. It implements
 // managed.KeyMetadataStore and is safe for concurrent use.
 type KeyStore struct {
-	db *sql.DB
+	db   *sql.DB
+	opts options
+	load string
 }
 
 var _ managed.KeyMetadataStore = (*KeyStore)(nil)
@@ -77,13 +79,17 @@ var _ managed.KeyMetadataStore = (*KeyStore)(nil)
 // that is used for nothing else and connect to the source server with
 // autocommit on and an isolation level of READ COMMITTED or above, and
 // every connection must use the
-// default database that holds the tables the administrator maintains; see
-// the package documentation.
-func NewKeyStore(db *sql.DB) (*KeyStore, error) {
+// default database that holds the tables the administrator maintains,
+// unless [InDatabase] names it; see the package documentation.
+func NewKeyStore(db *sql.DB, opts ...Option) (*KeyStore, error) {
 	if db == nil {
 		return nil, fmt.Errorf("%w: nil database", ErrInvalidArgument)
 	}
-	return &KeyStore{db: db}, nil
+	o, err := apply(opts)
+	if err != nil {
+		return nil, err
+	}
+	return &KeyStore{db: db, opts: o, load: o.in(loadKeySets)}, nil
 }
 
 // Load returns the current state of the named key sets, read with one
@@ -93,9 +99,10 @@ func NewKeyStore(db *sql.DB) (*KeyStore, error) {
 // rows hold values outside the ranges of [KeySetSchema], is left out. Load
 // fails with [ErrNotPrimary] when the server is read-only, with
 // [ErrNoAutocommit] when the connection does not autocommit, with
-// [ErrReadUncommitted] when its isolation level is READ UNCOMMITTED, and with
-// [ErrInvalidArgument] for a name the table cannot store; other errors wrap
-// the driver's error.
+// [ErrReadUncommitted] when its isolation level is READ UNCOMMITTED, with
+// [ErrUnusableTable] when a table name resolves to a temporary table, a
+// view or a table that is not InnoDB, and with [ErrInvalidArgument] for a
+// name the table cannot store; other errors wrap the driver's error.
 func (s *KeyStore) Load(ctx context.Context, keyNames []string) ([]managed.KeySetState, error) {
 	if len(keyNames) == 0 {
 		return nil, nil
@@ -108,7 +115,7 @@ func (s *KeyStore) Load(ctx context.Context, keyNames []string) ([]managed.KeySe
 		// Bytes, not text: the column is binary.
 		args[i] = []byte(name)
 	}
-	query := fmt.Sprintf(loadKeySets, strings.TrimSuffix(strings.Repeat("?, ", len(args)), ", "))
+	query := fmt.Sprintf(s.load, strings.TrimSuffix(strings.Repeat("?, ", len(args)), ", "))
 	// The level is set for this transaction, and the server refuses to
 	// set it while the connection has a transaction open.
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted, ReadOnly: true})
@@ -116,6 +123,13 @@ func (s *KeyStore) Load(ctx context.Context, keyNames []string) ([]managed.KeySe
 		return nil, fmt.Errorf("reseal/mysql: load key sets: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
+	// A temporary table of this session would be read instead of what the
+	// administrator maintains.
+	for _, table := range []string{"encryption_key_sets", "encryption_key_versions"} {
+		if err := s.opts.usable(ctx, tx, table); err != nil {
+			return nil, err
+		}
+	}
 	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("reseal/mysql: load key sets: %w", err)
@@ -129,7 +143,7 @@ func (s *KeyStore) Load(ctx context.Context, keyNames []string) ([]managed.KeySe
 	for rows.Next() {
 		var r keySetRow
 		if err := rows.Scan(&r.readOnly, &r.autocommit, &r.isolation, &r.keyName, &r.revision, &r.lease,
-			&r.version, &r.keyID, &r.canEncrypt, &r.canDecrypt, &r.expiresAt, &r.maxEncryptions); err != nil {
+			&r.version, &r.keyID, &r.canEncrypt, &r.canDecrypt, &r.expiresAt, &r.maxEncryptions, &r.scheme); err != nil {
 			return nil, fmt.Errorf("reseal/mysql: load key sets: %w", err)
 		}
 		if r.readOnly != 0 {
@@ -191,6 +205,7 @@ type keySetRow struct {
 	canDecrypt     sql.NullInt64
 	expiresAt      sql.NullInt64 // microseconds since 1970 in UTC
 	maxEncryptions sql.NullInt64
+	scheme         sql.NullInt64
 }
 
 // maxLeaseSeconds is the longest lease that fits a time.Duration.
@@ -236,6 +251,12 @@ func (r *keySetRow) metadata(name string) (reseal.KeyMetadata, bool) {
 			return reseal.KeyMetadata{}, false
 		}
 		meta.MaxEncryptions = uint64(r.maxEncryptions.Int64)
+	}
+	switch r.scheme.Int64 {
+	case int64(reseal.SchemeAES256GCM), int64(reseal.SchemeXAES256GCM):
+		meta.Scheme = reseal.Scheme(r.scheme.Int64)
+	default:
+		return reseal.KeyMetadata{}, false
 	}
 	return meta, true
 }
