@@ -134,7 +134,11 @@ func TestUnboundScopes(t *testing.T) {
 	if _, err := e.Encrypt(ctx, record, []byte("v")); err != nil {
 		t.Fatal(err)
 	}
-	for _, policy := range []reseal.UnboundScopes{-1, 2} {
+	// The numbers are fixed; 1 was a policy that is gone.
+	if reseal.RefuseUnbound != 0 || reseal.AllowUnbound != 2 {
+		t.Error("the number of a policy changed")
+	}
+	for _, policy := range []reseal.UnboundScopes{-1, 1, 3} {
 		if _, err := reseal.NewStatic(reseal.StaticConfig{Metadata: []reseal.KeyMetadata{rw("pii", "k1", 1)}, Keys: keysOf(map[string]byte{"k1": 1}), Unbound: policy}); !errors.Is(err, reseal.ErrInvalidConfig) {
 			t.Errorf("policy %d: %v", policy, err)
 		}

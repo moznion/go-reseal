@@ -196,7 +196,7 @@ func TestRevisionFollowsEveryChange(t *testing.T) {
 	step(true, addVersion+upsert, "pii", 3, "k3", "decrypt_only", expiry)
 	// One statement, two rows: only the new one counts.
 	before := last
-	step(true, "INSERT INTO encryption_key_versions (key_name, version, key_id) VALUES ('pii', 3, 'k3'), ('pii', 4, 'k4') ON CONFLICT DO NOTHING")
+	step(true, "INSERT INTO encryption_key_versions (key_name, version, key_id, status) VALUES ('pii', 3, 'k3', 'decrypt_only'), ('pii', 4, 'k4', 'decrypt_only') ON CONFLICT DO NOTHING")
 	if last != before+1 {
 		t.Errorf("revision moved from %d to %d for one new row", before, last)
 	}
@@ -260,7 +260,8 @@ func TestSchemaRefuses(t *testing.T) {
 	refused(t, db, "infinite deadline", "UPDATE encryption_key_versions SET expires_at = 'infinity' WHERE key_name = 'pii' AND version = 2")
 	refused(t, db, "infinitely early deadline", "UPDATE encryption_key_versions SET expires_at = '-infinity' WHERE key_name = 'pii' AND version = 2")
 	refused(t, db, "infinite deadline of a generation that does not encrypt", "UPDATE encryption_key_versions SET expires_at = 'infinity' WHERE key_name = 'pii' AND version = 1")
-	refused(t, db, "new generation with an infinite deadline", "INSERT INTO encryption_key_versions (key_name, version, key_id, expires_at) VALUES ('pii', 3, 'k3', '-infinity')")
+	refused(t, db, "new generation with an infinite deadline", "INSERT INTO encryption_key_versions (key_name, version, key_id, status, expires_at) VALUES ('pii', 3, 'k3', 'decrypt_only', '-infinity')")
+	refused(t, db, "new generation without a status", "INSERT INTO encryption_key_versions (key_name, version, key_id) VALUES ('pii', 3, 'k3')")
 	refused(t, db, "generation 0", addVersion, "pii", 0, "k0", "decrypt_only", nil)
 	refused(t, db, "generation 2^32", addVersion, "pii", int64(1)<<32, "k0", "decrypt_only", nil)
 	refused(t, db, "generation number reused", addVersion, "pii", 1, "k0", "decrypt_only", nil)

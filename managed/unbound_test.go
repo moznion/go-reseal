@@ -63,7 +63,7 @@ func TestUnboundScopes(t *testing.T) {
 		// A bound Scope works under every policy.
 		mustDecrypt(t, e, record, mustEncrypt(t, e, record, "v"), "v")
 	}
-	for _, policy := range []reseal.UnboundScopes{-1, 2} {
+	for _, policy := range []reseal.UnboundScopes{-1, 1, 3} {
 		if e, _, err := build(policy); !errors.Is(err, managed.ErrInvalidConfig) || e != nil {
 			t.Errorf("policy %d: %v", policy, err)
 		}

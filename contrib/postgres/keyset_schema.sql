@@ -39,7 +39,8 @@ CREATE TABLE encryption_key_versions (
     key_id text NOT NULL CHECK (key_id <> ''),
     -- current: encrypts until expires_at, and decrypts. decrypt_only: only
     -- decrypts. disabled: neither. Every change between them is allowed.
-    status text NOT NULL DEFAULT 'decrypt_only' CHECK (status IN ('current', 'decrypt_only', 'disabled')),
+    -- There is no default: an INSERT names the status.
+    status text NOT NULL CHECK (status IN ('current', 'decrypt_only', 'disabled')),
     -- From this instant on the generation is not used for encryption. Not
     -- infinity: a deadline is an instant.
     expires_at timestamptz CHECK (isfinite(expires_at)),

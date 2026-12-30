@@ -271,6 +271,8 @@ one statement per `Load`.
   and refuse to lower it, to change the real key of a
   generation and to delete a generation or a key set. To retire a generation, set its
   `status` to `disabled`.
+- An `INSERT` of a generation has to name its `status`; there is no default.
+  Add a new generation as `decrypt_only`.
 - To switch the current generation, set the `status` of the old row to
   `decrypt_only` and then that of the new one to `current`, in one
   transaction. To change a key set only if

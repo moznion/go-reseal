@@ -133,10 +133,13 @@ type UnboundScopes int
 const (
 	// RefuseUnbound refuses every operation with a Scope that BoundTo did
 	// not build, with ErrInvalidScope. It is the zero value.
-	RefuseUnbound UnboundScopes = iota
+	RefuseUnbound UnboundScopes = 0
 	// AllowUnbound allows such a Scope: for values that belong to no
 	// record, and for callers that bind the record in the ID themselves.
-	AllowUnbound
+	//
+	// The value 1 is reserved and refused: it once stood for a policy that
+	// only allowed reading, and must not grant writing.
+	AllowUnbound UnboundScopes = 2
 )
 
 // Allows reports whether the policy lets an operation use scope. It serves
@@ -146,4 +149,4 @@ func (u UnboundScopes) Allows(scope Scope) bool {
 }
 
 // Valid reports whether u is one of the two policies.
-func (u UnboundScopes) Valid() bool { return u >= RefuseUnbound && u <= AllowUnbound }
+func (u UnboundScopes) Valid() bool { return u == RefuseUnbound || u == AllowUnbound }

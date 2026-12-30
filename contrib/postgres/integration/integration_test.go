@@ -117,7 +117,7 @@ func TestManagedEngineOnPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, q := range []string{
-		"INSERT INTO encryption_key_versions (key_name, version, key_id) VALUES ('pii', 2, 'k2')",
+		"INSERT INTO encryption_key_versions (key_name, version, key_id, status) VALUES ('pii', 2, 'k2', 'decrypt_only')",
 		"UPDATE encryption_key_versions SET status = 'decrypt_only' WHERE key_name = 'pii' AND version = 1",
 	} {
 		if _, err := tx.Exec(q); err != nil {
