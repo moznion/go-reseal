@@ -7,39 +7,54 @@ import (
 	"testing"
 )
 
-// The test vectors of the XAES-256-GCM specification (C2SP), which fix the
-// nonce.
-func TestXAESMatchesTheSpecification(t *testing.T) {
-	for _, tc := range []struct {
-		key       byte
-		aad, want string
+// Test vectors with a fixed nonce: the two of the XAES-256-GCM specification
+// (C2SP), which filippo.io/xaes256gcm and tink-go test as well, and the one
+// with an empty plaintext that tink-go v2.9.0 took from Tink C++
+// (test_vector_3 in aead/xaesgcm/aead_test.go). The other vectors of tink-go
+// use a salt of 8 bytes, which the specification does not have.
+func TestXAESMatchesTheFixedVectors(t *testing.T) {
+	const specNonce = "4142434445464748494a4b4c4d4e4f505152535455565758" // "ABCDEFGHIJKLMNOPQRSTUVWX"
+	for name, tc := range map[string]struct {
+		key                         byte // every byte of the key
+		nonce, plaintext, aad, want string
 	}{
-		{0x01, "", "ce546ef63c9cc60765923609b33a9a1974e96e52daf2fcf7075e2271"},
-		{0x03, "c2sp.org/XAES-256-GCM", "986ec1832593df5443a179437fd083bf3fdb41abd740a21f71eb769d"},
+		"C2SP, no additional data": {
+			0x01, specNonce, "XAES-256-GCM", "",
+			"ce546ef63c9cc60765923609b33a9a1974e96e52daf2fcf7075e2271",
+		},
+		"C2SP, additional data": {
+			0x03, specNonce, "XAES-256-GCM", "c2sp.org/XAES-256-GCM",
+			"986ec1832593df5443a179437fd083bf3fdb41abd740a21f71eb769d",
+		},
+		"Tink C++, empty plaintext": {
+			0x02, "1836e1ba8e24f42f39fa06030310caa4bc08a2788b790e6c", "", "c2sp.org/XAES-256-GCM",
+			"376f92ec763e3b423b00fc05800376f8",
+		},
 	} {
-		var key [KeySize]byte
-		for i := range key {
-			key[i] = tc.key
-		}
-		x, err := NewAEAD(&key)
+		x, err := NewAEAD((*[KeySize]byte)(bytes.Repeat([]byte{tc.key}, KeySize)))
 		if err != nil {
 			t.Fatal(err)
 		}
-		var nonce [nonceSize]byte
-		copy(nonce[:], "ABCDEFGHIJKLMNOPQRSTUVWX")
-		sealedValue, err := x.sealWith(nil, &nonce, []byte("XAES-256-GCM"), []byte(tc.aad))
+		decoded, err := hex.DecodeString(tc.nonce)
+		if err != nil || len(decoded) != nonceSize {
+			t.Fatalf("%s: a nonce of %d bytes, %v", name, len(decoded), err)
+		}
+		nonce := [nonceSize]byte(decoded)
+		sealedValue, err := x.sealWith(nil, &nonce, []byte(tc.plaintext), []byte(tc.aad))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !bytes.Equal(sealedValue[:nonceSize], nonce[:]) {
-			t.Fatalf("key %#x: the value does not begin with its nonce", tc.key)
+		if got := hex.EncodeToString(sealedValue); got != tc.nonce+tc.want {
+			t.Errorf("%s: value %s, want %s", name, got, tc.nonce+tc.want)
 		}
-		if got := hex.EncodeToString(sealedValue[nonceSize:]); got != tc.want {
-			t.Errorf("key %#x: ciphertext %s, want %s", tc.key, got, tc.want)
+		// The value to open is built from the vector, not from the result.
+		known, err := hex.DecodeString(tc.nonce + tc.want)
+		if err != nil {
+			t.Fatal(err)
 		}
-		plaintext, err := x.open(sealedValue, []byte(tc.aad))
-		if err != nil || string(plaintext) != "XAES-256-GCM" {
-			t.Errorf("key %#x: opened %q, %v", tc.key, plaintext, err)
+		plaintext, err := x.open(known, []byte(tc.aad))
+		if err != nil || string(plaintext) != tc.plaintext {
+			t.Errorf("%s: opened %q, %v", name, plaintext, err)
 		}
 	}
 }
