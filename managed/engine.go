@@ -1203,11 +1203,14 @@ func (e *Engine) identify(ctx context.Context, keyID string, key *[32]byte) erro
 	if e.cfg.Identities != nil {
 		claim, cancel := context.WithTimeout(ctx, e.cfg.LoadTimeout)
 		err := e.claim(claim, keyID, print)
+		// A store that does not end with its context may confirm after
+		// LoadTimeout; such an answer is not used.
+		late := claim.Err() != nil
 		cancel()
 		if cerr := contextError(ctx); cerr != nil {
 			return cerr
 		}
-		if err != nil {
+		if err != nil || late {
 			return fmt.Errorf("%w: the identity of the real key is not confirmed", reseal.ErrKeyUnavailable)
 		}
 	}

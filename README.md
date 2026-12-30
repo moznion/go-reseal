@@ -590,7 +590,10 @@ keys, err := awskms.NewProvider(awskms.Config{
   after it is not used. An encryption that waits for its usage slot beyond
   the period is not sealed with the key from before the wait: the Engine
   asks the Provider immediately before the seal and starts over with a new
-  request to KMS. A Provider without a cache has no period.
+  request to KMS. For a Provider without a cache the period is
+  `UseWithin`, 10 seconds by default: it refuses an answer of KMS that
+  took longer, and an encryption that waited longer asks KMS again before
+  it seals.
 - A key leaves the Provider's memory when its cache period ends, also when
   nobody asks for it again. `MaxKeys` limits how many keys are held,
   `Forget` erases the key of a retired real key, and `Purge` all of
