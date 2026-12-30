@@ -718,6 +718,41 @@ wrapped, err = store.Load(ctx, "pii-key-001")            // every process: the n
 - When a replacement does not unwrap, the earlier wrapped key is still in
   the table: insert it again as the next `wrapping` of its real key.
 
+## Identities of real keys
+
+The usage limit is counted per real key ID. A key that is handed out under
+two real key IDs has two counts and seals more values than either allows.
+An Engine notices that for the keys it sealed with itself. A
+`managed.KeyIdentityStore` in `EngineConfig.Identities` records the pairs
+for every process that shares it:
+
+```go
+identities, err := postgres.NewIdentityStore(db) // the table of postgres.IdentitySchema
+engine, err := managed.NewEngine(ctx, managed.EngineConfig{
+	// ...
+	Identities: identities,
+})
+```
+
+`contrib/postgres`, `contrib/mysql` and `contrib/sqlite` each provide an
+`IdentityStore` with its schema.
+
+- Before a real key ID seals for the first time in an Engine, the Engine
+  claims the pair of the ID and the key's fingerprint in the store. The
+  store records a pair once and never changes or deletes it. A claim that
+  contradicts the record, a store that fails and a store that does not
+  answer within `LoadTimeout` all end the call with `ErrKeyUnavailable`,
+  before a usage slot is taken. Decrypting does not ask the store.
+- The store holds fingerprints, never keys: HMAC-SHA-256 with the real key
+  as the HMAC key over a fixed label. Whoever reads the store learns which
+  real key IDs share a key, and can test a guess of a key against its
+  fingerprint. That does not help against a key of 32 random bytes; it
+  does against a key that was made from a password or another guessable
+  value. Give only the components that hold keys access to the table.
+- The check finds a key that reaches Engines under two IDs. It does not
+  find a key that is also used outside go-reseal, and it covers only the
+  processes that are configured with the same store.
+
 ## Stored format v1
 
 | Bytes | Content |
@@ -858,8 +893,10 @@ store the application must survive.
   source. An Engine refuses to seal with a key that it sealed with under
   another `KeyID`, and with another key than a `KeyID` sealed with
   before (`ErrKeyUnavailable`). It compares fingerprints that it keeps in
-  memory only, so the check covers one Engine for as long as it lives, not
-  other processes or earlier runs.
+  memory, so the check alone covers one Engine for as long as it lives.
+  With `EngineConfig.Identities` a `managed.Engine` extends it to every
+  process that shares the store, and to earlier runs: see "Identities of
+  real keys" below.
 - `KeyProvider` returns the same key for the same ID and is safe for
   concurrent use, as is `Consume`. Nothing is encrypted under a key of 32
   zero bytes, which a provider returns when it reports no error for a key

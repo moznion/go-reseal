@@ -104,7 +104,41 @@ type EngineConfig struct {
 	// the state of a key set changed instead of at its next turn. It
 	// requires a PollInterval. Optional.
 	Notifier KeyNotifier
+	// Identities, when set, is asked before a real key ID seals for the
+	// first time in this Engine; see [KeyIdentityStore]. One call is
+	// bounded by LoadTimeout. Optional.
+	Identities KeyIdentityStore
 }
+
+// KeyIdentityStore records, for every process that shares it and beyond
+// their restarts, which key each real key ID seals with.
+//
+// The limit of encryptions is counted per real key ID. A key that is
+// handed out under two real key IDs has two counts, and seals more values
+// than either allows. An Engine notices that for the keys it has sealed
+// with itself. With a KeyIdentityStore it also notices a key that another
+// process, or an earlier run of this one, sealed with under another real
+// key ID, and a real key ID that came with another key there.
+//
+// The store never sees a key. It sees a fingerprint: HMAC-SHA-256 with the
+// real key as the HMAC key over a fixed label. Whoever reads the store
+// learns which real key IDs share a key and can test a guess of a key
+// against its fingerprint, which is of no use against a key of 256 random
+// bits. Keep the store where the usage record is kept, and give only the
+// components that hold keys access to it.
+type KeyIdentityStore interface {
+	// Claim records that keyID has the fingerprint, and succeeds when it
+	// is recorded so already. It fails with [ErrKeyIdentityConflict] when
+	// keyID is recorded with another fingerprint, or the fingerprint with
+	// another real key ID, and records nothing then. A record is never
+	// changed or deleted. When Claim fails for any reason, the Engine does
+	// not seal with the key.
+	Claim(ctx context.Context, keyID string, fingerprint [32]byte) error
+}
+
+// ErrKeyIdentityConflict is what a [KeyIdentityStore] reports when a real
+// key ID is recorded with another key, or a key with another real key ID.
+var ErrKeyIdentityConflict = errors.New("reseal/managed: the real key ID or the key is recorded with another one")
 
 // KeyNotifier tells an Engine that the state of key sets may have changed,
 // so that the Engine asks its store before the next poll is due. PostgreSQL
@@ -1144,11 +1178,50 @@ func (e *Engine) aead(ctx context.Context, meta reseal.KeyMetadata, sealing bool
 	if sealing {
 		// One count of encryptions per real key ID is one count per
 		// key only while every ID has a key of its own.
-		if err := e.identity.Check(meta.KeyID, &key); err != nil {
-			return nil, nil, classified(err)
+		if err := e.identify(ctx, meta.KeyID, &key); err != nil {
+			return nil, nil, err
 		}
 	}
 	return aead, usable, nil
+}
+
+// identify checks that keyID seals with the key it sealed with before, and
+// no other real key ID with it: in this Engine, and in the store of
+// identities when one is configured. The store is asked once per real key
+// ID, before the pair is recorded here; a pair it refuses, or cannot
+// confirm, is not recorded and is asked for again by the next call.
+func (e *Engine) identify(ctx context.Context, keyID string, key *[32]byte) error {
+	print := sealed.Fingerprint(key)
+	known, err := e.identity.Known(keyID, print)
+	if err != nil {
+		return classified(err)
+	}
+	if known {
+		return nil
+	}
+	// A contradiction this Engine can see needs no question to the store.
+	if e.cfg.Identities != nil {
+		claim, cancel := context.WithTimeout(ctx, e.cfg.LoadTimeout)
+		err := e.claim(claim, keyID, print)
+		cancel()
+		if cerr := contextError(ctx); cerr != nil {
+			return cerr
+		}
+		if err != nil {
+			return fmt.Errorf("%w: the identity of the real key is not confirmed", reseal.ErrKeyUnavailable)
+		}
+	}
+	return classified(e.identity.Record(keyID, print))
+}
+
+// claim calls the store of identities; a panic of the store is a failure.
+func (e *Engine) claim(ctx context.Context, keyID string, print [32]byte) (err error) {
+	defer func() {
+		if recover() != nil {
+			err = errors.New("the store of identities panicked")
+		}
+	}()
+	return e.cfg.Identities.Claim(ctx, keyID, print)
 }
 
 // sealAttempts bounds how often one call starts over because the state was

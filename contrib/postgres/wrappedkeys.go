@@ -30,7 +30,7 @@ var (
 	// schema of the search_path and ends with its session, and a crash
 	// empties an unlogged table: a wrapped key stored there, the only copy
 	// of its real key, would be lost.
-	ErrNotPermanent = errors.New("reseal/postgres: the wrapped key table is not a permanent table")
+	ErrNotPermanent = errors.New("reseal/postgres: the table is not a permanent table")
 	// ErrWrappedKeyChanged reports that the newest wrapped key is not the
 	// one Replace was told to replace, or that none is stored.
 	ErrWrappedKeyChanged = errors.New("reseal/postgres: the stored wrapped key is another one")
