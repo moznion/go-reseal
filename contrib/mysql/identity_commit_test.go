@@ -9,7 +9,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/moznion/go-reseal"
 	"github.com/moznion/go-reseal/contrib/mysql"
 	"github.com/moznion/go-reseal/managed"
 )
@@ -200,5 +202,66 @@ func TestIdentityClaimNeedsADurablePrimary(t *testing.T) {
 		if tc.d.inserts != 0 || tc.d.commits != 0 || len(tc.d.rows) != 0 {
 			t.Errorf("%s: %d inserts, %d commits, %d rows", name, tc.d.inserts, tc.d.commits, len(tc.d.rows))
 		}
+	}
+}
+
+// identityState is a key set store with one key set whose current
+// generation uses the real key k1.
+type identityState struct{}
+
+func (identityState) Load(context.Context, []string) ([]managed.KeySetState, error) {
+	return []managed.KeySetState{{KeyName: "pii", Revision: 1, Versions: []reseal.KeyMetadata{{
+		KeyName: "pii", KeyID: "k1", Version: 1, CanEncrypt: true, CanDecrypt: true,
+		ExpiresAt: time.Now().Add(time.Hour), MaxEncryptions: 100,
+	}}}}, nil
+}
+
+type identityKeys struct{}
+
+func (identityKeys) Resolve(context.Context, string) ([32]byte, error) { return [32]byte{1}, nil }
+
+// An Engine on a store whose commit fails seals nothing, takes no usage
+// slot and remembers nothing: it asks the store again with the next call,
+// and seals once the commit succeeds.
+func TestEngineDoesNotSealOnAClaimThatIsNotCommitted(t *testing.T) {
+	ctx := context.Background()
+	d := &identityDriver{commitErr: errors.New("connection reset during commit")}
+	slots := 0
+	e, err := managed.NewEngine(ctx, managed.EngineConfig{
+		Store: identityState{}, Keys: identityKeys{}, KeyNames: []string{"pii"},
+		Consume:       func(context.Context, reseal.UsageRequest) error { slots++; return nil },
+		LeaseDuration: time.Minute, LoadTimeout: 10 * time.Second,
+		MinRevisions: map[string]uint64{"pii": 1},
+		Identities:   fakeIdentities(t, d),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = e.Close() })
+	scope, err := reseal.Scope{ID: "account.email.v1", KeyName: "pii"}.BoundTo("user-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for attempt := 1; attempt <= 2; attempt++ {
+		out, err := e.Encrypt(ctx, scope, []byte("v"))
+		if !errors.Is(err, reseal.ErrKeyUnavailable) || out != nil {
+			t.Fatalf("attempt %d: got %x, %v, want ErrKeyUnavailable", attempt, out, err)
+		}
+		// Each call asked the database again: nothing was remembered.
+		if slots != 0 || d.commits != attempt || len(d.rows) != 0 {
+			t.Fatalf("attempt %d: %d slots, %d commits, %d rows", attempt, slots, d.commits, len(d.rows))
+		}
+	}
+	d.mu.Lock()
+	d.commitErr = nil
+	d.mu.Unlock()
+	for range 2 {
+		if _, err := e.Encrypt(ctx, scope, []byte("v")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The committed claim is remembered: the second call did not ask.
+	if slots != 2 || d.commits != 3 || len(d.rows) != 1 {
+		t.Fatalf("%d slots, %d commits, %d rows", slots, d.commits, len(d.rows))
 	}
 }
