@@ -127,8 +127,9 @@ type RotationDecision struct {
 	Reasons []RotationReason
 	// ExpiresAt is the deadline of the real key: ActivatedAt plus MaxAge.
 	ExpiresAt time.Time
-	// RemainingSlots is how many of the planned encryptions are left. Under
-	// a policy without a limit it is the largest uint64.
+	// RemainingSlots is how many of the planned encryptions are left, 0 when
+	// the planned number is reached or exceeded. Under a policy without a
+	// limit it is the largest uint64.
 	RemainingSlots uint64
 	// ExhaustedIn is how long the remaining encryptions last at PeakRate. It is 0
 	// when none remains, whatever the rate, and the longest duration
@@ -171,7 +172,9 @@ func (p RotationPolicy) Validate() error {
 // gives no reason, and Allocated and PeakRate are not read.
 //
 // The key is used up (RotationStop) from the instant of its deadline on and
-// once the planned number of encryptions is reached. Its replacement is due
+// once the planned number of encryptions is reached or exceeded: writers go
+// on until the switch reaches them, so the records can pass the number
+// between two evaluations. Its replacement is due
 // (RotationPrepare) when the deadline is within PrepareWithin, or when the
 // remaining encryptions would be done within PrepareWithin at PeakRate. The
 // forecast only says when to start; it never replaces the deadline the
@@ -179,8 +182,8 @@ func (p RotationPolicy) Validate() error {
 //
 // Evaluate fails with ErrInvalidConfig for an unusable policy and with
 // ErrInvalidState for a state that cannot be true: no activation instant,
-// an evaluation before the activation, more encryptions than the policy
-// allows, a rate that is negative or not a number, or no generation.
+// an evaluation before the activation, a rate that is negative or not a
+// number, or no generation.
 // A state like that means the records and the policy disagree; treat the
 // key as not usable until that is resolved.
 func (p RotationPolicy) Evaluate(s RotationState) (RotationDecision, error) {
@@ -192,8 +195,6 @@ func (p RotationPolicy) Evaluate(s RotationState) (RotationDecision, error) {
 		return RotationDecision{}, fmt.Errorf("%w: activation and evaluation instants are required", ErrInvalidState)
 	case s.Now.Before(s.ActivatedAt):
 		return RotationDecision{}, fmt.Errorf("%w: evaluated before the activation", ErrInvalidState)
-	case !p.unlimited() && s.Allocated > p.MaxEncryptions:
-		return RotationDecision{}, fmt.Errorf("%w: more encryptions than the policy allows", ErrInvalidState)
 	case !p.unlimited() && (math.IsNaN(s.PeakRate) || s.PeakRate < 0):
 		return RotationDecision{}, fmt.Errorf("%w: peak rate must be 0 or more", ErrInvalidState)
 	case s.Generations < 1:
@@ -207,7 +208,8 @@ func (p RotationPolicy) Evaluate(s RotationState) (RotationDecision, error) {
 	}
 	if p.unlimited() {
 		d.RemainingSlots, d.ExhaustedIn = math.MaxUint64, longest
-	} else if d.RemainingSlots = p.MaxEncryptions - s.Allocated; d.RemainingSlots > 0 {
+	} else if s.Allocated < p.MaxEncryptions {
+		d.RemainingSlots = p.MaxEncryptions - s.Allocated
 		// Unknown without a rate. With one, rounded down, so that the
 		// forecast is never later than the rate says; a result beyond the
 		// longest duration stays the longest.
