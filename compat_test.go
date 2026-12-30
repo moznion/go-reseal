@@ -56,7 +56,7 @@ func TestHeaderAndAADFixedVectors(t *testing.T) {
 
 func TestDecryptDesignDocumentVector(t *testing.T) {
 	keys := keysOf(map[string]byte{"zero": 0})
-	e, err := reseal.NewStatic(reseal.StaticConfig{Metadata: []reseal.KeyMetadata{ro("pii", "zero", 1)}, Keys: keys})
+	e, err := reseal.NewStatic(reseal.StaticConfig{Unbound: reseal.AllowUnbound, Metadata: []reseal.KeyMetadata{ro("pii", "zero", 1)}, Keys: keys})
 	noErr(t, err)
 	pt, err := e.Decrypt(context.Background(), emailScope, unhex(t, specCiphertextHex))
 	noErr(t, err)
@@ -101,6 +101,7 @@ func TestDecryptIndependentVectors(t *testing.T) {
 			t.Errorf("header generation %d, want %d", got, v.Generation)
 		}
 		e, err := reseal.NewStatic(reseal.StaticConfig{
+			Unbound:  reseal.AllowUnbound,
 			Metadata: []reseal.KeyMetadata{ro(v.KeyName, "vector-key", v.Generation)},
 			Keys:     key,
 		})
@@ -146,7 +147,7 @@ func TestDecryptIndependentVectorsOfScheme2(t *testing.T) {
 		}
 		row := ro(v.KeyName, "vector-key", v.Generation)
 		row.Scheme = reseal.SchemeXAES256GCM
-		e, err := reseal.NewStatic(reseal.StaticConfig{Metadata: []reseal.KeyMetadata{row}, Keys: key})
+		e, err := reseal.NewStatic(reseal.StaticConfig{Unbound: reseal.AllowUnbound, Metadata: []reseal.KeyMetadata{row}, Keys: key})
 		noErr(t, err)
 		pt, err := e.Decrypt(context.Background(), scope, ct)
 		noErr(t, err)

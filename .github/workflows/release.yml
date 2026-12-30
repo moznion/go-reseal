@@ -43,48 +43,16 @@ jobs:
           check-latest: true
           cache: false
 
+      # A module with a replace directive, or whose path does not carry the
+      # major version of the tag, cannot be required by another module at
+      # this tag.
       - name: Read the module and the version from the tag
         id: tag
-        run: |
-          case "$TAG" in
-            v*) dir=. version=$TAG ;;
-            */v*) dir=${TAG%/v*} version=v${TAG##*/v} ;;
-            *) echo "::error::$TAG names no module version"; exit 1 ;;
-          esac
-          semver='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
-          if ! [[ $version =~ $semver ]]; then
-            echo "::error::$version is not a semantic version"; exit 1
-          fi
-          if [ "$(git ls-files -- "$dir/go.mod" | wc -l)" -ne 1 ]; then
-            echo "::error::$dir is not a module of this repository"; exit 1
-          fi
-          {
-            echo "dir=$dir"
-            echo "version=$version"
-            echo "major=${BASH_REMATCH[1]}"
-            echo "prerelease=${BASH_REMATCH[4]:+true}"
-          } >> "$GITHUB_OUTPUT"
+        run: .github/scripts/release-check.sh "$TAG" >> "$GITHUB_OUTPUT"
 
       # A release is made of reviewed code only.
       - name: The commit is on main
         run: git merge-base --is-ancestor "$GITHUB_SHA" origin/main
-
-      # A module with a replace directive, or of major version 2 or above
-      # without that version in its path, cannot be required by another
-      # module at this tag.
-      - name: The module can be required at this version
-        working-directory: ${{ steps.tag.outputs.dir }}
-        env:
-          MAJOR: ${{ steps.tag.outputs.major }}
-        run: |
-          go mod edit -json > "$RUNNER_TEMP/mod.json"
-          if ! jq -e '(.Replace // []) | length == 0' "$RUNNER_TEMP/mod.json" > /dev/null; then
-            echo "::error::go.mod has a replace directive"; exit 1
-          fi
-          path=$(jq -r .Module.Path "$RUNNER_TEMP/mod.json")
-          if [ "$MAJOR" -ge 2 ] && [[ $path != */v$MAJOR ]]; then
-            echo "::error::$path does not end in /v$MAJOR"; exit 1
-          fi
 
       - name: Verify the dependencies
         working-directory: ${{ steps.tag.outputs.dir }}
