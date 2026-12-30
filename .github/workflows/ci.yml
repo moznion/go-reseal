@@ -127,6 +127,19 @@ jobs:
           go test -count=1 -race ./...
           go mod tidy
           git diff --exit-code -- go.mod go.sum
+      # The target reads its input as a list of steps for two processes on
+      # one usage table of the service above, and checks every answer and
+      # the record.
+      - name: Allocator state fuzz (30s)
+        working-directory: contrib/postgres/integration
+        run: go test -run '^$' -fuzz '^FuzzAllocatorStates$' -fuzztime 30s .
+      - name: Upload any crashing inputs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-crashers-postgres
+          path: contrib/postgres/integration/testdata/fuzz/
+          if-no-files-found: ignore
 
   mysql:
     name: contrib/mysql
@@ -184,6 +197,18 @@ jobs:
           go test -count=1 -race ./...
           go mod tidy
           git diff --exit-code -- go.mod go.sum
+      # The target reads its input as a list of steps for two processes on
+      # one usage table of the service above, and checks every answer and
+      # the record.
+      - name: Allocator state fuzz (30s)
+        run: go test -run '^$' -fuzz '^FuzzAllocatorStates$' -fuzztime 30s .
+      - name: Upload any crashing inputs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-crashers-mysql
+          path: contrib/mysql/testdata/fuzz/
+          if-no-files-found: ignore
 
   sqlite:
     name: contrib/sqlite
