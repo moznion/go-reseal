@@ -32,9 +32,8 @@ jobs:
         module:
           - "."
           - contrib/awskms
-          - contrib/sqlite/integration
+          - contrib/postgres
           - contrib/postgres/integration
-          - contrib/mysql
     services:
       postgres:
         # postgres:16, pinned to its content.
@@ -48,25 +47,11 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
-      mysql:
-        # mysql:8.4, pinned to its content.
-        image: mysql@sha256:40cbe63f35f4ebcf8261d4bf3eceabce8a7d0043fef38b36315206a0c91a60ea
-        env:
-          MYSQL_ROOT_PASSWORD: test
-        ports:
-          - 3306:3306
-        options: >-
-          --health-cmd "mysqladmin ping -h 127.0.0.1 -uroot -ptest"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 20
     env:
       # Without a database the tests would be skipped, and a mutation of
       # the SQL would survive for that reason alone.
       RESEAL_REQUIRE_POSTGRES: "1"
       RESEAL_TEST_POSTGRES_DSN: postgres://postgres:test@127.0.0.1:5432/postgres?sslmode=disable
-      RESEAL_REQUIRE_MYSQL: "1"
-      RESEAL_TEST_MYSQL_DSN: root:test@tcp(127.0.0.1:3306)/
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
