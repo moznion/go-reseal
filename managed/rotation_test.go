@@ -42,10 +42,6 @@ func TestRotationPolicyValidation(t *testing.T) {
 	for name, change := range map[string]func(p *managed.RotationPolicy){
 		"no max age":            func(p *managed.RotationPolicy) { p.MaxAge = 0 },
 		"negative max age":      func(p *managed.RotationPolicy) { p.MaxAge = -1 },
-		"no limit":              func(p *managed.RotationPolicy) { p.MaxEncryptions = 0 },
-		"no limit, scheme 1":    func(p *managed.RotationPolicy) { p.Scheme, p.MaxEncryptions = reseal.SchemeAES256GCM, 0 },
-		"unknown scheme":        func(p *managed.RotationPolicy) { p.Scheme = 3 },
-		"scheme 2 above 2^32":   func(p *managed.RotationPolicy) { p.Scheme, p.MaxEncryptions = reseal.SchemeXAES256GCM, 1<<32+1 },
 		"limit above 2^32":      func(p *managed.RotationPolicy) { p.MaxEncryptions = 1<<32 + 1 },
 		"no preparation time":   func(p *managed.RotationPolicy) { p.PrepareWithin = 0 },
 		"preparation = max age": func(p *managed.RotationPolicy) { p.PrepareWithin = p.MaxAge },
@@ -203,7 +199,7 @@ func TestRotationTimesAreInstants(t *testing.T) {
 
 func TestRotationGeneration(t *testing.T) {
 	meta, err := policy.Generation("pii", "k7", 7, activated)
-	want := reseal.KeyMetadata{KeyName: "pii", KeyID: "k7", Version: 7, Scheme: reseal.SchemeAES256GCM, CanEncrypt: true, CanDecrypt: true, ExpiresAt: activated.Add(90 * day), MaxEncryptions: 1_000_000_000}
+	want := reseal.KeyMetadata{KeyName: "pii", KeyID: "k7", Version: 7, CanEncrypt: true, CanDecrypt: true, ExpiresAt: activated.Add(90 * day), MaxEncryptions: 1_000_000_000}
 	if err != nil || meta != want {
 		t.Fatalf("%+v, %v", meta, err)
 	}
@@ -411,11 +407,11 @@ func TestRotationStopAndTheEngine(t *testing.T) {
 	}
 }
 
-// A policy of scheme 0x02 may declare no limit. Then only the deadline is
+// A policy may declare no limit. Then only the deadline is
 // judged, whatever the records of the usage say, and its generation is a
 // row that needs no Consume.
 func TestRotationWithoutALimit(t *testing.T) {
-	p := managed.RotationPolicy{Scheme: reseal.SchemeXAES256GCM, MaxAge: 90 * day, PrepareWithin: 7 * day, TargetGenerations: 3}
+	p := managed.RotationPolicy{MaxAge: 90 * day, PrepareWithin: 7 * day, TargetGenerations: 3}
 	if err := p.Validate(); err != nil {
 		t.Fatal(err)
 	}
@@ -453,7 +449,7 @@ func TestRotationWithoutALimit(t *testing.T) {
 	}
 
 	meta, err := p.Generation("pii", "x7", 7, activated)
-	want := reseal.KeyMetadata{KeyName: "pii", KeyID: "x7", Version: 7, Scheme: reseal.SchemeXAES256GCM, CanEncrypt: true, CanDecrypt: true, ExpiresAt: expires}
+	want := reseal.KeyMetadata{KeyName: "pii", KeyID: "x7", Version: 7, CanEncrypt: true, CanDecrypt: true, ExpiresAt: expires}
 	if err != nil || meta != want {
 		t.Fatalf("%+v, %v", meta, err)
 	}
@@ -461,7 +457,7 @@ func TestRotationWithoutALimit(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// With a limit, a policy of scheme 0x02 judges the usage like any other.
+	// With a limit, the same policy judges the usage.
 	p.MaxEncryptions = 100
 	d := evaluate(t, p, managed.RotationState{ActivatedAt: activated, Now: activated, Allocated: 100, Generations: 1})
 	if d.Action != managed.RotationStop || !reflect.DeepEqual(d.Reasons, []managed.RotationReason{managed.RotationUsageReached}) || d.RemainingSlots != 0 {
@@ -470,7 +466,7 @@ func TestRotationWithoutALimit(t *testing.T) {
 	if _, err := p.Evaluate(managed.RotationState{ActivatedAt: activated, Now: activated, Allocated: 101, Generations: 1}); !errors.Is(err, managed.ErrInvalidState) {
 		t.Fatalf("over the limit: %v", err)
 	}
-	if meta, err := p.Generation("pii", "x7", 7, activated); err != nil || meta.MaxEncryptions != 100 || meta.Scheme != reseal.SchemeXAES256GCM {
+	if meta, err := p.Generation("pii", "x7", 7, activated); err != nil || meta.MaxEncryptions != 100 {
 		t.Fatalf("%+v, %v", meta, err)
 	}
 }

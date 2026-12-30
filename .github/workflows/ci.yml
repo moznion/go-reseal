@@ -417,7 +417,7 @@ jobs:
       - name: The model without the re-check seals after the deadline
         run: |
           spec/expect-violation.sh sealWithoutRecheck noLateSeal 'lateSeals: [1-9]'
-      # A real key of scheme 0x02 without a limit: no Consume and no slot.
+      # A real key without a limit: no Consume and no slot.
       # sealsWithinAllotment is no property of the system; its violation
       # shows that the model seals more values than the allotment holds.
       - name: Simulate the model without a limit
@@ -547,7 +547,7 @@ jobs:
           spec/expect-violation.sh managedWithoutRecheck sealsUseTheAppliedState 'sealed(Stale|Revoked|Late) = TRUE'
           spec/expect-violation.sh managedKeepsSlot sealsHaveSlots 'sealedWithOtherSlot = TRUE'
           spec/expect-violation.sh managedLeaseFromAnswer sealsUseTheAppliedState 'sealedLate = TRUE'
-      # The same model with a real key of scheme 0x02 without a limit beside
+      # The same model with a real key without a limit beside
       # one with slots. neverSealsWithTheSecondKey is no property of the
       # system; its violation shows that the model seals with the real key
       # without a limit.

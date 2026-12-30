@@ -21,20 +21,23 @@ func TestXAESMatchesTheSpecification(t *testing.T) {
 		for i := range key {
 			key[i] = tc.key
 		}
-		x, err := newXAES(&key)
+		x, err := NewAEAD(&key)
 		if err != nil {
 			t.Fatal(err)
 		}
-		var nonce [xaesNonceSize]byte
+		var nonce [nonceSize]byte
 		copy(nonce[:], "ABCDEFGHIJKLMNOPQRSTUVWX")
-		sealedValue := x.sealWith(nil, &nonce, []byte("XAES-256-GCM"), []byte(tc.aad))
-		if !bytes.Equal(sealedValue[:xaesNonceSize], nonce[:]) {
+		sealedValue, err := x.sealWith(nil, &nonce, []byte("XAES-256-GCM"), []byte(tc.aad))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(sealedValue[:nonceSize], nonce[:]) {
 			t.Fatalf("key %#x: the value does not begin with its nonce", tc.key)
 		}
-		if got := hex.EncodeToString(sealedValue[xaesNonceSize:]); got != tc.want {
+		if got := hex.EncodeToString(sealedValue[nonceSize:]); got != tc.want {
 			t.Errorf("key %#x: ciphertext %s, want %s", tc.key, got, tc.want)
 		}
-		plaintext, err := x.Open(nil, nil, sealedValue, []byte(tc.aad))
+		plaintext, err := x.open(sealedValue, []byte(tc.aad))
 		if err != nil || string(plaintext) != "XAES-256-GCM" {
 			t.Errorf("key %#x: opened %q, %v", tc.key, plaintext, err)
 		}
@@ -48,7 +51,7 @@ func TestXAESSubkeyReduction(t *testing.T) {
 	for b := 0; b < 64 && len(seen) < 2; b++ {
 		var key [KeySize]byte
 		key[0] = byte(b)
-		x, err := newXAES(&key)
+		x, err := NewAEAD(&key)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -102,20 +105,23 @@ func TestXAESMatchesTheAccumulatedVectors(t *testing.T) {
 		for i := range tc.iterations {
 			var key [KeySize]byte
 			copy(key[:], read(KeySize))
-			var nonce [xaesNonceSize]byte
-			copy(nonce[:], read(xaesNonceSize))
+			var nonce [nonceSize]byte
+			copy(nonce[:], read(nonceSize))
 			plaintext := read(int(read(1)[0]))
 			aad := read(int(read(1)[0]))
-			x, err := newXAES(&key)
+			x, err := NewAEAD(&key)
 			if err != nil {
 				t.Fatal(err)
 			}
-			sealedValue := x.sealWith(nil, &nonce, plaintext, aad)
-			if opened, err := x.Open(nil, nil, sealedValue, aad); err != nil || !bytes.Equal(opened, plaintext) {
+			sealedValue, err := x.sealWith(nil, &nonce, plaintext, aad)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if opened, err := x.open(sealedValue, aad); err != nil || !bytes.Equal(opened, plaintext) {
 				t.Fatalf("iteration %d: the value does not open: %v", i, err)
 			}
 			// The specification's ciphertext does not contain the nonce.
-			if _, err := digest.Write(sealedValue[xaesNonceSize:]); err != nil {
+			if _, err := digest.Write(sealedValue[nonceSize:]); err != nil {
 				t.Fatal(err)
 			}
 		}

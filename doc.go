@@ -15,48 +15,47 @@
 //
 // # Stored format v1
 //
-// A ciphertext is a 6-byte header followed by a scheme-specific payload:
+// A ciphertext is a 5-byte header, a nonce and the output of XAES-256-GCM:
 //
-//	[0:1] format version, 0x01
-//	[1:2] scheme ID, 0x01 = local AES-256-GCM, 0x02 = local XAES-256-GCM
-//	[2:6] key generation, unsigned 32-bit big endian, 0 is reserved
-//	[6:]  nonce (12 bytes with scheme 0x01, 24 with 0x02), ciphertext, 16-byte tag
+//	[0:1]  format version, 0x01
+//	[1:5]  key generation, unsigned 32-bit big endian, 0 is reserved
+//	[5:29] nonce, 192 random bits
+//	[29:]  ciphertext, 16-byte tag
 //
-// The byte range [2:6] is stable across schemes so that maintenance jobs can
-// select rotation candidates by generation. The header is not authenticated
-// until the value is decrypted; use it only to select candidates.
+// Maintenance jobs can select rotation candidates by the generation in
+// [1:5]. The header is not authenticated until the value is decrypted; use
+// it only to select candidates.
 //
 // The additional authenticated data is the concatenation of the ASCII string
 // "reseal/v1", the byte length of Scope.ID (uint16 big endian), Scope.ID, the
 // byte length of Scope.KeyName (uint16 big endian), Scope.KeyName and the
-// 6-byte header. A ciphertext therefore authenticates only under the Scope and
+// 5-byte header. A ciphertext therefore authenticates only under the Scope and
 // generation it was written with. The real key ID is not part of the AAD.
 //
 // FORMAT.md in the repository is the reference for the format and lists the
 // fixed test vectors.
 //
-// A plaintext is at most 1 MiB; a v1 ciphertext is at most 1 MiB + 34 bytes
-// with scheme 0x01 and 1 MiB + 46 bytes with scheme 0x02.
+// A plaintext is at most 1 MiB; a v1 ciphertext is 45 bytes longer.
 // Empty plaintexts are valid and decrypt to an empty, non-nil slice.
 //
 // # Usage limit
 //
-// A generation seals with the scheme of its row, KeyMetadata.Scheme. With
-// SchemeXAES256GCM, whose nonce has 192 random bits, a row may declare no
-// limit, and its encryptions take no usage slot. The rest of this section is
-// about rows with a limit.
+// The 192-bit nonces need no limit on the number of values under one real
+// key. A ledger may declare one all the same, of at most 2^32, in
+// KeyMetadata.MaxEncryptions: it is the total over every process, alias and
+// generation that uses the key. A generation without a limit takes no usage slot.
 //
-// AES-GCM with random nonces must not seal more than 2^32 messages under one
-// real key, summed over every process, alias and generation that uses it.
-// The ledger declares the limit of each encryption key in
-// KeyMetadata.MaxEncryptions, and NewStatic rejects a declaration above 2^32.
-//
-// The Engine does not count. It calls StaticConfig.Consume once, immediately
-// before every seal, with the real key ID and its declared limit
-// ([UsageRequest]). Whoever supplies Consume
-// guarantees that the total number of granted slots stays within the declared
+// The Engine does not count. For a generation that declares a limit it calls
+// StaticConfig.Consume once, immediately before every seal, with the real key
+// ID and the limit ([UsageRequest]). Whoever supplies Consume guarantees that the total number of granted slots stays within the declared
 // limit, including across restarts and replicas. The package ships no
 // implementation of Consume.
+//
+// # FIPS 140-only mode
+//
+// The package cannot be used with GODEBUG=fips140=only: the standard library
+// then refuses AES-GCM with a nonce it did not generate, and every operation
+// that needs a key fails with [ErrKeyUnavailable].
 //
 // # Guarantees and non-goals
 //

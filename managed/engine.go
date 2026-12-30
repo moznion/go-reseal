@@ -2,7 +2,6 @@ package managed
 
 import (
 	"context"
-	"crypto/cipher"
 	"errors"
 	"fmt"
 	"math/rand/v2"
@@ -42,11 +41,18 @@ type KeySetState struct {
 	// Versions are the generations of the key set, under the rules of
 	// reseal.NewStatic: at most one row sets CanEncrypt and is the current
 	// generation; a set without one is read-only. A later Revision contains
-	// every generation of the earlier ones, each with the same KeyID and
-	// the same Scheme; a retired generation stays as a row without
-	// permissions. A real key has one limit and one scheme: rows of the
-	// same KeyID in different key sets declare the same MaxEncryptions,
-	// unless it is 0, and the same Scheme.
+	// every generation of the earlier ones, each with the same KeyID;
+	// a retired generation stays as a row without permissions. A real key
+	// has one limit: rows of the same KeyID in different key sets declare
+	// the same MaxEncryptions. A row with CanEncrypt that leaves it 0
+	// declares that the key has no limit; one without CanEncrypt that
+	// leaves it 0 declares nothing.
+	//
+	// The limit of a real key never changes, also not to none or from none:
+	// another limit needs a new real key. An Engine refuses a state that
+	// changes a limit it applied before. It keeps the limits in memory, so
+	// a new Engine takes the first state it reads as given: whoever
+	// maintains the store preserves the limit across restarts.
 	Versions []reseal.KeyMetadata
 	// Lease, when positive, shortens the lease of this state below
 	// EngineConfig.LeaseDuration. It never lengthens it.
@@ -73,7 +79,9 @@ type EngineConfig struct {
 	// Keys resolves the key material of every real key. Required.
 	Keys reseal.KeyProvider
 	// Consume commits one usage slot of a real key, as in
-	// reseal.StaticConfig. Required. UsageBudget.Consume fits.
+	// reseal.StaticConfig: it is called only for generations that declare
+	// MaxEncryptions. Required also when no key set declares one now,
+	// because a later state can. UsageBudget.Consume fits.
 	Consume func(ctx context.Context, req reseal.UsageRequest) error
 	// KeyNames are the key sets the Engine serves. Required, without
 	// duplicates.
@@ -218,6 +226,11 @@ type Engine struct {
 	// identity holds which key each real key ID sealed with.
 	identity sealed.KeyRegistry
 
+	// limits holds the MaxEncryptions that the applied states ever declared
+	// for a real key, 0 for none. A key keeps it for the life of the
+	// Engine. Only the holder of refreshing uses it.
+	limits map[string]uint64
+
 	// refreshing holds one token: the Refresh that has it runs, the others
 	// wait and can give up when their context ends.
 	refreshing chan struct{}
@@ -323,7 +336,7 @@ func prepareEngine(cfg EngineConfig, now func() time.Time, wait func(context.Con
 	case cfg.Notifier != nil && cfg.PollInterval == 0:
 		return nil, fmt.Errorf("%w: a notifier requires a poll interval", ErrInvalidConfig)
 	}
-	e := &Engine{cfg: cfg, now: now, wait: wait, sets: make(map[string]*keySet, len(cfg.KeyNames)), refreshing: make(chan struct{}, 1), wake: make(chan struct{}, 1), notified: make(chan struct{}, 1)}
+	e := &Engine{cfg: cfg, now: now, wait: wait, sets: make(map[string]*keySet, len(cfg.KeyNames)), limits: make(map[string]uint64), refreshing: make(chan struct{}, 1), wake: make(chan struct{}, 1), notified: make(chan struct{}, 1)}
 	e.cfg.KeyNames = append([]string(nil), cfg.KeyNames...)
 	for i, name := range e.cfg.KeyNames {
 		if !sealed.ValidName(name) {
@@ -625,6 +638,10 @@ func (e *Engine) Close() error {
 //     limits for one real key: against another state of this answer, or
 //     against the state that stays applied for a key set whose answer is
 //     missing, outdated or refused;
+//   - nor does a state that changes the limit this Engine applied for a real
+//     key before, to another one, to none or from none. A row that only
+//     decrypts may leave the limit out; the key keeps it. Another limit
+//     needs a new real key;
 //   - a state that contradicts the applied one — the same Revision with
 //     other content, or a higher Revision in which a generation the Engine
 //     knows is missing or names another real key — is not applied and stops
@@ -713,6 +730,7 @@ func (e *Engine) refresh(ctx context.Context) (renewed bool, err error) {
 		if set.apply(next, start, e.now, e.cfg.LeaseDuration) {
 			confirmed++
 		}
+		e.keepLimits(set)
 	}
 	if confirmed != len(e.sets) {
 		return confirmed > 0, fmt.Errorf("%w: %d of %d key sets confirmed", ErrStoreUnavailable, confirmed, len(e.sets))
@@ -720,9 +738,31 @@ func (e *Engine) refresh(ctx context.Context) (renewed bool, err error) {
 	return true, nil
 }
 
+// declaresLimit reports whether a row says what the limit of its real key
+// is. A row that may encrypt does also when MaxEncryptions is 0, none; any
+// other row without a limit says nothing.
+func declaresLimit(meta reseal.KeyMetadata) bool {
+	return meta.MaxEncryptions != 0 || meta.CanEncrypt
+}
+
+// keepLimits records the limits that the applied state of set declares.
+func (e *Engine) keepLimits(set *keySet) {
+	set.mu.RLock()
+	st := set.state
+	set.mu.RUnlock()
+	if st == nil {
+		return
+	}
+	for _, meta := range st.versions {
+		if declaresLimit(meta) {
+			e.limits[meta.KeyID] = meta.MaxEncryptions
+		}
+	}
+}
+
 // disputedSets returns the key sets whose answered state must not take
 // effect, because the key sets would then declare more than one limit for a
-// real key.
+// real key, or another one than before.
 //
 // What counts is the state each key set would hold after this Refresh: the
 // answered state where it would be applied or extended, and the applied
@@ -770,12 +810,11 @@ func (e *Engine) disputedSets(answered map[*keySet]*setState) map[*keySet]bool {
 }
 
 // disputedKeys returns the real keys for which the key sets declare more
-// than one limit, as reseal.NewStatic refuses them in one ledger. It reads
-// the given state of a key set, or the applied one where none is given.
-// Rows without a limit declare nothing.
+// than one limit, as reseal.NewStatic refuses them in one ledger, or another
+// limit than an applied state declared before. It reads the given state of a
+// key set, or the applied one where none is given.
 func (e *Engine) disputedKeys(answered map[*keySet]*setState) map[string]struct{} {
 	declared := make(map[string]uint64)
-	schemes := make(map[string]reseal.Scheme)
 	var disputed map[string]struct{}
 	for _, set := range e.sets {
 		st := answered[set]
@@ -788,18 +827,14 @@ func (e *Engine) disputedKeys(answered map[*keySet]*setState) map[string]struct{
 			continue
 		}
 		for _, meta := range st.versions {
-			// A real key is used with one scheme.
-			if other, ok := schemes[meta.KeyID]; ok && other != meta.Scheme {
-				if disputed == nil {
-					disputed = make(map[string]struct{})
-				}
-				disputed[meta.KeyID] = struct{}{}
-			}
-			schemes[meta.KeyID] = meta.Scheme
-			if meta.MaxEncryptions == 0 {
+			if !declaresLimit(meta) {
 				continue
 			}
-			if other, ok := declared[meta.KeyID]; ok && other != meta.MaxEncryptions {
+			other, ok := declared[meta.KeyID]
+			if !ok {
+				other, ok = e.limits[meta.KeyID]
+			}
+			if ok && other != meta.MaxEncryptions {
 				if disputed == nil {
 					disputed = make(map[string]struct{})
 				}
@@ -907,13 +942,12 @@ func (s *keySet) apply(next *setState, start time.Time, now func() time.Time, le
 }
 
 // contradicts reports whether st breaks the history of prev: a generation
-// that prev knows is missing in st or names another real key or another
-// scheme there. A
+// that prev knows is missing in st or names another real key there. A
 // generation that could disappear could come back with another key, and the
 // Engine would not notice.
 func (st *setState) contradicts(prev *setState) bool {
 	for version, old := range prev.versions {
-		if meta, ok := st.versions[version]; !ok || meta.KeyID != old.KeyID || meta.Scheme != old.Scheme {
+		if meta, ok := st.versions[version]; !ok || meta.KeyID != old.KeyID {
 			return true
 		}
 	}
@@ -929,11 +963,7 @@ func validate(in *KeySetState) (*setState, bool) {
 	st := &setState{revision: in.Revision, versions: make(map[uint32]reseal.KeyMetadata, len(in.Versions)), lease: in.Lease}
 	keyIDs := make(map[string]struct{}, len(in.Versions))
 	for _, meta := range in.Versions {
-		if meta.Scheme == 0 {
-			meta.Scheme = reseal.SchemeAES256GCM
-		}
-		if meta.KeyName != in.KeyName || meta.KeyID == "" || meta.Version == 0 || meta.MaxEncryptions > sealed.MaxEncryptionsPerKey ||
-			!sealed.ValidScheme(byte(meta.Scheme)) {
+		if meta.KeyName != in.KeyName || meta.KeyID == "" || meta.Version == 0 || meta.MaxEncryptions > sealed.MaxEncryptionsPerKey {
 			return nil, false
 		}
 		if _, dup := st.versions[meta.Version]; dup {
@@ -943,9 +973,7 @@ func validate(in *KeySetState) (*setState, bool) {
 			return nil, false
 		}
 		if meta.CanEncrypt {
-			// Only scheme 0x02 seals without a limit.
-			unlimited := meta.MaxEncryptions == 0 && meta.Scheme != reseal.SchemeXAES256GCM
-			if !meta.CanDecrypt || meta.ExpiresAt.IsZero() || unlimited || st.current != 0 {
+			if !meta.CanDecrypt || meta.ExpiresAt.IsZero() || st.current != 0 {
 				return nil, false
 			}
 			st.current = meta.Version
@@ -964,7 +992,7 @@ func (st *setState) equal(other *setState) bool {
 	}
 	for version, a := range st.versions {
 		b, ok := other.versions[version]
-		if !ok || a.KeyID != b.KeyID || a.Scheme != b.Scheme || a.CanEncrypt != b.CanEncrypt || a.CanDecrypt != b.CanDecrypt ||
+		if !ok || a.KeyID != b.KeyID || a.CanEncrypt != b.CanEncrypt || a.CanDecrypt != b.CanDecrypt ||
 			a.MaxEncryptions != b.MaxEncryptions || !a.ExpiresAt.Equal(b.ExpiresAt) {
 			return false
 		}
@@ -1121,12 +1149,8 @@ func (e *Engine) NeedsRotation(ctx context.Context, scope reseal.Scope, cipherte
 	}
 	set.mu.RLock()
 	defer set.mu.RUnlock()
-	meta, err := set.readable(e.now(), generation)
-	if err != nil {
+	if _, err := set.readable(e.now(), generation); err != nil {
 		return false, err
-	}
-	if scheme := sealed.SchemeOf(ciphertext); scheme != byte(meta.Scheme) {
-		return false, fmt.Errorf("%w: scheme ID 0x%02x is not the scheme of generation %d", reseal.ErrInvalidFormat, scheme, generation)
 	}
 	if set.state.current == 0 {
 		return false, fmt.Errorf("%w: key set has no encryption key", reseal.ErrKeyUnavailable)
@@ -1181,7 +1205,7 @@ func (e *Engine) lookup(scope reseal.Scope, sealing bool) (*keySet, error) {
 //
 // usable reports whether the provider still allows the key; it is nil when
 // the provider sets no end to that.
-func (e *Engine) aead(ctx context.Context, meta reseal.KeyMetadata, sealing bool) (aead cipher.AEAD, usable func() bool, err error) {
+func (e *Engine) aead(ctx context.Context, meta reseal.KeyMetadata, sealing bool) (aead *sealed.AEAD, usable func() bool, err error) {
 	var key [32]byte
 	if revoke, ok := e.cfg.Keys.(reseal.RevocableKeyProvider); ok && sealing {
 		key, usable, err = revoke.ResolveRevocable(ctx, meta.KeyID)
@@ -1195,11 +1219,11 @@ func (e *Engine) aead(ctx context.Context, meta reseal.KeyMetadata, sealing bool
 	if err != nil {
 		return nil, nil, fmt.Errorf("%w: key provider failed", reseal.ErrKeyUnavailable)
 	}
-	build := sealed.NewAEADOf
+	build := sealed.NewAEAD
 	if sealing {
 		build = sealed.NewSealingAEAD
 	}
-	aead, err = build(byte(meta.Scheme), &key)
+	aead, err = build(&key)
 	if err != nil {
 		return nil, nil, classified(err)
 	}
@@ -1314,7 +1338,7 @@ func (e *Engine) sealOnce(ctx context.Context, scope reseal.Scope, set *keySet, 
 	if _, _, err := e.check(ctx, set, state); err != nil {
 		return nil, err
 	}
-	// Only a generation of scheme 0x02 has no limit, and then no slot.
+	// A generation without a limit takes no slot.
 	if meta.MaxEncryptions != 0 {
 		if err := e.cfg.Consume(ctx, reseal.UsageRequest{KeyID: meta.KeyID, MaxEncryptions: meta.MaxEncryptions}); err != nil {
 			if e.closed.Load() {
@@ -1352,7 +1376,8 @@ func (e *Engine) sealOnce(ctx context.Context, scope reseal.Scope, set *keySet, 
 	if usable != nil && !usable() {
 		return nil, errKeyLapsed
 	}
-	return sealed.Seal(aead, scope.ID, scope.KeyName, meta.Version, plaintext), nil
+	out, err := sealed.Seal(aead, scope.ID, scope.KeyName, meta.Version, plaintext)
+	return out, classified(err)
 }
 
 // replaced reports whether state is no longer the state of set.
@@ -1378,11 +1403,6 @@ func (e *Engine) open(ctx context.Context, scope reseal.Scope, set *keySet, ciph
 	meta, err := readable()
 	if err != nil {
 		return nil, err
-	}
-	// A real key is used with one scheme. The comparison comes before the
-	// key is resolved: a value that names another scheme costs no request.
-	if scheme := sealed.SchemeOf(ciphertext); scheme != byte(meta.Scheme) {
-		return nil, fmt.Errorf("%w: scheme ID 0x%02x is not the scheme of generation %d", reseal.ErrInvalidFormat, scheme, generation)
 	}
 	aead, _, err := e.aead(ctx, meta, false)
 	if err != nil {

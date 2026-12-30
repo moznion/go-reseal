@@ -18,9 +18,9 @@ const (
 	readOnly
 	writable
 	writableExpired
+	writableNoMax
 	writeWithoutRead  // invalid
 	writeWithoutLimit // invalid
-	writeWithoutMax   // invalid
 	writeAboveMax     // invalid
 	rowStates
 )
@@ -41,7 +41,7 @@ func (s rowState) row(keyID string, version uint32) (reseal.KeyMetadata, bool) {
 		m.CanEncrypt, m.ExpiresAt, m.MaxEncryptions = true, expiry, 1
 	case writeWithoutLimit:
 		m.CanEncrypt, m.CanDecrypt, m.MaxEncryptions = true, true, 1
-	case writeWithoutMax:
+	case writableNoMax:
 		m.CanEncrypt, m.CanDecrypt, m.ExpiresAt = true, true, expiry
 	case writeAboveMax:
 		m.CanEncrypt, m.CanDecrypt, m.ExpiresAt, m.MaxEncryptions = true, true, expiry, 1<<32+1
@@ -49,9 +49,11 @@ func (s rowState) row(keyID string, version uint32) (reseal.KeyMetadata, bool) {
 	return m, true
 }
 
-func (s rowState) writer() bool   { return s >= writable }
-func (s rowState) invalid() bool  { return s >= writeWithoutRead }
-func (s rowState) readable() bool { return s == readOnly || s == writable || s == writableExpired }
+func (s rowState) writer() bool  { return s >= writable }
+func (s rowState) invalid() bool { return s >= writeWithoutRead }
+func (s rowState) readable() bool {
+	return s == readOnly || s == writable || s == writableExpired || s == writableNoMax
+}
 
 // TestAgainstReferenceModel enumerates every ledger of two generations, with
 // and without Consume, and compares all four operations on values of
@@ -69,7 +71,7 @@ func TestAgainstReferenceModel(t *testing.T) {
 		inputs[g] = ct
 	}
 	inputs[3] = bytes.Clone(inputs[2])
-	inputs[3][5] = 3
+	inputs[3][4] = 3
 
 	checked := 0
 	for s1 := rowState(0); s1 < rowStates; s1++ {
@@ -91,14 +93,15 @@ func TestAgainstReferenceModel(t *testing.T) {
 				}
 				e, err := reseal.NewStaticWithClock(cfg, clock.Now)
 
-				writers := 0
+				writers, limited := 0, false
 				for _, s := range []rowState{s1, s2} {
 					if s.writer() {
 						writers++
+						limited = limited || s != writableNoMax
 					}
 				}
 				valid := len(rows) > 0 && !s1.invalid() && !s2.invalid() &&
-					writers <= 1 && (withConsume || writers == 0)
+					writers <= 1 && (withConsume || !limited)
 				if !valid {
 					if err == nil || e != nil {
 						t.Fatalf("%s: invalid ledger accepted", name)
@@ -180,8 +183,11 @@ func TestAgainstReferenceModel(t *testing.T) {
 						}
 					}
 				}
+				if !limited {
+					seals = 0 // a generation without a limit takes no slot
+				}
 				if got := budget.Calls(); got != seals {
-					t.Fatalf("%s: Consume calls %d, seals %d", name, got, seals)
+					t.Fatalf("%s: Consume calls %d, want %d", name, got, seals)
 				}
 				checked++
 			}

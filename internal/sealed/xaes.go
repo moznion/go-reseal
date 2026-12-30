@@ -8,36 +8,35 @@ import (
 )
 
 const (
-	// xaesNonceSize is the length of the nonce of scheme 0x02: 192 random
-	// bits per value.
-	xaesNonceSize = 24
-	// xaesKeyNonceSize is the part of the nonce the key of a value is
-	// derived from; the rest is the nonce of AES-256-GCM under that key.
-	xaesKeyNonceSize = 12
-	xaesOverhead     = xaesNonceSize + gcmTagSize
+	// nonceSize is the length of the nonce: 192 random bits per value.
+	nonceSize = 24
+	// keyNonceSize is the part of the nonce the key of a value is derived
+	// from; the rest is the nonce of AES-256-GCM under that key.
+	keyNonceSize = 12
+	tagSize      = 16
+	overhead     = nonceSize + tagSize
 )
 
-// xaes is XAES-256-GCM (C2SP) with a random nonce that it prepends to the
-// ciphertext, in the shape of cipher.NewGCMWithRandomNonce: the nonce
-// argument of Seal and Open is empty.
+// AEAD is XAES-256-GCM (C2SP) under one key, with a random nonce that is
+// prepended to the ciphertext.
 //
 // Each value has a key of its own, derived from the key and the first 12
 // bytes of the nonce with AES-CMAC in counter mode (NIST SP 800-108r1);
 // the last 12 bytes are the nonce of AES-256-GCM under the derived key.
-type xaes struct {
+type AEAD struct {
 	block cipher.Block // AES-256 under the key
 	// k1 is the subkey of CMAC for a message of whole blocks.
 	k1 [aes.BlockSize]byte
 }
 
-var _ cipher.AEAD = (*xaes)(nil)
-
-func newXAES(key *[KeySize]byte) (*xaes, error) {
+// NewAEAD builds the AEAD of key. It keeps no reference to key; the caller
+// clears it. A non-nil error is an *Error.
+func NewAEAD(key *[KeySize]byte) (*AEAD, error) {
 	block, err := aes.NewCipher(key[:])
 	if err != nil {
-		return nil, err
+		return nil, errorf(KeyUnavailable, "cannot initialize AES")
 	}
-	x := &xaes{block: block}
+	x := &AEAD{block: block}
 	// K1 = L * x in GF(2^128), with L = AES(0^128).
 	var l [aes.BlockSize]byte
 	block.Encrypt(l[:], l[:])
@@ -54,12 +53,11 @@ func newXAES(key *[KeySize]byte) (*xaes, error) {
 	return x, nil
 }
 
-func (x *xaes) NonceSize() int { return 0 }
-func (x *xaes) Overhead() int  { return xaesOverhead }
-
 // derive returns AES-256-GCM under the key of the values whose nonce begins
-// with keyNonce.
-func (x *xaes) derive(keyNonce []byte) (cipher.AEAD, error) {
+// with keyNonce. A non-nil error is an *Error of the class KeyUnavailable:
+// with GODEBUG=fips140=only the standard library refuses AES-GCM with a
+// nonce it did not generate.
+func (x *AEAD) derive(keyNonce []byte) (cipher.AEAD, error) {
 	var key [KeySize]byte
 	defer clear(key[:])
 	for counter := byte(1); counter <= 2; counter++ {
@@ -74,18 +72,18 @@ func (x *xaes) derive(keyNonce []byte) (cipher.AEAD, error) {
 	}
 	block, err := aes.NewCipher(key[:])
 	if err != nil {
-		return nil, err
+		return nil, errorf(KeyUnavailable, "cannot initialize AES")
 	}
-	return cipher.NewGCM(block)
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, errorf(KeyUnavailable, "cannot initialize AES-GCM")
+	}
+	return gcm, nil
 }
 
-// Seal appends the nonce, the ciphertext and the tag to dst. nonce must be
-// empty.
-func (x *xaes) Seal(dst, nonce, plaintext, additionalData []byte) []byte {
-	if len(nonce) != 0 {
-		panic("sealed: the nonce of scheme 0x02 is generated")
-	}
-	var n [xaesNonceSize]byte
+// seal appends the nonce, the ciphertext and the tag to dst.
+func (x *AEAD) seal(dst, plaintext, additionalData []byte) ([]byte, error) {
+	var n [nonceSize]byte
 	// Read does not fail: without random bytes the process ends.
 	if _, err := rand.Read(n[:]); err != nil {
 		panic("sealed: no random bytes")
@@ -93,31 +91,32 @@ func (x *xaes) Seal(dst, nonce, plaintext, additionalData []byte) []byte {
 	return x.sealWith(dst, &n, plaintext, additionalData)
 }
 
-func (x *xaes) sealWith(dst []byte, n *[xaesNonceSize]byte, plaintext, additionalData []byte) []byte {
-	gcm, err := x.derive(n[:xaesKeyNonceSize])
+func (x *AEAD) sealWith(dst []byte, n *[nonceSize]byte, plaintext, additionalData []byte) ([]byte, error) {
+	gcm, err := x.derive(n[:keyNonceSize])
 	if err != nil {
-		// Not reachable: the derived key has the length of an AES-256 key.
-		panic("sealed: cannot initialize AES-GCM with a derived key")
+		return nil, err
 	}
 	dst = append(dst, n[:]...)
-	return gcm.Seal(dst, n[xaesKeyNonceSize:], plaintext, additionalData)
+	return gcm.Seal(dst, n[keyNonceSize:], plaintext, additionalData), nil
 }
 
-var errXAESOpen = errors.New("sealed: message authentication failed")
+// errNotAuthentic reports inside the package that a value does not
+// authenticate.
+var errNotAuthentic = errors.New("sealed: message authentication failed")
 
-// Open authenticates nonce, ciphertext and tag and appends the plaintext to
-// dst. nonce must be empty.
-func (x *xaes) Open(dst, nonce, ciphertext, additionalData []byte) ([]byte, error) {
-	if len(nonce) != 0 || len(ciphertext) < xaesOverhead {
-		return nil, errXAESOpen
+// open authenticates nonce, ciphertext and tag and returns the plaintext. A
+// non-nil error is errNotAuthentic or an *Error.
+func (x *AEAD) open(ciphertext, additionalData []byte) ([]byte, error) {
+	if len(ciphertext) < overhead {
+		return nil, errNotAuthentic
 	}
-	gcm, err := x.derive(ciphertext[:xaesKeyNonceSize])
+	gcm, err := x.derive(ciphertext[:keyNonceSize])
 	if err != nil {
-		return nil, errXAESOpen
+		return nil, err
 	}
-	plaintext, err := gcm.Open(dst, ciphertext[xaesKeyNonceSize:xaesNonceSize], ciphertext[xaesNonceSize:], additionalData)
+	plaintext, err := gcm.Open(nil, ciphertext[keyNonceSize:nonceSize], ciphertext[nonceSize:], additionalData)
 	if err != nil {
-		return nil, errXAESOpen
+		return nil, errNotAuthentic
 	}
 	return plaintext, nil
 }

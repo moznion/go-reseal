@@ -17,11 +17,11 @@ var (
 	// Engine requires one, a Scope whose ID or KeyName is malformed, or
 	// whose KeyName is not in the ledger.
 	ErrInvalidScope = errors.New("reseal: invalid scope")
-	// ErrInvalidFormat reports a ciphertext with an unknown format version,
-	// an unknown scheme ID or the reserved generation 0.
+	// ErrInvalidFormat reports a ciphertext with an unknown format version
+	// or the reserved generation 0.
 	ErrInvalidFormat = errors.New("reseal: invalid ciphertext format")
 	// ErrInvalidLength reports a plaintext above the size limit or a
-	// ciphertext whose length is impossible for its scheme.
+	// ciphertext whose length is impossible for a stored value.
 	ErrInvalidLength = errors.New("reseal: invalid length")
 	// ErrKeyUnavailable reports that no usable key exists for the operation:
 	// the key set has no encryption key, the generation is unknown or not

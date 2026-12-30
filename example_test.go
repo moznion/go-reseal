@@ -125,7 +125,7 @@ func Example_rotation() {
 		}
 		return e
 	}
-	generation := func(ciphertext []byte) uint32 { return binary.BigEndian.Uint32(ciphertext[2:6]) }
+	generation := func(ciphertext []byte) uint32 { return binary.BigEndian.Uint32(ciphertext[1:5]) }
 
 	// 1. Generation 1 is current.
 	before := build(

@@ -27,8 +27,8 @@
 // the slot it took stays spent and it takes another, of the new state's
 // real key.
 //
-// A real key in UNLIMITED is one of scheme 0x02 whose generation declares
-// no limit: a writer takes no slot for it and no process asks the allocator
+// A real key in UNLIMITED is one whose generation declares no
+// limit: a writer takes no slot for it and no process asks the allocator
 // for one.
 //
 // Each process keeps slots per real key and asks the one allocator for a
@@ -100,7 +100,7 @@ module managed {
   const KEEP_SLOT: bool
   const ATOMIC: bool
   const FROM_START: bool
-  // The real keys of scheme 0x02 whose generations declare no limit.
+  // The real keys whose generations declare no limit.
   const UNLIMITED: Set[int]
   // The processes and the key sets.
   const PROCS: Set[int]
@@ -833,7 +833,7 @@ module managedLeaseFromAnswer {
   import managed(LEASE = 1, MAX_TIME = 2, MAX_REVISION = 2, LIMIT = 2, BLOCK = 1, RECHECK = true, KEEP_SLOT = false, ATOMIC = true, FROM_START = false, UNLIMITED = Set(), PROCS = Set(1, 2), SETS = Set(1), CRASH = true, PERIOD = 0, CHECK_KEY = true, RESTORE = false, WATERMARK = false, SET_BACK = false, BOTH_CLOCKS = true).*
 }
 
-// The second real key is one of scheme 0x02 without a limit: the key set
+// The second real key is one without a limit: the key set
 // switches between a real key with slots and one without, in both
 // directions. The size a model checker explores in full.
 module managedMixed {

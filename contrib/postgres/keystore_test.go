@@ -91,7 +91,7 @@ type fakeRows struct {
 }
 
 func (r *fakeRows) Columns() []string {
-	return []string{"recovery", "key_name", "revision", "lease_seconds", "version", "key_id", "can_encrypt", "can_decrypt", "expires_at", "max_encryptions", "scheme"}
+	return []string{"recovery", "key_name", "revision", "lease_seconds", "version", "key_id", "can_encrypt", "can_decrypt", "expires_at", "max_encryptions"}
 }
 func (r *fakeRows) Close() error { return nil }
 func (r *fakeRows) Next(dest []driver.Value) error {
@@ -107,23 +107,7 @@ func (r *fakeRows) Next(dest []driver.Value) error {
 }
 
 func row(recovery bool, name string, revision int64, lease any, version any, keyID any, enc, dec any, expires any, limit any) []driver.Value {
-	return []driver.Value{recovery, name, revision, lease, version, keyID, enc, dec, expires, limit, schemeFor(version)}
-}
-
-// schemeFor is the scheme column of a row: scheme 1 for a generation, NULL
-// for a key set without one.
-func schemeFor(version any) any {
-	if version == nil {
-		return nil
-	}
-	return int64(1)
-}
-
-// withScheme returns r with another value in the scheme column.
-func withScheme(r []driver.Value, scheme any) []driver.Value {
-	r = append([]driver.Value(nil), r...)
-	r[len(r)-1] = scheme
-	return r
+	return []driver.Value{recovery, name, revision, lease, version, keyID, enc, dec, expires, limit}
 }
 
 func good(name string, version int64) []driver.Value {
@@ -209,26 +193,14 @@ func TestDriverErrors(t *testing.T) {
 	}
 }
 
-// The scheme of a generation is read from its column. A generation of
-// scheme 2 may be the current one without a limit. A scheme the library
-// does not know leaves the key set out.
-func TestSchemeColumn(t *testing.T) {
-	fake := &fakeDB{rows: [][]driver.Value{good("a", 1), withScheme(row(false, "x", 1, nil, int64(1), "k", true, true, expiry, nil), int64(2))}}
-	states, err := newKeyStore(t, sql.OpenDB(fake)).Load(context.Background(), []string{"a", "x"})
-	if err != nil || len(states) != 2 || len(states[0].Versions) != 1 || len(states[1].Versions) != 1 {
+// A current generation may declare no limit.
+func TestCurrentGenerationWithoutALimit(t *testing.T) {
+	fake := &fakeDB{rows: [][]driver.Value{row(false, "x", 1, nil, int64(1), "k", true, true, expiry, nil)}}
+	states, err := newKeyStore(t, sql.OpenDB(fake)).Load(context.Background(), []string{"x"})
+	if err != nil || len(states) != 1 || len(states[0].Versions) != 1 {
 		t.Fatalf("%+v, %v", states, err)
 	}
-	if v := states[0].Versions[0]; v.Scheme != 1 {
-		t.Errorf("scheme %d, want 1", v.Scheme)
-	}
-	if v := states[1].Versions[0]; v.Scheme != 2 || v.MaxEncryptions != 0 || !v.CanEncrypt {
+	if v := states[0].Versions[0]; v.MaxEncryptions != 0 || !v.CanEncrypt {
 		t.Errorf("%+v", v)
-	}
-	for name, scheme := range map[string]any{"scheme 0": int64(0), "scheme 3": int64(3), "scheme -1": int64(-1), "scheme 257": int64(257), "no scheme": nil} {
-		fake := &fakeDB{rows: [][]driver.Value{good("a", 1), good("bad", 5), withScheme(good("bad", 6), scheme), good("c", 1)}}
-		states, err := newKeyStore(t, sql.OpenDB(fake)).Load(context.Background(), []string{"a", "bad", "c"})
-		if err != nil || len(states) != 2 || states[0].KeyName != "a" || states[1].KeyName != "c" {
-			t.Errorf("%s: %+v, %v", name, states, err)
-		}
 	}
 }

@@ -47,7 +47,7 @@ func protect(ctx context.Context, e *reseal.Engine, data []byte) ([]byte, error)
 
 NeedsRotation selects candidates by format and generation; false is no proof of authenticity. Reencrypt authenticates the original value every time, checks the current permission and budget again and encrypts with a new nonce. A caller that has fixed the target generation of a migration compares the result with it before storing, and plans again if a switch happened. To change an ID or a key set, decrypt with the old Scope and encrypt with the new one.
 
-The initial limit for the plaintext of one value is 1 MiB; a v1 ciphertext is at most 1 MiB + 34 B. Lengths are checked before and after decryption and before encryption. An unknown format, an invalid length, an unavailable key, a failed authentication and a cancellation are distinguished, and a value that failed authentication is never treated as plaintext.
+The initial limit for the plaintext of one value is 1 MiB; a v1 ciphertext is at most 1 MiB + 45 B. Lengths are checked before and after decryption and before encryption. An unknown format, an invalid length, an unavailable key, a failed authentication and a cancellation are distinguished, and a value that failed authentication is never treated as plaintext.
 
 Errors are classified by the following sentinel errors, which the caller tests with errors.Is. Cancellation and an exceeded deadline return the standard context.Canceled and context.DeadlineExceeded. An error returned by KeyProvider or Consume may contain secret values, so it is neither wrapped nor included in the message.
 
@@ -55,9 +55,9 @@ Errors are classified by the following sentinel errors, which the caller tests w
 |---|---|
 | ErrInvalidConfig | NewStatic refused the configuration |
 | ErrInvalidScope | The ID or the key set name is invalid, or the key set is not in the ledger |
-| ErrInvalidFormat | Unknown format or scheme, or generation 0 |
-| ErrInvalidLength | The plaintext exceeds the limit, or the length of the ciphertext does not fit the scheme |
-| ErrKeyUnavailable | The key set has no current generation, the generation is not in the ledger, decryption is not permitted, or the key could not be resolved |
+| ErrInvalidFormat | Unknown format, or generation 0 |
+| ErrInvalidLength | The plaintext exceeds the limit, or the length of the ciphertext is impossible for a stored value |
+| ErrKeyUnavailable | The key set has no current generation, the generation is not in the ledger, decryption is not permitted, the key could not be resolved, or AES-GCM is not available to the library (GODEBUG=fips140=only) |
 | ErrEncryptionExpired | The current generation has reached its encryption expiry |
 | ErrAuthenticationFailed | The value cannot be authenticated with the given Scope and generation |
 | ErrUsageDenied | Consume refused a slot |
@@ -68,35 +68,35 @@ The Core cannot judge whether an ID is right for the business. The trusted appli
 
 The byte-level rules the implementation follows and the fixed test vectors are collected in FORMAT.md of the repository. This chapter explains the same content together with the reasons for the decisions.
 
-**Decision:** The standard format fixes the first 6 bytes. The position and the length of the key generation that users refer to stay the same after the scheme or the payload changes. This position is published only for selecting candidates in maintenance.
+**Decision:** The header is 5 bytes long: the format version and the key generation. The position of the generation is published only for selecting candidates in maintenance. The only scheme is XAES-256-GCM. Its random nonces of 192 bits make a limit on the number of values under one real key unnecessary. The header does not name the scheme; another scheme is introduced as a new format version.
 
 | Go byte range | Content | Rule |
 |---|---|---|
 | [0:1] | Format version | 0x01 in the first edition |
-| [1:2] | Scheme ID | 0x01 is local AES-256-GCM |
-| [2:6] | Key generation | Unsigned 32 bit, big endian. 0 is reserved |
-| [6:] | Payload specific to the scheme | For scheme 0x01: 12-byte nonce, ciphertext, 16-byte authentication tag, in this order |
+| [1:5] | Key generation | Unsigned 32 bit, big endian. 0 is reserved |
+| [5:29] | Nonce | 192 random bits per value |
+| [29:] | Output of XAES-256-GCM | Ciphertext of the length of the plaintext, 16-byte authentication tag |
 
-For example, scheme 0x01 and generation 1 begin with 010100000001 in hex. With this scheme the whole value is at least 34 bytes long. The Engine builds the header and authenticates all 6 bytes of it as part of the AAD of §3. No unauthenticated header is attached after encryption. Decryption checks the length and the permission settings per scheme. The distribution of generations and schemes is visible to anyone who can read the database.
+For example, the header of generation 1 is 0100000001 in hex. The whole value is at least 45 bytes long. The Engine builds the header and authenticates all 5 bytes of it as part of the AAD of §3. No unauthenticated header is attached after encryption. The distribution of generations is visible to anyone who can read the database.
 
 #### Byte specification of v1
 
-The Core targets Go 1.25 or later and manages the creation and decryption of scheme 0x01 in one place. It calls aes.NewCipher with a 32-byte key and passes the result to cipher.NewGCMWithRandomNonce. The nonce argument of Seal and Open is empty. The output of Seal, which includes the nonce, follows the header as it is. An unknown format, an unknown scheme, generation 0 and an invalid length are refused.
+The Core targets Go 1.25 or later and manages encryption and decryption in one place. It implements XAES-256-GCM as C2SP specifies it, on top of the standard library: AES-CMAC in counter mode derives a key for the value from the 32-byte real key and the first 12 bytes of the nonce, and AES-256-GCM seals the value under that key and the last 12 bytes. The implementation passes the test vectors of C2SP. An unknown format, generation 0 and an invalid length are refused. With GODEBUG=fips140=only the standard library refuses AES-GCM with a nonce it did not generate; the library then returns ErrKeyUnavailable and cannot be used.
 
-The AAD is the concatenation, in this order, of the fixed ASCII string reseal/v1, the length of Scope.ID in UTF-8 bytes (uint16 BE), Scope.ID, the length of the key set name in the same form, the key set name, and the 6-byte header that is stored. The ID and the name are each 1 to 65535 bytes long, are compared as exact UTF-8, have no terminating NUL and are not normalized implicitly. An ID or a name with invalid UTF-8 is refused. The real key ID is not included in the AAD. Everything except the header is built from trusted configuration. A change of only the name of the storage location can keep the same ID, but a change of the ID or the key set name requires reading with the old configuration and re-encrypting with the new one.
+The AAD is the concatenation, in this order, of the fixed ASCII string reseal/v1, the length of Scope.ID in UTF-8 bytes (uint16 BE), Scope.ID, the length of the key set name in the same form, the key set name, and the 5-byte header that is stored. The ID and the name are each 1 to 65535 bytes long, are compared as exact UTF-8, have no terminating NUL and are not normalized implicitly. An ID or a name with invalid UTF-8 is refused. The real key ID is not included in the AAD. Everything except the header is built from trusted configuration. A change of only the name of the storage location can keep the same ID, but a change of the ID or the key set name requires reading with the old configuration and re-encrypting with the new one.
 
 Expected AAD (hex) for account.email.v1 of §2 and generation 1
 
 ```text
-72657365616c2f763100106163636f756e742e656d61696c2e76310003706969010100000001
+72657365616c2f763100106163636f756e742e656d61696c2e763100037069690100000001
 ```
 
-Expected AAD (hex) for the same Scope and the generations 256, 0x01020304 and 0xFFFFFFFF. The header is the last 6 bytes.
+Expected AAD (hex) for the same Scope and the generations 256, 0x01020304 and 0xFFFFFFFF. The header is the last 5 bytes.
 
 ```text
-72657365616c2f763100106163636f756e742e656d61696c2e76310003706969010100000100
-72657365616c2f763100106163636f756e742e656d61696c2e76310003706969010101020304
-72657365616c2f763100106163636f756e742e656d61696c2e763100037069690101ffffffff
+72657365616c2f763100106163636f756e742e656d61696c2e763100037069690100000100
+72657365616c2f763100106163636f756e742e656d61696c2e763100037069690101020304
+72657365616c2f763100106163636f756e742e656d61696c2e7631000370696901ffffffff
 ```
 
 This module owns the specification. The fixed ASCII prefix reseal/v1 is a protocol constant of format v1 and is not changed per application. A breaking change requires a new format number, a period for which the old decoder is kept, and a migration procedure. Do not confuse the definition of a Scope with the format version of the encrypted data.
@@ -104,7 +104,7 @@ This module owns the specification. The fixed ASCII prefix reseal/v1 is a protoc
 **Decryption compatibility test:** The following is an example of a ciphertext for the AAD above, a 32-byte key of all zero bytes that is used in tests only, and the plaintext hex `616c696365`. A new encryption uses a random nonce every time and is not required to match this value. Fixed ciphertexts, including the generations 256, 0x01020304 and 0xFFFFFFFF and a multibyte Scope, are generated with Ruby's OpenSSL independently of this implementation and placed in testdata/v1_vectors.json.
 
 ```text
-010100000001d3c31af365ab8c1f8ce3cd946f6b70685b0690f887c2a9fccc8312d33f92d47c72
+0100000001101316191c1f2225282b2e3134373a3d404346494c4f5255d458a336228f1d86866f22c2446229d9383ccb1d95
 ```
 
 ## 4. Key ledger and static configuration
@@ -149,11 +149,11 @@ type UsageRequest struct {
 }
 ```
 
-NewStatic(cfg StaticConfig) copies the ledger and builds an index by the pair of set name and generation. It refuses an empty ledger, an invalid name, an empty KeyID, generation 0, a duplicate, several write targets in one set and missing Keys. It also refuses a ledger that assigns the same KeyID to several generations of the same key set. A ledger in which different key sets refer to the same KeyID is permitted, and their usage is added up. A write target requires CanDecrypt, a set ExpiresAt, a MaxEncryptions of at least 1 and Consume. MaxEncryptions is the limit of the number of encryptions with the real key over its whole lifetime, all processes and all aliases; a value above 2^32 is refused even in a row that is not a write target. Rows with the same KeyID declare the same value or leave it 0; different values are refused. NewStatic validates the declaration, and the Engine passes the real key ID and the declared value to Consume as a UsageRequest at every Seal. The Engine does not count. The provider of Consume compares the declared value with the limit in its own persistent ledger and keeps the total of the slots granted for the real key at or below MaxEncryptions. Initialization succeeds even if ExpiresAt is in the past. While the current time is at or after ExpiresAt, Encrypt and Reencrypt are refused with ErrEncryptionExpired, and Decrypt succeeds if CanDecrypt is true. A process restarted after the expiry can therefore continue to decrypt. ExpiresAt is treated as an absolute wall clock time, and NewStatic strips its monotonic clock reading. The expiry is checked before the key is resolved, before Consume and immediately before Seal. What is guaranteed is that the expiry was not reached at the last check; the completion of Seal and the storing by the caller happen after it. A wall clock that is set back is not detected. A read-only set is permitted without a current generation, and its Encrypt and Reencrypt fail. If the whole configuration is read-only, Consume is not needed. For neither fetches key material nor consumes a slot. Operators compare the ledger with its history to find contradictions with past deployments, such as a reused generation or replaced key material.
+NewStatic(cfg StaticConfig) copies the ledger and builds an index by the pair of set name and generation. It refuses an empty ledger, an invalid name, an empty KeyID, generation 0, a duplicate, several write targets in one set and missing Keys. It also refuses a ledger that assigns the same KeyID to several generations of the same key set. A ledger in which different key sets refer to the same KeyID is permitted, and their usage is added up. A write target requires CanDecrypt and a set ExpiresAt, and one with a MaxEncryptions requires Consume. A row may leave MaxEncryptions 0: the Engine then takes no slot for its encryptions. MaxEncryptions is the limit of the number of encryptions with the real key over its whole lifetime, all processes and all aliases; a value above 2^32 is refused even in a row that is not a write target. Rows with the same KeyID declare the same value; different values are refused. A write target that leaves it 0 declares that the real key has no limit, and is refused next to a row of the same KeyID with a limit. A row that is not a write target and leaves it 0 declares nothing. The limit of a real key never changes; another limit needs a new real key. The Engine of managed refuses a state that changes a limit it applied before, and keeps the limits in memory. Across restarts, the operators of the ledger or of the management store preserve them. NewStatic validates the declaration, and the Engine passes the real key ID and the declared value to Consume as a UsageRequest at every Seal of a generation with a limit. The Engine does not count. The provider of Consume compares the declared value with the limit in its own persistent ledger and keeps the total of the slots granted for the real key at or below MaxEncryptions. Initialization succeeds even if ExpiresAt is in the past. While the current time is at or after ExpiresAt, Encrypt and Reencrypt are refused with ErrEncryptionExpired, and Decrypt succeeds if CanDecrypt is true. A process restarted after the expiry can therefore continue to decrypt. ExpiresAt is treated as an absolute wall clock time, and NewStatic strips its monotonic clock reading. The expiry is checked before the key is resolved, before Consume and immediately before Seal. What is guaranteed is that the expiry was not reached at the last check; the completion of Seal and the storing by the caller happen after it. A wall clock that is set back is not detected. A read-only set is permitted without a current generation, and its Encrypt and Reencrypt fail. If the whole configuration is read-only, Consume is not needed. For neither fetches key material nor consumes a slot. Operators compare the ledger with its history to find contradictions with past deployments, such as a reused generation or replaced key material.
 
 The static ledger and the keys are injected at startup. Key material is supplied from a secret management system; no management database, polling or lease is needed. The ledger is a version-controlled configuration that can be rebuilt at a restart, and old generations can be kept for decryption only. Distribute a new key to all readers first, stop and drain the old processes, and then change the write generation. In an emergency, block the use by old processes from outside.
 
-**A limit on the number of uses of the standard scheme is mandatory from the MVP on.** With random nonces, the cumulative number of Seals by all users of the same real key is kept at or below 2^32. MaxEncryptions in the ledger declares a limit within this range for each real key. The standard implementation requires permission to consume for the real key immediately before Seal. The minimal configuration is a single writer: before the start, operators record a finite number of slots that cannot be reused in a persistent ledger and hand them over exactly once, and the process consumes them atomically. What is left at exit is discarded. A restart with the same startup configuration must not revive the slots. In a configuration that cannot guarantee a ledger per real key, writing is not permitted. Do not use it for automatic restarts or horizontal replication without an external guarantee of the allocation. §6.5 is an option that automates this supply.
+**A limit on the number of uses is optional.** The nonces of the format need none. Where the ledger declares MaxEncryptions for a real key, of at most 2^32, the cumulative number of Seals by all its users is kept at or below it. This requires that every ledger that writes with the real key declares the same limit: Seals of a ledger that declares none are not counted. NewStatic and the Engine of managed check the rows given to them, and operators ensure it between separate ledgers. The Engine then requires permission to consume for the real key immediately before Seal. The minimal configuration is a single writer: before the start, operators record a finite number of slots that cannot be reused in a persistent ledger and hand them over exactly once, and the process consumes them atomically. What is left at exit is discarded. A restart with the same startup configuration must not revive the slots. Where a limit is declared and a ledger per real key cannot be guaranteed, writing is not permitted. Do not use it for automatic restarts or horizontal replication without an external guarantee of the allocation. §6.5 is an option that automates this supply.
 
 On success, Consume has definitively consumed one slot of the given real key. The call may wait, so the expiry and the context are checked again after it returns. An interruption does not return the slot. The Core cannot verify the durability of an external ledger or whether slots were also handed to another process. The MVP publishes no implementation of Consume; finite implementations exist only in tests and Examples.
 
@@ -163,9 +163,9 @@ In the minimal configuration, the consumption per real key ID is injected into t
 
 | Time | Action |
 |---|---|
-| Initialization | Validate the real key for writing, the generation, the expiry of the permission, the usage limit and the source of the remaining slots. Writing is impossible with no expiry, no limit, a limit above 2^32, a contradiction or no source |
+| Initialization | Validate the real key for writing, the generation, the expiry of the permission and the usage limit, and, if a limit is declared, the source of the remaining slots. Writing is impossible with no expiry, a limit above 2^32, a contradiction, or a limit without a source |
 | Start of a conversion | Select one generation and resolve the keys it needs. After waiting, check the permission and the expiry again |
-| Immediately before Seal | Atomically consume one slot of the same real key. On failure, return an error without Seal. After consumption the slot is not returned, not even when the SQL fails |
+| Immediately before Seal | If the generation declares a limit, atomically consume one slot of the same real key. On failure, return an error without Seal. After consumption the slot is not returned, not even when the SQL fails |
 | Decryption | Resolve a permitted past generation with the read permission only. No write slot is used |
 
 ## 5. Interoperation with external applications
@@ -240,7 +240,7 @@ The synchronization defaults are 30 seconds for poll_interval and 120 seconds fo
 | Trigger | Decision and action |
 |---|---|
 | Age | Counted from the UTC time at which the real key was first enabled for writing. A restart or a rollback does not change the starting point. New encryptions at or after the expiry are refused |
-| Number of uses | Added up over all processes and all columns that use the same real key. The limit N is a maximum; discarded unused slots may stop the key earlier. Use N+1 is refused before encryption. With AES-GCM and random nonces, a configuration with N above 2^32 is refused |
+| Number of uses | Added up over all processes and all columns that use the same real key. The limit N is a maximum; discarded unused slots may stop the key earlier. Use N+1 is refused before encryption. A configuration with N above 2^32 is refused, and one without N judges only the age |
 | Manual instruction | A planned migration brings the usual distribution and switching procedure forward. When a leak is suspected, order the revocation at once, isolate old writers if necessary (§6.6) and switch to a safe new key immediately. Old data is handled by the incident response procedure |
 
 The management process compares the shorter of the remaining time and "remaining slots ÷ expected peak encryptions per second" with the time needed for distribution, the necessary cleanup of old generations, verification and retries. It starts the preparation with a margin and monitors the expiry and the remaining slots. A forecast only indicates when to start preparing; it does not replace the check of the limit at writing. At 1,000 encryptions per second, for example, one billion is reached in about 11.6 days, so a 90-day cycle is too long.
@@ -512,7 +512,7 @@ The KeyStore of contrib/postgres reads, in one SELECT statement, the table of ke
 | The Revision does not go backwards | Triggers refuse an UPDATE to a smaller Revision, a DELETE of a key set and TRUNCATE |
 | The mapping of generations to real keys does not change | Triggers refuse an UPDATE of the set name, the generation or the real key ID of a generation row and a DELETE of a generation row. To retire a generation, an administrator removes both permissions |
 | A set has at most one current generation | A partial unique index on the rows whose can_encrypt is true |
-| The current generation can decrypt and has an encryption expiry and a limit | A CHECK constraint |
+| The current generation can decrypt and has an encryption expiry | A CHECK constraint |
 | The response of a standby does not extend the lease | The SELECT statement returns pg_is_in_recovery(), and the KeyStore returns an error if it is true |
 
 An administrator begins the transaction with an UPDATE that increases the Revision by 1 on the condition of the key set name and the expected Revision, and changes the generation rows only if one row was updated. To switch the current generation, the administrator first removes can_encrypt of the old generation in the same transaction.
@@ -627,7 +627,7 @@ contrib/postgres provides the trigger that sends the notifications and the chann
 - **Extension with a DEK per value:** A separate module encrypts locally with a DEK obtained by GenerateDataKey and stores only the encrypted DEK. A read decrypts it with a permitted KMS key and the same non-secret EncryptionContext. The plaintext DEK is held as briefly as possible. The initial proposal works per value, so N rows × M columns can cause up to N×M decryption calls. Measure the cost, latency, rate limits and behavior on failures before introducing it.
 - **Limit of the granularity:** This API works per column value. Sharing a DEK within one row, as kms_encrypted does, needs a separate contract that covers the life cycle of a row, partial UPDATEs and the reading and writing of an additional key column. An implicit global cache is no substitute.
 
-The common block allocation is not imposed on an implementation that uses a different DEK per value. To handle it with the fixed header, an RFC defines an ID other than scheme 0x01, what is authenticated, the limit of the ciphertext and the compatibility of rewrapping.
+The common block allocation is not imposed on an implementation that uses a different DEK per value. To handle it with the fixed header, an RFC defines a new format version, what is authenticated, the limit of the ciphertext and the compatibility of rewrapping.
 
 ## 7. Future support for searching
 
@@ -697,7 +697,8 @@ Acceptance criteria for key synchronization and the lease
 
 ## 9. References
 
-- [Go crypto/cipher](https://pkg.go.dev/crypto/cipher#NewGCMWithRandomNonce): AEAD, the limit for random nonces and the Go version
+- [C2SP XAES-256-GCM](https://c2sp.org/XAES-256-GCM): the scheme, its key derivation and its test vectors
+- [Go crypto/cipher](https://pkg.go.dev/crypto/cipher#NewGCM): AEAD
 - [AWS KMS GenerateDataKey](https://docs.aws.amazon.com/kms/latest/APIReference/API_GenerateDataKey.html) / [Encryption context](https://docs.aws.amazon.com/kms/latest/developerguide/encrypt_context.html): DEKs and the non-secret authenticated context
 
 - [OWASP Cryptographic Storage Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Cryptographic_Storage_Cheat_Sheet.html): key rotation and the handling of old data

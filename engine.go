@@ -2,7 +2,6 @@ package reseal
 
 import (
 	"context"
-	"crypto/cipher"
 	"errors"
 
 	"github.com/moznion/go-reseal/internal/sealed"
@@ -89,12 +88,8 @@ func (e *Engine) NeedsRotation(ctx context.Context, scope Scope, ciphertext []by
 	if err != nil {
 		return false, err
 	}
-	meta, err := set.readable(generation)
-	if err != nil {
+	if _, err := set.readable(generation); err != nil {
 		return false, err
-	}
-	if scheme := sealed.SchemeOf(ciphertext); scheme != byte(meta.Scheme) {
-		return false, errorf(ErrInvalidFormat, "scheme ID 0x%02x is not the scheme of generation %d", scheme, generation)
 	}
 	current, err := set.writable()
 	if err != nil {
@@ -110,7 +105,7 @@ func (e *Engine) NeedsRotation(ctx context.Context, scope Scope, ciphertext []by
 // current generation, and a failed authentication consumes no usage slot.
 // Every successful call consumes one slot, so select candidates with
 // NeedsRotation first. A caller that planned a migration to a fixed
-// generation compares bytes [2:6] of the result with it before storing.
+// generation compares bytes [1:5] of the result with it before storing.
 //
 // Errors: those of Decrypt and Encrypt.
 func (e *Engine) Reencrypt(ctx context.Context, scope Scope, ciphertext []byte) ([]byte, error) {
@@ -148,12 +143,11 @@ func (e *Engine) lookup(scope Scope, sealing bool) (*keySet, error) {
 	return set, nil
 }
 
-// aead resolves the key and builds the AEAD of the generation's scheme, for
-// sealing new values or for opening only. It re-checks ctx because Resolve
-// may wait. usable reports whether the provider still allows the key; it
-// is nil when the provider sets no end to that.
-func (e *Engine) aead(ctx context.Context, meta KeyMetadata, sealing bool) (aead cipher.AEAD, usable func() bool, err error) {
-	scheme := byte(meta.Scheme)
+// aead resolves the key and builds the AEAD, for sealing new values or for
+// opening only. It re-checks ctx because Resolve may wait. usable reports
+// whether the provider still allows the key; it is nil when the provider
+// sets no end to that.
+func (e *Engine) aead(ctx context.Context, meta KeyMetadata, sealing bool) (aead *sealed.AEAD, usable func() bool, err error) {
 	var key [32]byte
 	if e.revoke != nil && sealing {
 		key, usable, err = e.revoke.ResolveRevocable(ctx, meta.KeyID)
@@ -167,11 +161,11 @@ func (e *Engine) aead(ctx context.Context, meta KeyMetadata, sealing bool) (aead
 	if err != nil {
 		return nil, nil, errorf(ErrKeyUnavailable, "key provider failed")
 	}
-	build := sealed.NewAEADOf
+	build := sealed.NewAEAD
 	if sealing {
 		build = sealed.NewSealingAEAD
 	}
-	aead, err = build(scheme, &key)
+	aead, err = build(&key)
 	if err != nil {
 		return nil, nil, classified(err)
 	}
@@ -229,7 +223,7 @@ func (e *Engine) sealOnce(ctx context.Context, scope Scope, set *keySet, plainte
 	if err := e.writeAllowed(ctx, meta); err != nil {
 		return nil, err
 	}
-	// Only a generation of scheme 0x02 has no limit, and then no slot.
+	// A generation without a limit takes no slot.
 	if meta.MaxEncryptions != 0 {
 		if err := e.consume(ctx, UsageRequest{KeyID: meta.KeyID, MaxEncryptions: meta.MaxEncryptions}); err != nil {
 			if cerr := contextError(ctx); cerr != nil {
@@ -246,7 +240,8 @@ func (e *Engine) sealOnce(ctx context.Context, scope Scope, set *keySet, plainte
 	if usable != nil && !usable() {
 		return nil, errKeyLapsed
 	}
-	return sealed.Seal(aead, scope.ID, scope.KeyName, meta.Version, plaintext), nil
+	out, err := sealed.Seal(aead, scope.ID, scope.KeyName, meta.Version, plaintext)
+	return out, classified(err)
 }
 
 func (e *Engine) open(ctx context.Context, scope Scope, set *keySet, ciphertext []byte) ([]byte, error) {
@@ -257,11 +252,6 @@ func (e *Engine) open(ctx context.Context, scope Scope, set *keySet, ciphertext 
 	meta, err := set.readable(generation)
 	if err != nil {
 		return nil, err
-	}
-	// A real key is used with one scheme. The comparison comes before the
-	// key is resolved: a value that names another scheme costs no request.
-	if scheme := sealed.SchemeOf(ciphertext); scheme != byte(meta.Scheme) {
-		return nil, errorf(ErrInvalidFormat, "scheme ID 0x%02x is not the scheme of generation %d", scheme, generation)
 	}
 	aead, _, err := e.aead(ctx, meta, false)
 	if err != nil {

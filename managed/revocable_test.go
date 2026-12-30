@@ -87,9 +87,11 @@ func TestRevocableKeyIsCheckedBeforeTheSeal(t *testing.T) {
 // the same.
 func TestRevocableKeyWithoutALimit(t *testing.T) {
 	keys := &revocableKeys{answers: []bool{false}}
+	noLimit := row("pii", "k1", 1, true)
+	noLimit.MaxEncryptions = 0
 	e, err := managed.NewEngineWithClock(ctx, managed.EngineConfig{
 		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
-		Store: newStore(state("pii", 1, xaesRow("pii", "k1", 1, true))), Keys: keys,
+		Store: newStore(state("pii", 1, noLimit)), Keys: keys,
 		Consume: newCounter(nil).Consume, KeyNames: []string{"pii"},
 		LeaseDuration: lease, LoadTimeout: loadTimeout,
 	}, newClock().Now)

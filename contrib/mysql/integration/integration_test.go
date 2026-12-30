@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	sqldriver "database/sql/driver"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
@@ -280,7 +281,7 @@ func TestManagedEngineOnMySQL(t *testing.T) {
 	}
 	scope := reseal.Scope{ID: "account.email.v1", KeyName: "pii"}
 	generation := func(ct []byte) uint32 {
-		return uint32(ct[2])<<24 | uint32(ct[3])<<16 | uint32(ct[4])<<8 | uint32(ct[5])
+		return binary.BigEndian.Uint32(ct[1:5])
 	}
 
 	// The limit of the table holds through the Engine: 3 values, not 4.
@@ -426,7 +427,7 @@ func TestPollingOnMySQL(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	ct, err := e.Encrypt(ctx, reseal.Scope{ID: "account.email.v1", KeyName: "pii"}, []byte("v"))
-	if err != nil || ct[5] != 2 {
+	if err != nil || ct[4] != 2 {
 		t.Fatalf("after the switch: %v", err)
 	}
 	if err := e.Close(); err != nil {
@@ -437,10 +438,10 @@ func TestPollingOnMySQL(t *testing.T) {
 	}
 }
 
-// A managed.Engine on key sets of MySQL whose current generation is of
-// scheme 2 without a limit: it seals with XAES-256-GCM and takes no usage
-// slot, and a value of the generation of scheme 1 is moved over.
-func TestManagedEngineSealsWithScheme2(t *testing.T) {
+// A managed.Engine on key sets of MySQL whose current generation is
+// without a limit: it takes no usage slot, and a value of the generation
+// with a limit is moved over.
+func TestManagedEngineSealsWithoutALimit(t *testing.T) {
 	db := openDB(t)
 	ctx := context.Background()
 	run := func(query string, args ...any) {
@@ -478,11 +479,11 @@ func TestManagedEngineSealsWithScheme2(t *testing.T) {
 	defer func() { _ = e.Close() }()
 	scope := reseal.Scope{ID: "account.email.v1", KeyName: "pii"}
 	old, err := e.Encrypt(ctx, scope, []byte("alice"))
-	if err != nil || old[1] != 1 || len(old) != len("alice")+34 {
-		t.Fatalf("scheme 1: %x, %v", old, err)
+	if err != nil || old[4] != 1 || len(old) != len("alice")+45 {
+		t.Fatalf("with a limit: %x, %v", old, err)
 	}
 
-	// The administrator adds a generation of scheme 2 and makes it the
+	// The administrator adds a generation without a limit and makes it the
 	// current one, in one transaction.
 	tx, err := db.Begin()
 	if err != nil {
@@ -491,7 +492,7 @@ func TestManagedEngineSealsWithScheme2(t *testing.T) {
 	if _, err := tx.Exec("UPDATE encryption_key_versions SET can_encrypt = false WHERE key_name = 'pii' AND version = 1"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tx.Exec("INSERT INTO encryption_key_versions (key_name, version, key_id, can_encrypt, expires_at, scheme) VALUES ('pii', 2, 'x2', true, ?, 2)", expires); err != nil {
+	if _, err := tx.Exec("INSERT INTO encryption_key_versions (key_name, version, key_id, can_encrypt, expires_at) VALUES ('pii', 2, 'x2', true, ?)", expires); err != nil {
 		t.Fatal(err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -505,15 +506,15 @@ func TestManagedEngineSealsWithScheme2(t *testing.T) {
 	}
 	for range 3 {
 		ct, err := e.Encrypt(ctx, scope, []byte("bob"))
-		if err != nil || ct[1] != 2 || ct[5] != 2 || len(ct) != len("bob")+46 {
-			t.Fatalf("scheme 2: %x, %v", ct, err)
+		if err != nil || ct[4] != 2 || len(ct) != len("bob")+45 {
+			t.Fatalf("without a limit: %x, %v", ct, err)
 		}
 		if pt, err := e.Decrypt(ctx, scope, ct); err != nil || string(pt) != "bob" {
 			t.Fatalf("%q, %v", pt, err)
 		}
 	}
 	moved, err := e.Reencrypt(ctx, scope, old)
-	if err != nil || moved[1] != 2 || moved[5] != 2 {
+	if err != nil || moved[4] != 2 {
 		t.Fatalf("reencrypt: %x, %v", moved, err)
 	}
 	if pt, err := e.Decrypt(ctx, scope, moved); err != nil || string(pt) != "alice" {

@@ -28,10 +28,12 @@ go get github.com/moznion/go-reseal
 
 | Operation | Behaviour | Usage slot |
 |---|---|---|
-| `Encrypt` | Seals with the current generation and a fresh random nonce. | 1 |
+| `Encrypt` | Seals with the current generation and a fresh random nonce. | 1 (*) |
 | `Decrypt` | Authenticates with the key of the generation named in the header. Never falls back to another key or to plaintext. | 0 |
 | `NeedsRotation` | Reports whether the header names a readable generation other than the current one. Does not authenticate. | 0 |
-| `Reencrypt` | Authenticates, then seals again with the current generation, also when the input is already current. | 1 |
+| `Reencrypt` | Authenticates, then seals again with the current generation, also when the input is already current. | 1 (*) |
+
+(*) None when the generation declares no limit; see "Usage limit".
 
 A plaintext is at most 1 MiB. An empty plaintext is valid and decrypts to an
 empty, non-nil slice. All methods are safe for concurrent use, do not modify
@@ -45,7 +47,7 @@ engine, err := reseal.NewStatic(reseal.StaticConfig{
 		KeyName: "pii", KeyID: "pii-key-001", Version: 1,
 		CanEncrypt: true, CanDecrypt: true,
 		ExpiresAt:      encryptionDeadline, // required for an encryption key
-		MaxEncryptions: 1_000_000_000,      // required, at most 2^32
+		MaxEncryptions: 1_000_000_000,      // optional, at most 2^32
 	}},
 	Keys:    keys,    // your KeyProvider
 	Consume: consume, // your usage budget, see "Usage limit"
@@ -81,9 +83,14 @@ old `Scope` and encrypt with the new one.
 An Engine refuses a `Scope` that `BoundTo` did not build, with
 `ErrInvalidScope`; see "Binding a value to its record".
 
+The library cannot be used with `GODEBUG=fips140=only`. XAES-256-GCM needs
+AES-GCM with a nonce the standard library did not generate, which Go refuses
+in that mode: every operation that needs a key fails with
+`ErrKeyUnavailable`.
+
 A key set without a `CanEncrypt` row is read-only: `Decrypt` works, `Encrypt`
 and `Reencrypt` fail with `ErrKeyUnavailable`. A fully read-only configuration
-needs no `Consume`.
+needs no `Consume`, and neither does a ledger without a limit.
 
 Runnable versions of the snippets on this page are in
 [`example_test.go`](example_test.go).
@@ -163,38 +170,37 @@ write to the store happen after it and are not bounded by the deadline.
 
 ## Usage limit
 
-A generation seals with the scheme its row names in `KeyMetadata.Scheme`:
+Values are sealed with XAES-256-GCM. Its nonces have 192 random bits, so the
+number of values under one real key needs no limit, and a row may leave
+`MaxEncryptions` 0. The `Engine` then calls `Consume` for no encryption of
+that generation, and a ledger of such rows needs no `Consume` and no usage
+allocator. In the key set stores of `contrib/postgres`, `contrib/mysql` and
+`contrib/sqlite` such a row has `NULL` in `max_encryptions`.
 
-| Scheme | Nonce | Values under one real key |
-|---|---|---|
-| `SchemeAES256GCM` (`0x01`, the scheme of a row that names none) | 96 random bits | At most 2^32 |
-| `SchemeXAES256GCM` (`0x02`) | 192 random bits | No limit needed |
-
-With `SchemeXAES256GCM` a row may leave `MaxEncryptions` 0. The `Engine`
-then calls `Consume` for no encryption of that generation, and a ledger of
-such rows needs no `Consume` and no usage allocator. A row that declares a
-limit all the same is counted like any other. A real key is used with one
-scheme: rows that share a `KeyID` name the same one, and the scheme of a
-generation never changes. To move a key set to another scheme, add a
-generation with a new real key and convert the stored values with
-`Reencrypt`. The key set stores of `contrib/postgres`, `contrib/mysql` and
-`contrib/sqlite` read the scheme of a generation from the column `scheme`
-of `encryption_key_versions`: `1`, the default, or `2`. A current
-generation of scheme `2` may leave `max_encryptions` `NULL`.
-
-The rest of this section is about rows with a limit. With AES-256-GCM and
-random 96-bit nonces, one real key must not
-encrypt more than 2^32 values in total, over every process, key set alias,
-restart and migration batch that uses it.
+The rest of this section is about rows that declare a limit all the same. It
+counts over every process, key set alias, restart and migration batch that
+uses the real key.
 
 Declare the limit of each encryption key in `KeyMetadata.MaxEncryptions`
-(1 to 2^32). `NewStatic` rejects a missing value, a value above 2^32, and
-different values for the same `KeyID`. The `Engine` does not count: the
-number of slots that `Consume` grants for the key over its whole life must
-stay within the declared limit.
+(at most 2^32). `NewStatic` rejects a value above 2^32 and different values
+for the same `KeyID`. A row with `CanEncrypt` and `MaxEncryptions` 0 declares
+that the key has no limit, so it is rejected next to a row of the same `KeyID`
+that declares one, also when the latter only decrypts. A row without
+`CanEncrypt` may leave it 0. A `managed.Engine` applies the same rule to its
+key sets, at the start and on every refresh.
+
+The limit of a real key never changes, also not to none or from none: for
+another limit, switch to a new real key. A `managed.Engine` refuses a state
+that changes a limit it applied before, also after an interval in which the
+key only decrypted. It keeps the limits in memory. Across restarts, and
+between deployments of a static ledger, the administrator of the ledger or
+the key set store preserves them. The `Engine` does not count: the number of
+slots that `Consume` grants for the key over its whole life must stay within
+the declared limit.
 
 The `Engine` calls `Consume(ctx, UsageRequest{KeyID, MaxEncryptions})`
-exactly once immediately before each seal. `MaxEncryptions` is the declared
+exactly once immediately before each seal of a generation that declares a
+limit, and not for any other. `MaxEncryptions` is the declared
 limit of the key, so your implementation can compare it with the limit in its
 own durable ledger and refuse the slot when they disagree. If it returns an error, nothing is sealed (`ErrUsageDenied`). A granted
 slot is never given back — not when the deadline or the context ends while
@@ -500,7 +506,7 @@ generation in `encryption_key_versions`; the store only reads them, with
 one statement per `Load`.
 
 - Triggers increase the revision of a key set with every change of its rows
-  and refuse to lower it, to change the real key or the scheme of a
+  and refuse to lower it, to change the real key of a
   generation and to delete a generation or a key set. To retire a generation, clear its
   permissions.
 - To switch the current generation, clear `can_encrypt` of the old row and
@@ -566,8 +572,8 @@ store, with these differences:
 - `expires_at` is an integer: microseconds since 1970-01-01 00:00:00 UTC.
 - The triggers do not depend on `foreign_keys` or `recursive_triggers` of
   the administrator's connection. A key set is inserted once, and a
-  statement with `OR REPLACE` that would give a generation another real key
-  or another scheme, or delete the current generation, is refused.
+  statement with `OR REPLACE` that would give a generation another real key,
+  or delete the current generation, is refused.
 - The store refuses a connection with `PRAGMA read_uncommitted` on, whether
   or not the connection uses a shared cache. In shared-cache mode it would
   read a switch that another connection of the process has not committed.
@@ -701,9 +707,8 @@ decision, err := policy.Evaluate(managed.RotationState{
 - Use the allocator's record and its rate, not the number of encryptions:
   slots lost at restarts are gone too.
 - `policy.Generation` returns the ledger row of a new generation with the
-  policy's scheme, deadline and limit.
-- A policy with `Scheme: reseal.SchemeXAES256GCM` may leave
-  `MaxEncryptions` 0. Then only the deadline is judged: `Allocated` and
+  policy's deadline and limit.
+- A policy may leave `MaxEncryptions` 0. Then only the deadline is judged: `Allocated` and
   `PeakRate` are not read, and no decision names the usage as a reason.
 - A state that cannot be true, such as more slots handed out than the
   policy allows, is an error: treat the key as not usable until the records
@@ -806,15 +811,14 @@ engine, err := managed.NewEngine(ctx, managed.EngineConfig{
 | Bytes | Content |
 |---|---|
 | `[0:1]` | Format version, `0x01` |
-| `[1:2]` | Scheme ID, `0x01` = local AES-256-GCM, `0x02` = local XAES-256-GCM |
-| `[2:6]` | Key generation, unsigned 32-bit big endian, `0` reserved |
-| `[6:]` | Nonce (12 bytes with scheme `0x01`, 24 with `0x02`), ciphertext, 16-byte tag |
+| `[1:5]` | Key generation, unsigned 32-bit big endian, `0` reserved |
+| `[5:29]` | Nonce, 192 random bits |
+| `[29:]` | Ciphertext, 16-byte tag |
 
-A ciphertext is 34 bytes longer than its plaintext with scheme `0x01` and
-46 bytes with scheme `0x02`. Bytes `[2:6]` stay in
-place across schemes, so maintenance jobs may select rotation candidates by
-generation. `Scope.ID`, `Scope.KeyName` and the header are authenticated
-as additional data.
+The scheme is XAES-256-GCM, and a ciphertext is 45 bytes longer than its
+plaintext. Maintenance jobs may select rotation candidates by the generation
+in `[1:5]`. `Scope.ID`, `Scope.KeyName` and the header are authenticated as
+additional data.
 
 [FORMAT.md](FORMAT.md) is the reference for the format: the exact byte rules,
 the additional authenticated data and the fixed test vectors.
@@ -827,9 +831,9 @@ Classify errors with `errors.Is`:
 |---|---|
 | `ErrInvalidConfig` | `NewStatic` rejected the configuration. |
 | `ErrInvalidScope` | Malformed `ID` or `KeyName`, a `KeyName` not in the ledger, or a `Scope` that is not bound to a record where the Engine requires it. |
-| `ErrInvalidFormat` | Unknown format version or scheme, generation 0, or a scheme other than the one of the generation. |
+| `ErrInvalidFormat` | Unknown format version, or generation 0. |
 | `ErrInvalidLength` | Plaintext above 1 MiB, or an impossible ciphertext length. |
-| `ErrKeyUnavailable` | Read-only key set, unknown generation, decryption not allowed, or the `KeyProvider` failed. |
+| `ErrKeyUnavailable` | Read-only key set, unknown generation, decryption not allowed, the `KeyProvider` failed, or the process runs with `GODEBUG=fips140=only`. |
 | `ErrEncryptionExpired` | The encryption deadline of the current key was reached. |
 | `ErrAuthenticationFailed` | The value does not authenticate under this `Scope` and generation. |
 | `ErrUsageDenied` | `Consume` refused a slot. |
@@ -971,7 +975,11 @@ store the application must survive.
   concurrent use, as is `Consume`. Nothing is encrypted under a key of 32
   zero bytes, which a provider returns when it reports no error for a key
   it did not find.
-- The usage limit described above.
+- The usage limit described above. Separate ledgers that use the same real
+  key all declare the same limit for it, or all none, and keep it for the
+  life of the key, across restarts too: an Engine compares only the rows it
+  is given, and a ledger without the limit seals without taking
+  slots.
 - A process that holds usage slots is not copied while it runs. A restored
   snapshot of a virtual machine or a container, a clone or a checkpoint of
   the process has the same slots in memory a second time, and both copies
@@ -1039,7 +1047,7 @@ taken, also when the key set switches to the other real key while a
 writer waits, and the rules of the lease. The TLC model checker explores
 every reachable state of a small size (`--backend=tlc`), and a simulation
 covers a larger one. Four variants that drop one rule each must violate a
-property. Further sizes make one of the real keys a key of scheme `0x02`
+property. Further sizes make one of the real keys one
 without a limit: they check that no slot of it is ever recorded, kept or
 taken, and that a seal with it holds no slot, also when the writer took one
 for the real key the key set had before.
@@ -1112,7 +1120,7 @@ check after `Consume`. `spec/expect-violation.sh` checks that it violates
 between the deadline checks, `Consume` and the seal, with several writers
 sharing one real key. It checks that seals never exceed granted slots, that
 slots never come back, and that nothing is sealed at or after the deadline.
-The module `sealUnlimited` is the same path for a real key of scheme `0x02`
+The module `sealUnlimited` is the same path for a real key
 without a limit: no `Consume`, no slot, and the same deadline checks.
 
 `spec/keyperiod.qnt` models a real key that a key management service
@@ -1122,8 +1130,9 @@ key. It checks that nothing is sealed a period or more after the key was
 withdrawn; a variant without the check before the seal must violate that.
 
 `testdata/v1_vectors.json` holds ciphertexts produced independently of this
-implementation (`testdata/gen_vectors.rb`). They are compatibility data: keep
-them, add new ones per release, and never regenerate them from this code. All
+implementation (`testdata/gen_vectors.rb`). From the first release on they
+are compatibility data: keep them, add new ones per release, and never
+generate them again. They never come from this code. All
 keys in this repository are test-only.
 
 ## License
