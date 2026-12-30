@@ -750,7 +750,9 @@ engine, err := managed.NewEngine(ctx, managed.EngineConfig{
   wait for the disk whatever `synchronous_commit` the session sets and
   refuses a server with `fsync` off; the MySQL store refuses a server on
   which `innodb_flush_log_at_trx_commit` or `sync_binlog` is not 1, and
-  works with or without autocommit. Both refuse a replica.
+  works with or without autocommit. Both refuse a replica. The SQLite
+  store sets `PRAGMA synchronous` to `EXTRA` and `PRAGMA fullfsync` on
+  its connection and refuses a file that keeps no journal on disk.
 - A failover to a server that was behind, or a restore, can still lose
   pairs, and the next process that starts records them again with the key
   it holds then. Before writers resume after either, compare the table

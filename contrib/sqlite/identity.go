@@ -24,10 +24,13 @@ var IdentitySchema = statements(identitySchema)
 // The table holds fingerprints of real keys, never keys; see
 // managed.KeyIdentityStore for what a fingerprint reveals.
 //
-// Claim refuses a connection with PRAGMA read_uncommitted on with
-// [ErrReadUncommitted]. It reports an identity as recorded only after the
-// commit, and the record is as durable as that commit: a file that is
-// written with PRAGMA synchronous below FULL can lose it.
+// An Engine remembers an identity the store confirmed and does not ask
+// again, so a confirmation has to outlast a crash and a loss of power.
+// Claim reports an identity as recorded only after the commit, and, as
+// the Allocator does, sets PRAGMA synchronous to EXTRA and PRAGMA
+// fullfsync on its connection before it, whatever the pool was opened
+// with, and refuses a file without a journal on disk. It refuses a
+// connection with PRAGMA read_uncommitted on with [ErrReadUncommitted].
 type IdentityStore struct {
 	db *sql.DB
 }
@@ -59,6 +62,9 @@ func (s *IdentityStore) Claim(ctx context.Context, keyID string, fingerprint [32
 		return err
 	}
 	defer func() { _ = conn.Close() }()
+	if err := durable(ctx, conn); err != nil {
+		return err
+	}
 	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("reseal/sqlite: %s: %w", what, err)
