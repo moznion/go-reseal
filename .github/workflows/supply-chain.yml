@@ -116,3 +116,25 @@ jobs:
           name: sbom
           path: ${{ runner.temp }}/dist/*.cdx.json
           retention-days: 14
+
+  release-rehearsal:
+    name: release rehearsal
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache-dependency-path: "**/go.sum"
+      # What the Release workflow decides from a tag, on a repository made
+      # for the test.
+      - name: The checks of a release tag
+        run: .github/scripts/release-check_test.sh
+      # Every module as "go get" delivers it: from its own directory only,
+      # without a replace directive, with the other modules of the
+      # repository from a module proxy. Nothing is published.
+      - name: Every module builds as a released module
+        run: .github/scripts/release-rehearsal.sh "$RUNNER_TEMP/rehearsal"
