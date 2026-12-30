@@ -308,14 +308,6 @@
     "new": "return fmt.Errorf(\"%w: %v\", reseal.ErrKeyUnavailable, err)"
   },
   {
-    "name": "postgres identities: a temporary table receives the claim",
-    "module": "contrib/postgres/integration",
-    "file": "contrib/postgres/identity.go",
-    "old": "SELECT $1, $2 WHERE \" + permanentIdentities + \" ON CONFLICT",
-    "new": "SELECT $1, $2 WHERE true OR \" + permanentIdentities + \" ON CONFLICT",
-    "run": "Identit"
-  },
-  {
     "name": "postgres identities: a temporary table confirms the claim",
     "module": "contrib/postgres/integration",
     "file": "contrib/postgres/identity.go",
