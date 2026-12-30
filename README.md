@@ -876,20 +876,29 @@ watermark of the allocators does not cover. The model does not contain
 the encryption deadline, a store whose Revisions go back, or late answers
 of the provider; `spec/keyperiod.qnt` covers the last.
 
-The code is tested against the lease model and the budget model
-(model-based testing). Quint writes runs of a model as traces; a test makes the code take the same
+The code is tested against the lease model, the budget model and the
+joined model (model-based testing). Quint writes runs of a model as traces; a test makes the code take the same
 steps, with everything around it under the test's control, and compares
 what the code holds with the state of the model after every step.
 `TestEngineFollowsTheLeaseModel` replays the lease model on a
 `managed.Engine`, and `TestUsageBudgetFollowsTheBudgetModel` the budget
-model on a `managed.UsageBudget`. `go test` replays the traces in
+model on a `managed.UsageBudget`. `TestEnginesFollowTheJoinedModel`
+replays the joined model, with one and with two key sets, on two processes
+that are each an Engine with a UsageBudget: it holds a writer where the
+model's writer can be interrupted, before its slot and between the slot
+and the seal, and checks in addition that `Encrypt` refuses where the
+model's process may not begin to write. The sizes of the joined model with
+a key period, a wall clock that is set back and a record that is set back
+are not replayed. `go test` replays the traces in
 `managed/testdata/mbt`; CI writes new ones on every run. To write and
 replay your own:
 
 ```sh
 spec/mbt-traces.sh lease /tmp/traces 2000
 spec/mbt-traces.sh budget /tmp/traces 2000
-RESEAL_MBT_DIR=/tmp/traces go test -run 'FollowsThe.*Model' ./managed/
+spec/mbt-traces.sh joined /tmp/traces 500
+spec/mbt-traces.sh joined2 /tmp/traces 500
+RESEAL_MBT_DIR=/tmp/traces go test -run 'Follows?The.*Model' ./managed/
 ```
 
 `quint verify` runs the Apalache model checker and needs Java; `mise.toml`

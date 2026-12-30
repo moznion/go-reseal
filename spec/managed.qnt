@@ -711,6 +711,33 @@ module managed {
     }
   }
 
+  // Every run of walk is a run of step. It takes the steps that are always
+  // possible, and those that undo what a process reached, less often, so
+  // that the runs written for the model-based tests reach seals and
+  // start-overs.
+  action walk = {
+    nondet p = oneOf(PROCS)
+    nondet dice = oneOf(0.to(29))
+    any {
+      start(p),
+      answer(p),
+      begin(p),
+      take(p),
+      startOver(p),
+      seal(p),
+      send(p),
+      record(p),
+      deliver(p),
+      all { dice < 4, tick },
+      all { dice < 4, administer },
+      all { dice < 3, fails(p) },
+      all { dice < 3, refuse(p) },
+      all { dice < 3, lose(p) },
+      all { dice < 3, giveUp(p) },
+      all { dice == 0, crash(p) },
+    }
+  }
+
   def inMemory(key: int): int = PROCS.fold(0, (sum, p) => sum + remaining.get((p, key)))
 
   // Over all processes, the slots taken and the slots in memory never

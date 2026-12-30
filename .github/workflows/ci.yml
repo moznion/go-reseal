@@ -418,10 +418,19 @@ jobs:
         run: |
           spec/mbt-traces.sh lease "$RUNNER_TEMP/mbt" 2000
           spec/mbt-traces.sh budget "$RUNNER_TEMP/mbt" 2000
+          spec/mbt-traces.sh joined "$RUNNER_TEMP/mbt" 500
+          spec/mbt-traces.sh joined2 "$RUNNER_TEMP/mbt" 500
       - name: The code follows the traces of the models
         env:
           RESEAL_MBT_DIR: ${{ runner.temp }}/mbt
         run: go test -race -count=1 -run 'FollowsThe.*Model' -v ./managed/
+      # Engines with their UsageBudgets, two processes, against the joined
+      # model with one and with two key sets. Without the race detector:
+      # the traces are large, and go test -race replays the packed ones.
+      - name: The code follows the traces of the joined model
+        env:
+          RESEAL_MBT_DIR: ${{ runner.temp }}/mbt
+        run: go test -count=1 -run 'FollowTheJoinedModel' -v ./managed/
       - name: The budget model without limit binding lets another limit spend slots
         env:
           SPEC: spec/budget.qnt
