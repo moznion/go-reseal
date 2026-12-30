@@ -939,9 +939,11 @@ checks that no key is answered or usable after its cache period.
 bugs that each break one promise of the library, such as a limit that is
 not compared or a check that is skipped. `.github/workflows/mutation.yml`
 seeds them one at a time, for the core and for each `contrib` module with
-its database, and fails when the tests pass with a bug in place, when the
-text of a bug is no longer in the source, or when the changed source does
-not compile:
+its database. A bug counts as found when a test fails on it. The run
+fails when the tests pass with a bug in place, when the text of a bug is
+no longer in the source, when the changed source does not compile, when
+`go test` fails without a failing test, or when the tests a bug selects
+do not pass on the unchanged source:
 
 ```sh
 go run ./internal/mutate -module .
