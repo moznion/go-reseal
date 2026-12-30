@@ -131,6 +131,62 @@ func TestWaitingCallerAsksAgainAfterALateAnswer(t *testing.T) {
 	}
 }
 
+// A caller that waited for another caller's request and receives the key
+// after its period does not use it: it asks KMS itself. The period ends
+// between the reading of the clock that accepted the answer and the one of
+// the caller that waited.
+func TestWaitingCallerAsksAgainAfterThePeriod(t *testing.T) {
+	for name, tune := range map[string]func(*awskms.Config){
+		"with a cache":    func(c *awskms.Config) { c.CacheDuration = time.Minute },
+		"without a cache": func(c *awskms.Config) { c.CacheDuration, c.UseWithin = -1, time.Minute },
+	} {
+		x := newFixture(t, tune, "k1")
+		x.kms.entered, x.kms.release = make(chan struct{}), make(chan struct{})
+		ctx := context.Background()
+		first := make(chan error, 1)
+		go func() { _, err := x.p.Resolve(ctx, "k1"); first <- err }()
+		<-x.kms.entered
+		waiting := make(chan struct{}, 8)
+		type result struct {
+			usable func() bool
+			err    error
+		}
+		second := make(chan result, 1)
+		go func() {
+			key, usable, err := x.p.ResolveRevocable(waitSpy{ctx, waiting}, "k1")
+			if err == nil && key != x.key("k1") {
+				err = errors.New("another key")
+			}
+			second <- result{usable, err}
+		}()
+		<-waiting
+		// The next reading accepts the answer in time; the period ends
+		// before the one after it, which is the waiting caller's.
+		x.clock.jumpBefore(2, 2*time.Minute)
+		close(x.kms.release)
+		if err := <-first; err != nil {
+			t.Fatalf("%s: the caller of the request, whose answer was in time: %v", name, err)
+		}
+		var got result
+		select {
+		case <-x.kms.entered: // the request of the caller that waited
+			got = <-second
+		case got = <-second:
+			t.Fatalf("%s: the caller that waited made no request of its own (%v): it used a key after its period", name, got.err)
+		}
+		if got.err != nil {
+			t.Fatalf("%s: the caller that waited: %v", name, got.err)
+		}
+		if n := x.kms.calls(); n != 2 {
+			t.Fatalf("%s: %d requests, want 2: the caller that waited used a key after its period", name, n)
+		}
+		// Its key is the one of its own request, within a period of its own.
+		if !got.usable() {
+			t.Fatalf("%s: the key of the second request is not usable", name)
+		}
+	}
+}
+
 // A key whose period ended leaves the memory without another Resolve: when
 // the keys are counted, and when the scheduled sweep runs.
 func TestExpiredKeyLeavesTheMemory(t *testing.T) {
