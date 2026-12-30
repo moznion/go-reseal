@@ -165,7 +165,7 @@ func TestNotifierOnPostgres(t *testing.T) {
 	l.want(2, "a new key set")
 	exec(t, db, "INSERT INTO encryption_key_versions (key_name, version, key_id) VALUES ('pii', 1, 'k1')")
 	l.want(3, "a new generation")
-	exec(t, db, "UPDATE encryption_key_versions SET can_encrypt = true, expires_at = now() + interval '1 hour', max_encryptions = 10 WHERE key_name = 'pii' AND version = 1")
+	exec(t, db, "UPDATE encryption_key_versions SET can_encrypt = true, expires_at = now() + interval '1 hour' WHERE key_name = 'pii' AND version = 1")
 	l.want(4, "a changed generation")
 	exec(t, db, "UPDATE encryption_key_sets SET lease_seconds = 30 WHERE key_name = 'pii'")
 	l.want(5, "a changed lease")
@@ -179,7 +179,7 @@ func TestNotifierOnPostgres(t *testing.T) {
 	for _, q := range []string{
 		"INSERT INTO encryption_key_versions (key_name, version, key_id) VALUES ('pii', 2, 'k2')",
 		"UPDATE encryption_key_versions SET can_encrypt = false WHERE key_name = 'pii' AND version = 1",
-		"UPDATE encryption_key_versions SET can_encrypt = true, expires_at = now() + interval '1 hour', max_encryptions = 10 WHERE key_name = 'pii' AND version = 2",
+		"UPDATE encryption_key_versions SET can_encrypt = true, expires_at = now() + interval '1 hour' WHERE key_name = 'pii' AND version = 2",
 	} {
 		if _, err := tx.Exec(q); err != nil {
 			t.Fatal(err)

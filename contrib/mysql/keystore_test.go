@@ -103,7 +103,7 @@ var expiry = time.Date(2031, 2, 3, 4, 5, 6, 0, time.UTC)
 
 const (
 	addSet     = "INSERT INTO encryption_key_sets (key_name) VALUES ($1)"
-	addVersion = "INSERT INTO encryption_key_versions (key_name, version, key_id, can_encrypt, can_decrypt, expires_at, max_encryptions) VALUES ($1, $2, $3, $4, $5, $6, $7)"
+	addVersion = "INSERT INTO encryption_key_versions (key_name, version, key_id, can_encrypt, can_decrypt, expires_at) VALUES ($1, $2, $3, $4, $5, $6)"
 )
 
 // sameStates compares states with times compared as instants.
@@ -159,23 +159,23 @@ func TestKeyStoreLoad(t *testing.T) {
 	s := newKeyStore(t, db)
 	odd := `a"b\c,'d {e} é`
 	exec(t, db, addSet, "pii")
-	exec(t, db, addVersion, "pii", 1, "k1", false, true, nil, 1000)
-	exec(t, db, addVersion, "pii", 2, "k2", true, true, expiry, 4294967296)
-	exec(t, db, addVersion, "pii", 3, "k3", false, false, nil, nil)
+	exec(t, db, addVersion, "pii", 1, "k1", false, true, nil)
+	exec(t, db, addVersion, "pii", 2, "k2", true, true, expiry)
+	exec(t, db, addVersion, "pii", 3, "k3", false, false, nil)
 	exec(t, db, "INSERT INTO encryption_key_sets (key_name, lease_seconds) VALUES ($1, 45)", odd)
-	exec(t, db, addVersion, odd, 4294967295, "k1", true, true, expiry, 1)
+	exec(t, db, addVersion, odd, 4294967295, "k1", true, true, expiry)
 	exec(t, db, addSet, "empty")
 	exec(t, db, addSet, "unasked")
 
 	got := load(t, s, "pii", "missing", odd, "empty", "pii")
 	want := []managed.KeySetState{
 		{KeyName: odd, Revision: 2, Lease: 45 * time.Second, Versions: []reseal.KeyMetadata{
-			{KeyName: odd, KeyID: "k1", Version: 4294967295, CanEncrypt: true, CanDecrypt: true, ExpiresAt: expiry, MaxEncryptions: 1},
+			{KeyName: odd, KeyID: "k1", Version: 4294967295, CanEncrypt: true, CanDecrypt: true, ExpiresAt: expiry},
 		}},
 		{KeyName: "empty", Revision: 1},
 		{KeyName: "pii", Revision: 4, Versions: []reseal.KeyMetadata{
-			{KeyName: "pii", KeyID: "k1", Version: 1, CanDecrypt: true, MaxEncryptions: 1000},
-			{KeyName: "pii", KeyID: "k2", Version: 2, CanEncrypt: true, CanDecrypt: true, ExpiresAt: expiry, MaxEncryptions: 1 << 32},
+			{KeyName: "pii", KeyID: "k1", Version: 1, CanDecrypt: true},
+			{KeyName: "pii", KeyID: "k2", Version: 2, CanEncrypt: true, CanDecrypt: true, ExpiresAt: expiry},
 			{KeyName: "pii", KeyID: "k3", Version: 3},
 		}},
 	}
@@ -209,7 +209,7 @@ func TestRevisionFollowsEveryChange(t *testing.T) {
 	s := newKeyStore(t, db)
 	exec(t, db, addSet, "pii")
 	exec(t, db, addSet, "other")
-	exec(t, db, addVersion, "other", 1, "o1", true, true, expiry, 10)
+	exec(t, db, addVersion, "other", 1, "o1", true, true, expiry)
 	other := one(t, s, "other")
 
 	last := one(t, s, "pii").Revision
@@ -225,32 +225,31 @@ func TestRevisionFollowsEveryChange(t *testing.T) {
 		}
 		last = now
 	}
-	step(true, addVersion, "pii", 1, "k1", true, true, expiry, 10)
-	step(true, addVersion, "pii", 2, "k2", false, true, nil, 10)
+	step(true, addVersion, "pii", 1, "k1", true, true, expiry)
+	step(true, addVersion, "pii", 2, "k2", false, true, nil)
 	step(true, "UPDATE encryption_key_versions SET can_encrypt = false WHERE key_name = 'pii' AND version = 1")
 	step(true, "UPDATE encryption_key_versions SET can_encrypt = true, expires_at = $1 WHERE key_name = 'pii' AND version = 2", expiry)
 	step(true, "UPDATE encryption_key_versions SET can_decrypt = false WHERE key_name = 'pii' AND version = 1")
 	step(true, "UPDATE encryption_key_versions SET expires_at = $1 WHERE key_name = 'pii' AND version = 2", expiry.Add(time.Hour))
-	step(true, "UPDATE encryption_key_versions SET max_encryptions = 20 WHERE key_name = 'pii' AND version = 2")
 	step(true, "UPDATE encryption_key_sets SET lease_seconds = 30 WHERE key_name = 'pii'")
 	step(true, "UPDATE encryption_key_sets SET lease_seconds = NULL WHERE key_name = 'pii'")
 	step(true, "UPDATE encryption_key_sets SET revision = revision + 5 WHERE key_name = 'pii'")
 	step(false, "UPDATE encryption_key_versions SET can_decrypt = false WHERE key_name = 'pii' AND version = 1")
-	step(false, "UPDATE encryption_key_versions SET max_encryptions = 20 WHERE key_name = 'pii' AND version = 2")
+	step(false, "UPDATE encryption_key_versions SET expires_at = $1 WHERE key_name = 'pii' AND version = 2", expiry.Add(time.Hour))
 	step(false, "UPDATE encryption_key_sets SET lease_seconds = NULL WHERE key_name = 'pii'")
 	step(false, "UPDATE encryption_key_versions SET can_decrypt = true WHERE key_name = 'pii' AND version = 99")
 
 	// An INSERT that is skipped because the generation exists writes no
 	// row, so a retry of the administrator's job leaves the revision alone.
 	ignore := strings.Replace(addVersion, "INSERT", "INSERT IGNORE", 1)
-	step(false, ignore, "pii", 2, "k2", false, true, nil, 10)        // same generation
-	step(false, ignore, "pii", 1, "other-key", false, true, nil, 10) // same number
-	step(false, ignore, "pii", 9, "k1", false, true, nil, 10)        // same real key
-	step(true, ignore, "pii", 3, "k3", false, true, nil, 10)         // a new one is written
-	step(false, ignore, "pii", 3, "k3", false, true, nil, 10)
-	const upsert = " ON DUPLICATE KEY UPDATE max_encryptions = VALUES(max_encryptions)"
-	step(false, addVersion+upsert, "pii", 3, "k3", false, true, nil, 10)
-	step(true, addVersion+upsert, "pii", 3, "k3", false, true, nil, 11)
+	step(false, ignore, "pii", 2, "k2", false, true, nil)        // same generation
+	step(false, ignore, "pii", 1, "other-key", false, true, nil) // same number
+	step(false, ignore, "pii", 9, "k1", false, true, nil)        // same real key
+	step(true, ignore, "pii", 3, "k3", false, true, nil)         // a new one is written
+	step(false, ignore, "pii", 3, "k3", false, true, nil)
+	const upsert = " ON DUPLICATE KEY UPDATE expires_at = VALUES(expires_at)"
+	step(false, addVersion+upsert, "pii", 3, "k3", false, true, nil)
+	step(true, addVersion+upsert, "pii", 3, "k3", false, true, expiry)
 	// One statement, two rows: only the new one counts.
 	before := last
 	step(true, "INSERT IGNORE INTO encryption_key_versions (key_name, version, key_id) VALUES ('pii', 3, 'k3'), ('pii', 4, 'k4')")
@@ -259,7 +258,7 @@ func TestRevisionFollowsEveryChange(t *testing.T) {
 	}
 	// The administrator's compare-and-swap on a revision read before a
 	// skipped INSERT still succeeds.
-	exec(t, db, ignore, "pii", 4, "k4", false, true, nil, 10)
+	exec(t, db, ignore, "pii", 4, "k4", false, true, nil)
 	res, err := run(db, "UPDATE encryption_key_sets SET revision = revision + 1 WHERE key_name = 'pii' AND revision = $1", int64(last))
 	if err != nil {
 		t.Fatal(err)
@@ -292,8 +291,8 @@ func TestSchemaRefuses(t *testing.T) {
 	db := openKeyDB(t)
 	s := newKeyStore(t, db)
 	exec(t, db, addSet, "pii")
-	exec(t, db, addVersion, "pii", 1, "k1", false, true, nil, 10)
-	exec(t, db, addVersion, "pii", 2, "k2", true, true, expiry, 10)
+	exec(t, db, addVersion, "pii", 1, "k1", false, true, nil)
+	exec(t, db, addVersion, "pii", 2, "k2", true, true, expiry)
 	exec(t, db, addSet, "empty")
 	before := load(t, s, "pii", "empty")
 
@@ -308,8 +307,8 @@ func TestSchemaRefuses(t *testing.T) {
 	refused(t, db, "key set name of 256 bytes", addSet, strings.Repeat("n", 256))
 	refused(t, db, "replaced generation", "REPLACE INTO encryption_key_versions (key_name, version, key_id) VALUES ('pii', 1, 'k1')")
 	// REPLACE deletes the row it conflicts with: here the current generation.
-	refused(t, db, "current generation replaced by a new one", "REPLACE INTO encryption_key_versions (key_name, version, key_id, can_encrypt, expires_at, max_encryptions) VALUES ('pii', 8, 'k8', 1, '2031-01-01', 10)")
-	refused(t, db, "second current generation", "UPDATE encryption_key_versions SET can_encrypt = 1, expires_at = '2031-01-01', max_encryptions = 10 WHERE key_name = 'pii' AND version = 1")
+	refused(t, db, "current generation replaced by a new one", "REPLACE INTO encryption_key_versions (key_name, version, key_id, can_encrypt, expires_at) VALUES ('pii', 8, 'k8', 1, '2031-01-01')")
+	refused(t, db, "second current generation", "UPDATE encryption_key_versions SET can_encrypt = 1, expires_at = '2031-01-01' WHERE key_name = 'pii' AND version = 1")
 	refused(t, db, "flag of 2", "UPDATE encryption_key_versions SET can_decrypt = 2 WHERE key_name = 'pii' AND version = 1")
 
 	refused(t, db, "another real key for a generation", "UPDATE encryption_key_versions SET key_id = 'k9' WHERE key_name = 'pii' AND version = 1")
@@ -319,14 +318,12 @@ func TestSchemaRefuses(t *testing.T) {
 	refused(t, db, "two current generations", "UPDATE encryption_key_versions SET can_encrypt = true, expires_at = $1 WHERE key_name = 'pii' AND version = 1", expiry)
 	refused(t, db, "current generation without decryption", "UPDATE encryption_key_versions SET can_decrypt = false WHERE key_name = 'pii' AND version = 2")
 	refused(t, db, "current generation without deadline", "UPDATE encryption_key_versions SET expires_at = NULL WHERE key_name = 'pii' AND version = 2")
-	refused(t, db, "generation 0", addVersion, "pii", 0, "k0", false, true, nil, 10)
-	refused(t, db, "generation 2^32", addVersion, "pii", int64(1)<<32, "k0", false, true, nil, 10)
-	refused(t, db, "generation number reused", addVersion, "pii", 1, "k0", false, true, nil, 10)
-	refused(t, db, "real key reused in the key set", addVersion, "pii", 3, "k1", false, true, nil, 10)
-	refused(t, db, "empty real key", addVersion, "pii", 3, "", false, true, nil, 10)
-	refused(t, db, "limit of 0", addVersion, "pii", 3, "k3", false, true, nil, 0)
-	refused(t, db, "limit above 2^32", addVersion, "pii", 3, "k3", false, true, nil, int64(1)<<32+1)
-	refused(t, db, "generation of an unknown key set", addVersion, "nope", 1, "k1", false, true, nil, 10)
+	refused(t, db, "generation 0", addVersion, "pii", 0, "k0", false, true, nil)
+	refused(t, db, "generation 2^32", addVersion, "pii", int64(1)<<32, "k0", false, true, nil)
+	refused(t, db, "generation number reused", addVersion, "pii", 1, "k0", false, true, nil)
+	refused(t, db, "real key reused in the key set", addVersion, "pii", 3, "k1", false, true, nil)
+	refused(t, db, "empty real key", addVersion, "pii", 3, "", false, true, nil)
+	refused(t, db, "generation of an unknown key set", addVersion, "nope", 1, "k1", false, true, nil)
 
 	if after := load(t, s, "pii", "empty"); !sameStates(after, before) {
 		t.Fatalf("a refused statement changed the state:\n%+v\n%+v", before, after)
@@ -339,8 +336,8 @@ func TestExpectedRevision(t *testing.T) {
 	db := openKeyDB(t)
 	s := newKeyStore(t, db)
 	exec(t, db, addSet, "pii")
-	exec(t, db, addVersion, "pii", 1, "k1", true, true, expiry, 10)
-	exec(t, db, addVersion, "pii", 2, "k2", false, true, nil, 10)
+	exec(t, db, addVersion, "pii", 1, "k1", true, true, expiry)
+	exec(t, db, addVersion, "pii", 2, "k2", false, true, nil)
 	seen := one(t, s, "pii").Revision
 
 	switchTo := func(expected uint64, from, to int) (bool, error) {
@@ -401,8 +398,8 @@ func TestLoadReadsOneSnapshot(t *testing.T) {
 	db.SetMaxOpenConns(8)
 	s := newKeyStore(t, db)
 	exec(t, db, addSet, "pii")
-	exec(t, db, addVersion, "pii", 1, "k1", true, true, expiry, 10)
-	exec(t, db, addVersion, "pii", 2, "k2", false, true, expiry, 10)
+	exec(t, db, addVersion, "pii", 1, "k1", true, true, expiry)
+	exec(t, db, addVersion, "pii", 2, "k2", false, true, expiry)
 
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
@@ -486,9 +483,9 @@ func TestRandomAdministration(t *testing.T) {
 		version := 1 + rng.IntN(4)
 		var query string
 		var args []any
-		switch rng.IntN(9) {
+		switch rng.IntN(8) {
 		case 0:
-			query, args = addVersion, []any{"pii", version, fmt.Sprintf("k%d", 1+rng.IntN(5)), rng.IntN(4) == 0, rng.IntN(4) != 0, expiry, 10}
+			query, args = addVersion, []any{"pii", version, fmt.Sprintf("k%d", 1+rng.IntN(5)), rng.IntN(4) == 0, rng.IntN(4) != 0, expiry}
 		case 1:
 			query, args = "UPDATE encryption_key_versions SET can_encrypt = $2 WHERE key_name = 'pii' AND version = $1", []any{version, rng.IntN(2) == 0}
 		case 2:
@@ -496,14 +493,12 @@ func TestRandomAdministration(t *testing.T) {
 		case 3:
 			query, args = "UPDATE encryption_key_versions SET expires_at = $2 WHERE key_name = 'pii' AND version = $1", []any{version, []any{nil, expiry, expiry.Add(time.Hour)}[rng.IntN(3)]}
 		case 4:
-			query, args = "UPDATE encryption_key_versions SET max_encryptions = $2 WHERE key_name = 'pii' AND version = $1", []any{version, []any{nil, 10, 20}[rng.IntN(3)]}
-		case 5:
 			query, args = "UPDATE encryption_key_sets SET lease_seconds = $1 WHERE key_name = 'pii'", []any{[]any{nil, 30, 60}[rng.IntN(3)]}
-		case 6:
+		case 5:
 			query, args = "UPDATE encryption_key_versions SET key_id = $2 WHERE key_name = 'pii' AND version = $1", []any{version, fmt.Sprintf("k%d", 1+rng.IntN(5))}
-		case 7:
+		case 6:
 			query, args = "DELETE FROM encryption_key_versions WHERE key_name = 'pii' AND version = $1", []any{version}
-		case 8:
+		case 7:
 			query, args = "UPDATE encryption_key_sets SET revision = revision + $1 WHERE key_name = 'pii'", []any{rng.IntN(5) - 2}
 		}
 		_, err := run(db, query, args...)
@@ -551,7 +546,6 @@ func acceptedByEngine(t *testing.T, s *mysql.KeyStore) bool {
 	e, err := managed.NewEngine(context.Background(), managed.EngineConfig{
 		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
 		Store: s, Keys: noKeys{}, KeyNames: []string{"pii"},
-		Consume:       func(context.Context, reseal.UsageRequest) error { return errors.New("unused") },
 		LeaseDuration: time.Hour, LoadTimeout: time.Minute,
 	})
 	if err != nil {
@@ -574,7 +568,7 @@ func TestReadOnlyServerAndNoAutocommitOnMySQL(t *testing.T) {
 	db := openKeyDB(t)
 	s := newKeyStore(t, db)
 	exec(t, db, addSet, "pii")
-	exec(t, db, addVersion, "pii", 1, "k1", true, true, expiry, 10)
+	exec(t, db, addVersion, "pii", 1, "k1", true, true, expiry)
 
 	manual := connect(t, map[string]string{"autocommit": "0"})
 	if states, err := newKeyStore(t, manual).Load(context.Background(), []string{"pii"}); !errors.Is(err, mysql.ErrNoAutocommit) || states != nil {
@@ -603,8 +597,8 @@ func TestReadOnlyServerAndNoAutocommitOnMySQL(t *testing.T) {
 func TestReadUncommittedIsRefusedOnMySQL(t *testing.T) {
 	db := openKeyDB(t)
 	exec(t, db, addSet, "pii")
-	exec(t, db, addVersion, "pii", 1, "k1", true, true, expiry, 10)
-	exec(t, db, addVersion, "pii", 2, "k2", false, true, expiry, 10)
+	exec(t, db, addVersion, "pii", 1, "k1", true, true, expiry)
+	exec(t, db, addVersion, "pii", 2, "k2", false, true, expiry)
 	committed := one(t, newKeyStore(t, db), "pii")
 
 	dirty := connect(t, map[string]string{"transaction_isolation": "'READ-UNCOMMITTED'"})
@@ -724,7 +718,7 @@ type fakeRows struct {
 	err  error
 }
 
-func (r *fakeRows) Columns() []string { return make([]string, 12) }
+func (r *fakeRows) Columns() []string { return make([]string, 11) }
 func (r *fakeRows) Close() error      { return nil }
 func (r *fakeRows) Next(dest []driver.Value) error {
 	if len(r.rows) == 0 {
@@ -740,15 +734,15 @@ func (r *fakeRows) Next(dest []driver.Value) error {
 
 // row is one row of the store's query, from a writable server with
 // autocommit on and the default isolation level.
-func row(name string, revision int64, lease any, version any, keyID any, enc, dec any, expires any, limit any) []driver.Value {
+func row(name string, revision int64, lease any, version any, keyID any, enc, dec any, expires any) []driver.Value {
 	if id, ok := keyID.(string); ok {
 		keyID = []byte(id)
 	}
-	return []driver.Value{int64(0), int64(1), []byte("REPEATABLE-READ"), []byte(name), revision, lease, version, keyID, enc, dec, expires, limit}
+	return []driver.Value{int64(0), int64(1), []byte("REPEATABLE-READ"), []byte(name), revision, lease, version, keyID, enc, dec, expires}
 }
 
 func good(name string, version int64) []driver.Value {
-	return row(name, 7, nil, version, fmt.Sprintf("k%d", version), int64(0), int64(1), nil, int64(10))
+	return row(name, 7, nil, version, fmt.Sprintf("k%d", version), int64(0), int64(1), nil)
 }
 
 // An answer from a read-only server, as a replica is, confirms nothing;
@@ -804,20 +798,18 @@ func TestNamesAreSentAsBytes(t *testing.T) {
 func TestOutOfRangeRowsAreLeftOut(t *testing.T) {
 	no, yes := int64(0), int64(1)
 	for name, bad := range map[string][]driver.Value{
-		"revision 0":        row("bad", 0, nil, int64(1), "k1", no, yes, nil, int64(10)),
-		"negative revision": row("bad", -1, nil, int64(1), "k1", no, yes, nil, int64(10)),
-		"lease 0":           row("bad", 7, int64(0), int64(1), "k1", no, yes, nil, int64(10)),
-		"lease too long":    row("bad", 7, int64(9223372037), int64(1), "k1", no, yes, nil, int64(10)),
-		"generation 0":      row("bad", 7, nil, int64(0), "k1", no, yes, nil, int64(10)),
-		"generation 2^32":   row("bad", 7, nil, int64(1)<<32, "k1", no, yes, nil, int64(10)),
-		"no real key":       row("bad", 7, nil, int64(1), nil, no, yes, nil, int64(10)),
-		"empty real key":    row("bad", 7, nil, int64(1), "", no, yes, nil, int64(10)),
-		"no permission":     row("bad", 7, nil, int64(1), "k1", nil, yes, nil, int64(10)),
-		"no read flag":      row("bad", 7, nil, int64(1), "k1", no, nil, nil, int64(10)),
-		"write flag of 2":   row("bad", 7, nil, int64(1), "k1", int64(2), yes, nil, int64(10)),
-		"read flag of -1":   row("bad", 7, nil, int64(1), "k1", no, int64(-1), nil, int64(10)),
-		"limit 0":           row("bad", 7, nil, int64(1), "k1", no, yes, nil, int64(0)),
-		"limit above 2^32":  row("bad", 7, nil, int64(1), "k1", no, yes, nil, int64(1)<<32+1),
+		"revision 0":        row("bad", 0, nil, int64(1), "k1", no, yes, nil),
+		"negative revision": row("bad", -1, nil, int64(1), "k1", no, yes, nil),
+		"lease 0":           row("bad", 7, int64(0), int64(1), "k1", no, yes, nil),
+		"lease too long":    row("bad", 7, int64(9223372037), int64(1), "k1", no, yes, nil),
+		"generation 0":      row("bad", 7, nil, int64(0), "k1", no, yes, nil),
+		"generation 2^32":   row("bad", 7, nil, int64(1)<<32, "k1", no, yes, nil),
+		"no real key":       row("bad", 7, nil, int64(1), nil, no, yes, nil),
+		"empty real key":    row("bad", 7, nil, int64(1), "", no, yes, nil),
+		"no permission":     row("bad", 7, nil, int64(1), "k1", nil, yes, nil),
+		"no read flag":      row("bad", 7, nil, int64(1), "k1", no, nil, nil),
+		"write flag of 2":   row("bad", 7, nil, int64(1), "k1", int64(2), yes, nil),
+		"read flag of -1":   row("bad", 7, nil, int64(1), "k1", no, int64(-1), nil),
 	} {
 		// The bad row is the second of three of its key set, between two
 		// other key sets.
@@ -842,13 +834,13 @@ func TestOutOfRangeRowsAreLeftOut(t *testing.T) {
 	}
 	// The limits themselves are accepted, and the deadline is an instant
 	// in UTC with microseconds.
-	fake = &fakeDB{rows: [][]driver.Value{row("ok", 1, int64(9223372036), int64(4294967295), "k", yes, yes, expiry.UnixMicro()+7, int64(1)<<32)}}
+	fake = &fakeDB{rows: [][]driver.Value{row("ok", 1, int64(9223372036), int64(4294967295), "k", yes, yes, expiry.UnixMicro()+7)}}
 	states, err := newKeyStore(t, sql.OpenDB(fake)).Load(context.Background(), []string{"ok"})
 	if err != nil || len(states) != 1 || states[0].Lease != 9223372036*time.Second {
 		t.Fatalf("%+v, %v", states, err)
 	}
 	v := states[0].Versions[0]
-	if v.Version != 4294967295 || v.MaxEncryptions != 1<<32 || !v.CanEncrypt || !v.CanDecrypt || v.KeyID != "k" ||
+	if v.Version != 4294967295 || !v.CanEncrypt || !v.CanDecrypt || v.KeyID != "k" ||
 		!v.ExpiresAt.Equal(expiry.Add(7*time.Microsecond)) || v.ExpiresAt.Location() != time.UTC {
 		t.Fatalf("%+v", v)
 	}
@@ -861,7 +853,7 @@ func TestDriverErrors(t *testing.T) {
 	for name, fake := range map[string]*fakeDB{
 		"query":    {err: cause},
 		"rows":     {rows: [][]driver.Value{good("a", 1)}, rowsErr: cause},
-		"bad type": {rows: [][]driver.Value{row("a", 7, nil, "not a number", "k1", int64(0), int64(1), nil, int64(10))}},
+		"bad type": {rows: [][]driver.Value{row("a", 7, nil, "not a number", "k1", int64(0), int64(1), nil)}},
 	} {
 		states, err := newKeyStore(t, sql.OpenDB(fake)).Load(context.Background(), []string{"a"})
 		if err == nil || states != nil || !strings.HasPrefix(err.Error(), "reseal/mysql: load key sets: ") {
@@ -880,8 +872,8 @@ func TestDriverErrors(t *testing.T) {
 func TestPendingIsolationLevelDoesNotReachTheRead(t *testing.T) {
 	db := openKeyDB(t)
 	exec(t, db, addSet, "pii")
-	exec(t, db, addVersion, "pii", 1, "k1", true, true, expiry, 10)
-	exec(t, db, addVersion, "pii", 2, "k2", false, true, expiry, 10)
+	exec(t, db, addVersion, "pii", 1, "k1", true, true, expiry)
+	exec(t, db, addVersion, "pii", 2, "k2", false, true, expiry)
 	committed := one(t, newKeyStore(t, db), "pii")
 
 	shared := connect(t, nil)
@@ -912,7 +904,7 @@ func TestPendingIsolationLevelDoesNotReachTheRead(t *testing.T) {
 func TestOpenTransactionOnTheConnectionFailsTheLoad(t *testing.T) {
 	db := openKeyDB(t)
 	exec(t, db, addSet, "pii")
-	exec(t, db, addVersion, "pii", 1, "k1", true, true, expiry, 10)
+	exec(t, db, addVersion, "pii", 1, "k1", true, true, expiry)
 
 	shared := connect(t, nil)
 	shared.SetMaxOpenConns(1)
@@ -923,44 +915,5 @@ func TestOpenTransactionOnTheConnectionFailsTheLoad(t *testing.T) {
 	states, err := newKeyStore(t, shared).Load(context.Background(), []string{"pii"})
 	if err == nil && !sameStates(states, []managed.KeySetState{current}) {
 		t.Fatalf("read the old snapshot: %+v, want %+v or an error", states, current)
-	}
-}
-
-// The current generation may have no limit, but not without a deadline, and
-// may be given a limit later.
-func TestGenerationWithoutALimit(t *testing.T) {
-	db := openKeyDB(t)
-	s := newKeyStore(t, db)
-	exec(t, db, addSet, "pii")
-	exec(t, db, addVersion, "pii", 1, "k1", false, true, nil, 10)
-	exec(t, db, addVersion, "pii", 2, "x2", true, true, expiry, nil)
-	got := one(t, s, "pii")
-	if len(got.Versions) != 2 {
-		t.Fatalf("%+v", got)
-	}
-	if v1, v2 := got.Versions[0], got.Versions[1]; v1.MaxEncryptions != 10 ||
-		!v2.CanEncrypt || v2.MaxEncryptions != 0 || !v2.ExpiresAt.Equal(expiry) {
-		t.Fatalf("%+v", got.Versions)
-	}
-	exec(t, db, addSet, "audit")
-	refused(t, db, "current generation without limit or deadline", addVersion, "audit", 1, "k9", true, true, nil, nil)
-	if after := load(t, s, "pii", "audit"); len(after) != 2 || len(after[0].Versions) != 0 || after[1].Revision != got.Revision {
-		t.Fatalf("a refused statement changed the tables: %+v", after)
-	}
-	exec(t, db, "UPDATE encryption_key_versions SET max_encryptions = 7 WHERE key_name = 'pii' AND version = 2")
-	if after := one(t, s, "pii"); after.Versions[1].MaxEncryptions != 7 || after.Revision <= got.Revision {
-		t.Fatalf("%+v", after)
-	}
-}
-
-// A current generation may declare no limit.
-func TestCurrentGenerationWithoutALimit(t *testing.T) {
-	fake := &fakeDB{rows: [][]driver.Value{row("x", 1, nil, int64(1), "k", int64(1), int64(1), expiry.UnixMicro(), nil)}}
-	states, err := newKeyStore(t, sql.OpenDB(fake)).Load(context.Background(), []string{"x"})
-	if err != nil || len(states) != 1 || len(states[0].Versions) != 1 {
-		t.Fatalf("%+v, %v", states, err)
-	}
-	if v := states[0].Versions[0]; v.MaxEncryptions != 0 || !v.CanEncrypt {
-		t.Errorf("%+v", v)
 	}
 }

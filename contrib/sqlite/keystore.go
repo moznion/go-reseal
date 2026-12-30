@@ -40,7 +40,7 @@ func statements(file string) []string {
 // same names on the connection do not stand in for them.
 const loadKeySets = `
 SELECT s.key_name, s.revision, s.lease_seconds,
-       v.version, v.key_id, v.can_encrypt, v.can_decrypt, v.expires_at, v.max_encryptions
+       v.version, v.key_id, v.can_encrypt, v.can_decrypt, v.expires_at
 FROM main.encryption_key_sets AS s
 LEFT JOIN main.encryption_key_versions AS v ON v.key_name = s.key_name
 WHERE s.key_name IN (%s)
@@ -135,7 +135,7 @@ func (s *KeyStore) Load(ctx context.Context, keyNames []string) ([]managed.KeySe
 	for rows.Next() {
 		var r keySetRow
 		if err := rows.Scan(&r.keyName, &r.revision, &r.lease,
-			&r.version, &r.keyID, &r.canEncrypt, &r.canDecrypt, &r.expiresAt, &r.maxEncryptions); err != nil {
+			&r.version, &r.keyID, &r.canEncrypt, &r.canDecrypt, &r.expiresAt); err != nil {
 			return nil, fmt.Errorf("reseal/sqlite: load key sets: %w", err)
 		}
 		name := r.keyName
@@ -174,15 +174,14 @@ func (s *KeyStore) Load(ctx context.Context, keyNames []string) ([]managed.KeySe
 
 // keySetRow is one row of loadKeySets.
 type keySetRow struct {
-	keyName        string
-	revision       int64
-	lease          sql.NullInt64
-	version        sql.NullInt64
-	keyID          sql.NullString
-	canEncrypt     sql.NullInt64
-	canDecrypt     sql.NullInt64
-	expiresAt      sql.NullInt64 // microseconds since 1970 in UTC
-	maxEncryptions sql.NullInt64
+	keyName    string
+	revision   int64
+	lease      sql.NullInt64
+	version    sql.NullInt64
+	keyID      sql.NullString
+	canEncrypt sql.NullInt64
+	canDecrypt sql.NullInt64
+	expiresAt  sql.NullInt64 // microseconds since 1970 in UTC
 }
 
 // maxLeaseSeconds is the longest lease that fits a time.Duration.
@@ -222,12 +221,6 @@ func (r *keySetRow) metadata(name string) (reseal.KeyMetadata, bool) {
 	}
 	if r.expiresAt.Valid {
 		meta.ExpiresAt = time.UnixMicro(r.expiresAt.Int64).UTC()
-	}
-	if r.maxEncryptions.Valid {
-		if r.maxEncryptions.Int64 < 1 || r.maxEncryptions.Int64 > maxLimit {
-			return reseal.KeyMetadata{}, false
-		}
-		meta.MaxEncryptions = uint64(r.maxEncryptions.Int64)
 	}
 	return meta, true
 }

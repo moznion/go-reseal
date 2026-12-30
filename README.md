@@ -20,20 +20,17 @@ go get github.com/moznion/go-reseal
 | `Scope` | What a value is for (`ID`) and which key set protects it (`KeyName`). Both are authenticated. |
 | `KeyMetadata` | One ledger row: generation `Version` of key set `KeyName` is the real key `KeyID`. |
 | `KeyProvider` | Returns the 32-byte key for a `KeyID`. A `RevocableKeyProvider` also tells the Engine, immediately before a seal, whether the key is still allowed. |
-| `StaticConfig.Consume` | Grants one usage slot of a real key before each encryption. It receives a `UsageRequest` with the key ID and its declared limit. |
 | `Engine` | Built by `NewStatic` from the above. Never changes afterwards. |
 | `Cipher` | An `Engine` bound to one `Scope` by `Engine.For`. |
 
 `Engine` and `Cipher` offer the same four operations and run the same code:
 
-| Operation | Behaviour | Usage slot |
-|---|---|---|
-| `Encrypt` | Seals with the current generation and a fresh random nonce. | 1 (*) |
-| `Decrypt` | Authenticates with the key of the generation named in the header. Never falls back to another key or to plaintext. | 0 |
-| `NeedsRotation` | Reports whether the header names a readable generation other than the current one. Does not authenticate. | 0 |
-| `Reencrypt` | Authenticates, then seals again with the current generation, also when the input is already current. | 1 (*) |
-
-(*) None when the generation declares no limit; see "Usage limit".
+| Operation | Behaviour |
+|---|---|
+| `Encrypt` | Seals with the current generation and a fresh random nonce. |
+| `Decrypt` | Authenticates with the key of the generation named in the header. Never falls back to another key or to plaintext. |
+| `NeedsRotation` | Reports whether the header names a readable generation other than the current one. Does not authenticate. |
+| `Reencrypt` | Authenticates, then seals again with the current generation, also when the input is already current. |
 
 A plaintext is at most 1 MiB. An empty plaintext is valid and decrypts to an
 empty, non-nil slice. All methods are safe for concurrent use, do not modify
@@ -46,11 +43,9 @@ engine, err := reseal.NewStatic(reseal.StaticConfig{
 	Metadata: []reseal.KeyMetadata{{
 		KeyName: "pii", KeyID: "pii-key-001", Version: 1,
 		CanEncrypt: true, CanDecrypt: true,
-		ExpiresAt:      encryptionDeadline, // required for an encryption key
-		MaxEncryptions: 1_000_000_000,      // optional, at most 2^32
+		ExpiresAt: encryptionDeadline, // required for an encryption key
 	}},
-	Keys:    keys,    // your KeyProvider
-	Consume: consume, // your usage budget, see "Usage limit"
+	Keys: keys, // your KeyProvider
 })
 if err != nil {
 	return err
@@ -89,8 +84,7 @@ in that mode: every operation that needs a key fails with
 `ErrKeyUnavailable`.
 
 A key set without a `CanEncrypt` row is read-only: `Decrypt` works, `Encrypt`
-and `Reencrypt` fail with `ErrKeyUnavailable`. A fully read-only configuration
-needs no `Consume`, and neither does a ledger without a limit.
+and `Reencrypt` fail with `ErrKeyUnavailable`.
 
 Runnable versions of the snippets on this page are in
 [`example_test.go`](example_test.go).
@@ -125,10 +119,10 @@ if err != nil {
 return store.Replace(ctx, id, stored, candidate)
 ```
 
-Receive the result in a separate variable. On any error — a refused usage
-slot, a failed authentication, a reached deadline, a cancelled context — the
-result is nil, and assigning it to the variable that holds the stored value
-would lose that value. The input slice itself is never modified.
+Receive the result in a separate variable. On any error — a failed
+authentication, a reached deadline, a cancelled context — the result is nil,
+and assigning it to the variable that holds the stored value would lose that
+value. The input slice itself is never modified.
 
 `NeedsRotation` only reads the unauthenticated header; `false` does not prove
 that a value is genuine. `Reencrypt` always authenticates.
@@ -163,233 +157,15 @@ The deadline is an absolute wall-clock instant. A monotonic clock reading in
 like one loaded from configuration. A wall clock that is set back is not
 detected.
 
-The deadline is checked before the key is resolved, before `Consume` and once
-more immediately before sealing. The guarantee is that the deadline had not
+The deadline is checked before the key is resolved and once more immediately
+before sealing. The guarantee is that the deadline had not
 been reached at that last check. The seal itself, returning the value and your
 write to the store happen after it and are not bounded by the deadline.
 
-## Usage limit
+## Number of values under one key
 
-Values are sealed with XAES-256-GCM. Its nonces have 192 random bits, so the
-number of values under one real key needs no limit, and a row may leave
-`MaxEncryptions` 0. The `Engine` then calls `Consume` for no encryption of
-that generation, and a ledger of such rows needs no `Consume` and no usage
-allocator. In the key set stores of `contrib/postgres`, `contrib/mysql` and
-`contrib/sqlite` such a row has `NULL` in `max_encryptions`.
-
-The rest of this section is about rows that declare a limit all the same. It
-counts over every process, key set alias, restart and migration batch that
-uses the real key.
-
-Declare the limit of each encryption key in `KeyMetadata.MaxEncryptions`
-(at most 2^32). `NewStatic` rejects a value above 2^32 and different values
-for the same `KeyID`. A row with `CanEncrypt` and `MaxEncryptions` 0 declares
-that the key has no limit, so it is rejected next to a row of the same `KeyID`
-that declares one, also when the latter only decrypts. A row without
-`CanEncrypt` may leave it 0. A `managed.Engine` applies the same rule to its
-key sets, at the start and on every refresh.
-
-The limit of a real key never changes, also not to none or from none: for
-another limit, switch to a new real key. A `managed.Engine` refuses a state
-that changes a limit it applied before, also after an interval in which the
-key only decrypted. It keeps the limits in memory. Across restarts, and
-between deployments of a static ledger, the administrator of the ledger or
-the key set store preserves them. The `Engine` does not count: the number of
-slots that `Consume` grants for the key over its whole life must stay within
-the declared limit.
-
-The `Engine` calls `Consume(ctx, UsageRequest{KeyID, MaxEncryptions})`
-exactly once immediately before each seal of a generation that declares a
-limit, and not for any other. `MaxEncryptions` is the declared
-limit of the key, so your implementation can compare it with the limit in its
-own durable ledger and refuse the slot when they disagree. If it returns an error, nothing is sealed (`ErrUsageDenied`). A granted
-slot is never given back — not when the deadline or the context ends while
-`Consume` waits, and not when your SQL statement fails afterwards.
-
-The library ships no `Consume` implementation. The in-memory counters in the
-tests and examples exist for tests only. In production you guarantee:
-
-- A finite allotment per real key is recorded in a durable ledger **before**
-  the process starts, and is handed to exactly one process, once.
-- Leftover slots are discarded at exit. A restart with the same start-up
-  settings must not bring slots back; a crash must not cause redistribution.
-- Every writer of the same real key draws on the same allotment source.
-- Without such a guarantee — for example an environment variable holding a
-  remaining count, or a counter that can be recreated — the key is not used
-  for writing. Automatically restarted or horizontally scaled writers need an
-  external allocator.
-
-### Sharing a real key between processes
-
-The optional package `managed` supplies `Consume` for writers that share real
-keys. `managed.UsageBudget` takes slots from a `managed.UsageAllocator` in
-blocks, hands them out from memory, and requests the next block in the
-background before they run out:
-
-```go
-budget, err := managed.NewUsageBudget(managed.UsageBudgetConfig{
-	Allocator:         allocator, // durable, shared by every writer of the key
-	BlockSize:         10000,
-	PrefetchThreshold: 0.1,
-	AllocateTimeout:   5 * time.Second,
-})
-if err != nil {
-	return err
-}
-defer budget.Close()
-
-engine, err := reseal.NewStatic(reseal.StaticConfig{
-	Metadata: ledger, Keys: keys, Consume: budget.Consume,
-})
-```
-
-- The allocator is the durable record. It counts a block in full when it
-  grants it, so the encryptions performed never exceed the slots recorded,
-  and the slots recorded never exceed the limit of the key.
-- The allocator grants only when the `MaxEncryptions` the ledger declares
-  equals the limit on its record. The budget binds the key to the limit of
-  its first grant; an Engine whose ledger declares another limit for the
-  same key is refused, also while slots are in memory.
-- Slots left in memory when a process ends are lost. A block of 10,000 used
-  3,000 times still counts as 10,000.
-- When the allocator fails, the budget keeps using the slots it already
-  holds, backs off, and refuses encryption once they are gone. Its errors
-  never contain what the allocator reported; log the cause in the allocator.
-- `AllocateTimeout` is the deadline for accepting an answer. A block granted
-  after it is discarded and stays counted. The allocator must return when
-  its context ends.
-- `Retire(keyID)` stops the use of a key in the process: waiting callers
-  return at once, and a block that arrives afterwards is discarded.
-- `Close` returns only after every allocator call has ended.
-
-An allocator must keep its record durable and never roll it back, and every
-writer of a real key must use the same one. `managed` itself ships none.
-
-The separate module `github.com/moznion/go-reseal/contrib/postgres` provides
-one on PostgreSQL through `database/sql`:
-
-```go
-allocator, err := postgres.NewAllocator(usageDB) // a small pool of its own
-```
-
-Create the table from `postgres.Schema` once, and one row per real key before
-the key is enabled for writing, with the same limit the ledger declares. Each
-allocation runs in a short transaction of its own and counts only after its
-commit succeeded.
-
-- The module requires Go 1.25 or later, as the core and `managed` do.
-- Triggers refuse to lower `allocated`, to change the key ID or the limit
-  of a row, to delete a row and to truncate the table: a record that goes
-  back hands out slots twice, and a limit that is raised allows more
-  encryptions than the key was created for. They guard against mistakes,
-  not against a role that may drop them. Run the allocator only in a
-  component that is trusted with the record, and give no other role write
-  access to the table.
-- `allocator.CheckAccount(ctx)` fails when a trigger is missing or
-  disabled, and when the role of the connection can remove the triggers:
-  a superuser, the owner of the table or of a trigger function, or a role
-  with the `TRIGGER` privilege. Call it when the component starts. The
-  allocator needs `SELECT` and `UPDATE` on the table and nothing else.
-- Every connection of every writer must resolve `encryption_key_usage` to
-  the same table. Name the schema with the option `postgres.InSchema`
-  (`postgres.NewAllocator(db, postgres.InSchema("reseal"))`, likewise
-  for the key set store and the wrapped keys): the statements then do not
-  depend on the `search_path`, and no temporary table stands in for the
-  table. Without the option, pin one schema as the `search_path` in the
-  connection settings so that it also holds after a reconnect.
-- A temporary table comes before every schema of the `search_path`. The
-  allocator grants nothing when the name resolves to a temporary or an
-  unlogged table. Revoke `TEMPORARY` on the database from its role.
-- Its errors can contain connection details. `managed.UsageBudget` does not
-  pass them on; log them where the allocator runs.
-- Every allocation commits with `synchronous_commit` set for its
-  transaction, so that the commit waits for the disk and for the
-  synchronous standbys whatever the role or the session sets. A server
-  with `fsync` off is refused with `ErrNotDurable`, one in recovery with
-  `ErrNotPrimary`. Whether the server has synchronous standbys is not
-  visible to the allocator.
-- After a fail-over or a restore that may have lost committed allocations,
-  stop encrypting with the affected real keys and switch to new ones. An
-  allocator that finds the record of a key below what it saw committed
-  grants nothing more for that key (`ErrRecordWentBack`); a process that
-  starts afterwards cannot notice. The MySQL and SQLite allocators do the
-  same.
-
-The module `github.com/moznion/go-reseal/contrib/mysql` provides the same
-on MySQL (InnoDB, MySQL 8.0.16 or later):
-
-```go
-allocator, err := mysql.NewAllocator(usageDB) // a small pool of its own
-```
-
-Run the statements of `mysql.Schema` in order, once, and create one row
-per real key as above. The notes on the PostgreSQL allocator apply, with these differences:
-
-- Key IDs are stored as bytes in `VARBINARY(255)`: they are compared
-  exactly, and an ID longer than 255 bytes is refused.
-- Every connection of every writer must use the same table. Name the
-  database with the option `mysql.InDatabase`
-  (`mysql.NewAllocator(db, mysql.InDatabase("reseal"))`, likewise for the
-  key set store and the wrapped keys). Without the option, name the
-  default database in the DSN so that it also holds after a reconnect.
-- A temporary table of a session is found before the permanent table,
-  with or without a database in the name. Each call asks the server what
-  the name resolves to on its connection and fails with
-  `ErrUnusableTable` unless that is a permanent InnoDB table.
-- Connect to the source server, never to a replica. The allocator refuses
-  a server that reports `read_only`, `super_read_only` or
-  `innodb_read_only`.
-- The allocator refuses a server that does not write every commit through
-  to disk (`ErrNotDurable`): `innodb_flush_log_at_trx_commit` must be 1,
-  and `sync_binlog` must be 1 while the binary log is on. How the replicas
-  follow is not visible to it.
-- `TRUNCATE` fires no trigger. Give no account the `DROP` privilege on
-  the table. `allocator.CheckAccount(ctx)` fails when the account of the
-  connection holds `DROP`, `ALTER` or `TRIGGER` on the table, on its
-  database or on every database, and when a role is active.
-- A `COMMIT` that was sent does not end with the request's context. Set
-  `readTimeout` in the DSN, so that a server that stops answering does
-  not hold the request for as long as the connection lives.
-- A lock wait that timed out is an error of the one request. The allocator
-  does not repeat it; `managed.UsageBudget` asks again after its back-off.
-
-For the processes of one host, the module
-`github.com/moznion/go-reseal/contrib/sqlite` provides an allocator on a
-SQLite file. It has no dependency and works with any SQLite driver:
-
-```go
-usageDB, err := sql.Open("sqlite", "file:/var/lib/app/encryption_usage.db?mode=rw")
-allocator, err := sqlite.NewAllocator(ctx, sqlite.Config{
-	DB:         usageDB,
-	Path:       "/var/lib/app/encryption_usage.db",
-	OtherFiles: []string{"/var/lib/app/application.db"},
-})
-```
-
-- The usage record lives in a file of its own. The allocator refuses a file
-  that is also a database of the application (also through a link), an
-  in-memory database and a connection with another database attached.
-- It never creates the file, the table or a row. Create them once with the
-  statements of `sqlite.Schema`, run in order; a missing or replaced file is an error, because a record
-  that starts again from zero would hand out slots twice.
-- Every process on the host that uses a real key must open the same file.
-  When several hosts or containers share a real key, use an allocator on a
-  shared database.
-- Triggers refuse to lower `allocated`, to change the key ID or the limit
-  of a row, to delete a row and to insert a row for a key that has one,
-  also with `OR REPLACE`.
-- Each allocation sets `synchronous` to `EXTRA` and `fullfsync` to `ON`
-  and runs in a `BEGIN IMMEDIATE` transaction on one connection. With
-  `FULL`, a loss of power right after a commit can bring a deleted journal
-  back and undo the commit.
-- Open the file with SQLite's file locking. With `nolock=1` in the DSN,
-  processes overwrite each other's allocations, and the allocator cannot
-  see that setting. Set a busy timeout in the
-  DSN; a busy file is an error of the one request, and
-  `managed.UsageBudget` asks again after its back-off.
-- The connection must keep its journal on disk: with a `journal_mode` other
-  than `DELETE`, `TRUNCATE`, `PERSIST` or `WAL` the Allocator grants
-  nothing.
+The nonces of XAES-256-GCM have 192 random bits, so the number of values
+under one real key needs no limit, and the library does not count them.
 
 ## Key sets from a metadata store
 
@@ -401,7 +177,6 @@ the current generation needs no restart:
 engine, err := managed.NewEngine(ctx, managed.EngineConfig{
 	Store:         store, // where the administrator maintains the key sets
 	Keys:          keys,
-	Consume:       budget.Consume,
 	KeyNames:      []string{"pii"},
 	LeaseDuration: 120 * time.Second,
 	LoadTimeout:   5 * time.Second,
@@ -436,12 +211,12 @@ that state, with the generations and permissions of that time.
   The administrator increases the `Revision` with every change, including
   a roll-back and a revocation, and never lets it go back.
 - `Refresh` applies a higher `Revision` at once: from then on nothing is
-  sealed under the previous state, also by calls that were waiting for a key
-  or a usage slot. A lower `Revision` is never applied.
+  sealed under the previous state, also by calls that were waiting for a
+  key. A lower `Revision` is never applied.
 - Each state has a lease of `LeaseDuration`, counted from the start of the
   `Refresh` that confirmed it. When no `Refresh` succeeds in that time,
-  encryption and decryption fail with `managed.ErrLeaseExpired`, whatever
-  usage slots are left. A failed, late or outdated answer extends nothing.
+  encryption and decryption fail with `managed.ErrLeaseExpired`. A failed,
+  late or outdated answer extends nothing.
 - An answer that leaves out a key set extends the lease of the key sets it
   contains and of no other; `Refresh` then returns an error.
 - A state that contradicts the applied one is not applied, and encryption
@@ -461,7 +236,7 @@ that state, with the generations and permissions of that time.
   also when a `Refresh` by the caller shortened it meanwhile. With `PollInterval` 0 the caller calls
   `Refresh`. `Close` stops the polling, ends a load in flight and makes
   every later operation fail with `managed.ErrClosed`; a call that is
-  waiting for a key or a usage slot fails the same way when its wait ends.
+  waiting for a key fails the same way when its wait ends.
 - With a `Notifier` (a `managed.KeyNotifier`, for example on PostgreSQL
   `LISTEN`) the polling also refreshes 50 to 100 ms after a notification, so
   a switch does not wait for the next poll. Notifications bring a refresh
@@ -518,19 +293,21 @@ one statement per `Load`.
   logical replica, and a server that was promoted while the primary still
   runs, answer like a primary: keep both out of the store's connection
   settings.
+- Name the schema of the tables with the option `postgres.InSchema`
+  (`postgres.NewKeyStore(db, postgres.InSchema("reseal"))`, likewise for
+  the other stores of the module): the statements then do not depend on the
+  `search_path`, and no temporary table stands in for a table. Without the
+  option, pin one schema as the `search_path` in the connection settings so
+  that it also holds after a reconnect.
 - The store returns no key set when a table name resolves to a temporary
-  or an unlogged table.
+  or an unlogged table. Revoke `TEMPORARY` on the database from its role.
 - Give the store's role `SELECT` on the two tables and nothing else, and
   write access to the administrator's role only.
 - After a restore of the database to an older state, give every key set a
   revision above the highest one the writers have seen. A process that
   starts after the restore has seen nothing: pass the lowest revision it
   may accept as `EngineConfig.MinRevisions`, from a place the restore does
-  not set back, and `NewEngine` refuses an older state. If the restore also
-  set back `encryption_key_usage`, slots that were already handed out are
-  no longer recorded, and no revision brings them back: stop encrypting with
-  the affected real keys and switch to new ones before writing resumes, as
-  after any loss of committed allocations.
+  not set back, and `NewEngine` refuses an older state.
 
 The module `github.com/moznion/go-reseal/contrib/mysql` provides the same
 store on MySQL:
@@ -545,6 +322,11 @@ store, with these differences:
 
 - Key set names and key IDs are stored as bytes and limited to 255 bytes.
   `expires_at` is a `DATETIME(6)` in UTC.
+- Name the database of the tables with the option `mysql.InDatabase`, or
+  name the default database in the DSN so that it also holds after a
+  reconnect. A temporary table of a session is found before the permanent
+  table either way: each call asks the server what the name resolves to and
+  fails with `ErrUnusableTable` unless that is a permanent InnoDB table.
 - The store refuses a server that reports `read_only`, `super_read_only` or
   `innodb_read_only`. Run every replica with `read_only` on: a writable
   replica cannot be told from the source.
@@ -565,8 +347,8 @@ file:
 store, err := sqlite.NewKeyStore(db) // a pool used for nothing else
 ```
 
-Run the statements of `sqlite.KeySetSchema` in order, once, in the usage
-file or in another file of its own. The rules are those of the PostgreSQL
+Run the statements of `sqlite.KeySetSchema` in order, once, in a file that
+is not a database of the application. The rules are those of the PostgreSQL
 store, with these differences:
 
 - `expires_at` is an integer: microseconds since 1970-01-01 00:00:00 UTC.
@@ -579,16 +361,15 @@ store, with these differences:
   read a switch that another connection of the process has not committed.
   `Load` reads the setting with a `PRAGMA` statement on the connection that
   then reads the key sets.
-- When instances with files of their own use the same real key, keep the
-  key sets and the usage record in a shared database instead.
+- Open the file with SQLite's file locking, not with `nolock=1`. When
+  several hosts use the same key set, keep it in a shared database instead.
 
 ## Real keys wrapped by AWS KMS
 
 The separate module `github.com/moznion/go-reseal/contrib/awskms` provides a
 `KeyProvider` whose real keys are wrapped by AWS KMS. Only the wrapped key
 is stored; a process obtains the real key from KMS and holds it in memory
-for a limited time. The stored format and the limits of an Engine do not
-change.
+for a limited time. The stored format does not change.
 
 ```go
 // Once per real key, by the administrator: KMS creates the key and returns
@@ -611,8 +392,7 @@ keys, err := awskms.NewProvider(awskms.Config{
   minutes by default), not once per value. Callers that need the same key
   at the same time share one request. With the cache off (a negative
   `CacheDuration`) every call asks KMS, and a key is used within
-  `UseWithin` (10 seconds by default) of its request: an encryption that
-  waits longer for its usage slot asks KMS again before it seals.
+  `UseWithin` (10 seconds by default) of its request.
 - A wrapped key is bound to its real key ID and to the KMS key: KMS refuses
   one that is presented for another real key ID. The binding is the
   encryption context `reseal:key_id`, which appears in CloudTrail; pairs of
@@ -620,13 +400,10 @@ keys, err := awskms.NewProvider(awskms.Config{
 - Disabling the KMS key or removing `kms:Decrypt` stops every process
   within the cache period. A process does not use a key beyond it. The
   period counts from before the request to KMS, and an answer that arrives
-  after it is not used. An encryption that waits for its usage slot beyond
-  the period is not sealed with the key from before the wait: the Engine
-  asks the Provider immediately before the seal and starts over with a new
-  request to KMS. For a Provider without a cache the period is
-  `UseWithin`, 10 seconds by default: it refuses an answer of KMS that
-  took longer, and an encryption that waited longer asks KMS again before
-  it seals.
+  after it is not used. The Engine asks the Provider immediately before the
+  seal whether the period has ended, and starts over with a new request to
+  KMS when it has. For a Provider without a cache the period is
+  `UseWithin`.
 - A key leaves the Provider's memory when its cache period ends, also when
   nobody asks for it again. `MaxKeys` limits how many keys are held,
   `Forget` erases the key of a retired real key, and `Purge` all of
@@ -680,39 +457,37 @@ the key, distributes it and publishes the new generation through the store.
 ```go
 policy := managed.RotationPolicy{
 	MaxAge:            90 * 24 * time.Hour,
-	MaxEncryptions:    1_000_000_000,
+	MaxEncryptions:    1_000_000_000,      // optional: how many the administrator plans
 	PrepareWithin:     7 * 24 * time.Hour, // what the switch takes
 	TargetGenerations: 3,
 }
 decision, err := policy.Evaluate(managed.RotationState{
 	ActivatedAt: activatedAt, // first enabled for writing; never moves
-	Allocated:   allocated,   // slots handed out by the allocator
-	PeakRate:    1000,        // slots per second, at peak
+	Allocated:   encryptions, // as the administrator counts them
+	PeakRate:    1000,        // encryptions per second, at peak
 	Generations: 4,
 	Now:         time.Now(),
 })
 ```
 
-- `RotationStop`: the deadline has come or every slot was handed out;
-  switch at once. The two reasons differ in what writers still do:
-  - `RotationAgeReached`: every Engine refuses to encrypt.
-  - `RotationUsageReached`: the allocator hands out no more slots, but a
-    writer still encrypts with the slots it reserved before, while the key
-    and the lease are valid. `RotationStop` revokes none of them.
-- `RotationPrepare`: the deadline, or the exhaustion of the slots at
-  `PeakRate`, is within `PrepareWithin`. At 1000 per second a key of 10^9
-  lasts about 11.6 days, far less than 90 days.
+- `RotationStop`: the deadline has come (`RotationAgeReached`) or the
+  planned number of encryptions is reached or exceeded
+  (`RotationUsageReached`); switch at once. From the deadline on every
+  Engine refuses to encrypt. The library does not count encryptions, so
+  writers go on after the planned number until the switch reaches them.
+- `RotationPrepare`: the deadline, or the planned number at `PeakRate`, is
+  within `PrepareWithin`. At 1000 per second a key of 10^9 lasts about
+  11.6 days, far less than 90 days.
 - `MigrationDue` reports more generations than the target. It asks for
   re-encryption of old values and never holds back a new generation.
-- Use the allocator's record and its rate, not the number of encryptions:
-  slots lost at restarts are gone too.
 - `policy.Generation` returns the ledger row of a new generation with the
-  policy's deadline and limit.
-- A policy may leave `MaxEncryptions` 0. Then only the deadline is judged: `Allocated` and
-  `PeakRate` are not read, and no decision names the usage as a reason.
-- A state that cannot be true, such as more slots handed out than the
-  policy allows, is an error: treat the key as not usable until the records
-  and the policy agree.
+  policy's deadline.
+- A policy may leave `MaxEncryptions` 0. Then only the deadline is judged:
+  `Allocated` and `PeakRate` are not read, and no decision names the usage
+  as a reason.
+- A state that cannot be true, such as a real key enabled in the
+  future, is an error: treat the key as not usable until the records are
+  corrected.
 
 ## Wrapped real keys in the database
 
@@ -758,9 +533,8 @@ wrapped, err = store.Load(ctx, "pii-key-001")            // every process: the n
 
 ## Identities of real keys
 
-The usage limit is counted per real key ID. A key that is handed out under
-two real key IDs has two counts and seals more values than either allows.
-An Engine notices that for the keys it sealed with itself. A
+A real key ID has one key, and a key has one real key ID. An Engine notices
+a `KeyProvider` that breaks this for the keys it sealed with itself. A
 `managed.KeyIdentityStore` in `EngineConfig.Identities` records the pairs
 for every process that shares it:
 
@@ -779,8 +553,8 @@ engine, err := managed.NewEngine(ctx, managed.EngineConfig{
   claims the pair of the ID and the key's fingerprint in the store. The
   store records a pair once and never changes or deletes it. A claim that
   contradicts the record, a store that fails and a store that does not
-  answer within `LoadTimeout` all end the call with `ErrKeyUnavailable`,
-  before a usage slot is taken. Decrypting does not ask the store.
+  answer within `LoadTimeout` all end the call with `ErrKeyUnavailable`.
+  Decrypting does not ask the store.
 - An Engine remembers a pair the store confirmed and does not ask again,
   so the stores of `contrib/postgres` and `contrib/mysql` confirm a pair
   only after its commit, in a transaction of their own, on a server that
@@ -836,12 +610,10 @@ Classify errors with `errors.Is`:
 | `ErrKeyUnavailable` | Read-only key set, unknown generation, decryption not allowed, the `KeyProvider` failed, or the process runs with `GODEBUG=fips140=only`. |
 | `ErrEncryptionExpired` | The encryption deadline of the current key was reached. |
 | `ErrAuthenticationFailed` | The value does not authenticate under this `Scope` and generation. |
-| `ErrUsageDenied` | `Consume` refused a slot. |
 | `context.Canceled`, `context.DeadlineExceeded` | The context ended. |
 
-Errors returned by your `KeyProvider` and `Consume` may contain secrets, so
-they are never wrapped or quoted. Log them inside those implementations if you
-need the cause.
+Errors returned by your `KeyProvider` may contain secrets, so they are never
+wrapped or quoted. Log them inside the provider if you need the cause.
 
 Do not pass the errors of `Decrypt` and `Reencrypt` on to a party you do
 not trust. Their class and text tell whether a generation exists, whether
@@ -907,7 +679,7 @@ with a `Scope` that `BoundTo` did not build:
   their record.
 - `AllowUnbound` serves for values that belong to no record, and for
   callers that put the record into the `ID` themselves.
-- A refused call takes no usage slot and asks for no key.
+- A refused call asks for no key.
 
 ### Permissions and retirement
 
@@ -916,7 +688,7 @@ cleared can be set again:
 
 | Change | Effect | Can it be undone? |
 |---|---|---|
-| Clear `CanEncrypt` | Nothing new is sealed with the generation. | Yes. The usage record of the real key keeps counting, so the limit holds across the pause. |
+| Clear `CanEncrypt` | Nothing new is sealed with the generation. | Yes. |
 | Clear `CanDecrypt` | Values of the generation are not opened by Engines that have applied the change. | Yes: whoever may write the key ledger can set it again. It revokes nothing from a process that already holds the key or the plaintext. |
 | Destroy the real key | No value of the generation is opened again by anyone. | No. With `contrib/awskms` that is deleting the wrapped key, or the KMS key under which it was wrapped. |
 
@@ -948,7 +720,6 @@ have them.
 
 | What fails | What stops |
 |---|---|
-| The source of usage slots (`Consume`) | Encryption, once the slots a process holds are used up. Decryption continues. |
 | The `KeyProvider` | Every operation that needs a key the provider does not return. |
 | The metadata store of a `managed.Engine`, for longer than the lease | Encryption and decryption of the key sets whose lease ran out. |
 
@@ -972,19 +743,9 @@ store the application must survive.
   process that shares the store, and to earlier runs: see "Identities of
   real keys" below.
 - `KeyProvider` returns the same key for the same ID and is safe for
-  concurrent use, as is `Consume`. Nothing is encrypted under a key of 32
+  concurrent use. Nothing is encrypted under a key of 32
   zero bytes, which a provider returns when it reports no error for a key
   it did not find.
-- The usage limit described above. Separate ledgers that use the same real
-  key all declare the same limit for it, or all none, and keep it for the
-  life of the key, across restarts too: an Engine compares only the rows it
-  is given, and a ledger without the limit seals without taking
-  slots.
-- A process that holds usage slots is not copied while it runs. A restored
-  snapshot of a virtual machine or a container, a clone or a checkpoint of
-  the process has the same slots in memory a second time, and both copies
-  spend them: the real key is then used beyond its record. Start copies
-  from an image taken before the process started.
 - Old ledgers, key IDs and recovery keys are kept together, and restoring
   from them is tested.
 
@@ -997,28 +758,26 @@ npx @informalsystems/quint run spec/seal.qnt --main=sealMVP --invariant=safety
 mise exec -- npx @informalsystems/quint verify spec/seal.qnt --main=sealMVP --invariant=safety --max-steps=20
 ```
 
-Three further targets read their input as a list of steps and check after
+Two further targets read their input as a list of steps and check after
 every step what must hold in all states. `FuzzEngineStates` in `managed`
 drives an Engine with two key sets that share their real keys through
 Revisions, refreshes with stale, partial, failing, slow and contradicting
-answers, time, restarts and used-up slots; it checks among others that a
+answers, time, restarts and a provider that fails; it checks among others that a
 value is sealed only with the current generation of the applied Revision,
-within its lease and its deadline and with a slot. `FuzzBudgetStates`
-drives a UsageBudget through failing requests, lost answers and restarts,
-and checks that no more slots are handed out than the allocator recorded.
+within its lease and its deadline.
 `FuzzProviderStates` in `contrib/awskms` drives a Provider through
 requests, time, `Purge`, `Forget`, a failing KMS and withdrawn keys, and
 checks that no key is answered or usable after its cache period.
 
-`internal/mutate` checks the tests themselves: `mutations.json` lists
-bugs that each break one promise of the library, such as a limit that is
-not compared or a check that is skipped. `.github/workflows/mutation.yml`
+`internal/mutate` checks the tests themselves: `mutations.json` lists bugs
+that each break one promise of the library, such as a value that is not
+authenticated or a check that is skipped. `.github/workflows/mutation.yml`
 seeds them one at a time, for the core and for each `contrib` module with
-its database. A bug counts as found when a test fails on it. The run
-fails when the tests pass with a bug in place, when the text of a bug is
-no longer in the source, when the changed source does not compile, when
-`go test` fails without a failing test, or when the tests a bug selects
-do not pass on the unchanged source:
+its database. A bug counts as found when a test fails on it. The run fails
+when the tests pass with a bug in place, when the text of a bug is no longer
+in the source, when the changed source does not compile, when `go test`
+fails without a failing test, or when the tests a bug selects do not pass on
+the unchanged source:
 
 ```sh
 go run ./internal/mutate -module .
@@ -1028,10 +787,6 @@ CI fuzzes every target for 30 seconds per run. `.github/workflows/fuzz.yml`
 fuzzes them daily for 10 minutes each, keeps the corpus on the `fuzz-corpus`
 branch, and opens an issue labelled `fuzz-failure` when a target fails.
 
-`spec/budget.qnt` models `managed.UsageBudget` with its allocator: lost
-answers, restarts and retirement. It checks that the slots used plus the
-slots in memory never exceed what the allocator recorded.
-
 `spec/lease.qnt` models `managed.Engine` with its store: Revisions, slow,
 failed and outdated answers, and a writer that waits between its check and
 its seal. It checks that nothing is sealed under a replaced or revoked state
@@ -1039,54 +794,40 @@ or after the lease, that a contradicting state is never applied and stops
 encryption, and that the applied Revision never goes back. Four variants
 that drop one rule each must violate a property.
 
-`spec/managed.qnt` joins the two for two processes that write one key set
-with two real keys: each has its own Engine and its own slots, and both
-draw on one allocator. It checks that the limit of a real key holds over
-both processes, that a value is sealed with the real key whose slot was
-taken, also when the key set switches to the other real key while a
-writer waits, and the rules of the lease. The TLC model checker explores
-every reachable state of a small size (`--backend=tlc`), and a simulation
-covers a larger one. Four variants that drop one rule each must violate a
-property. Further sizes make one of the real keys one
-without a limit: they check that no slot of it is ever recorded, kept or
-taken, and that a seal with it holds no slot, also when the writer took one
-for the real key the key set had before.
+`spec/managed.qnt` adds the key provider and a second process: two
+processes, each with its own Engine, write one key set with two real keys.
+It checks that a value is sealed with the real key of the state it is
+sealed under, also when the key set switches to the other real key while a
+writer waits for its key, and the rules of the lease. The TLC model checker
+explores every reachable state of a small size (`--backend=tlc`), and a
+simulation covers a larger one. Variants that drop one rule each must
+violate a property.
 
 Further sizes of the same model add what the environment may do, one
-assumption at a time: two key sets that share the real keys and their
-slots; real keys that the provider allows for a period and the
-administrator withdraws; a wall clock that is set back; and a record of
-the allocator that is set back, as by a restore. They check in addition
-that nothing is sealed with a real key a period or more after it was
-withdrawn, that a lease ends although the wall clock went back, and that a
-process which found the record set back records nothing more for the real
-key. The limit of a real key survives a record that is set back only for
-one process that does not start again: the variants with a restart and
-with a second process violate it, which states in the model what the
-watermark of the allocators does not cover. The model does not contain
-the encryption deadline, a store whose Revisions go back, or late answers
-of the provider; `spec/keyperiod.qnt` covers the last.
+assumption at a time: two key sets that share the real keys; real keys that
+the provider allows for a period and the administrator withdraws; and a
+wall clock that is set back. They check in addition that nothing is sealed
+with a real key a period or more after it was withdrawn, and that a lease
+ends although the wall clock went back. The model does not contain the
+encryption deadline, a store whose Revisions go back, or late answers of
+the provider; `spec/keyperiod.qnt` covers the last.
 
-The code is tested against the lease model, the budget model and the
-joined model (model-based testing). Quint writes runs of a model as traces; a test makes the code take the same
-steps, with everything around it under the test's control, and compares
-what the code holds with the state of the model after every step.
+The code is tested against the lease model and the joined model (model-based
+testing). Quint writes runs of a model as traces; a test makes the code take
+the same steps, with everything around it under the test's control, and
+compares what the code holds with the state of the model after every step.
 `TestEngineFollowsTheLeaseModel` replays the lease model on a
-`managed.Engine`, and `TestUsageBudgetFollowsTheBudgetModel` the budget
-model on a `managed.UsageBudget`. `TestEnginesFollowTheJoinedModel`
-replays the joined model, with one and with two key sets, on two processes
-that are each an Engine with a UsageBudget: it holds a writer where the
-model's writer can be interrupted, before its slot and between the slot
-and the seal, and checks in addition that `Encrypt` refuses where the
-model's process may not begin to write. The sizes of the joined model with
-a key period, a wall clock that is set back and a record that is set back
-are not replayed. `go test` replays the traces in
-`managed/testdata/mbt`; CI writes new ones on every run. To write and
-replay your own:
+`managed.Engine`. `TestEnginesFollowTheJoinedModel` replays the joined
+model, with one and with two key sets, on two Engines: it holds a writer
+where the model's writer can be interrupted, while it resolves its key and
+between the key and the seal, and checks in addition that `Encrypt` refuses
+where the model's process may not begin to write. The sizes of the joined
+model with a key period and a wall clock that is set back are not replayed.
+`go test` replays the traces in `managed/testdata/mbt`; CI writes new ones
+on every run. To write and replay your own:
 
 ```sh
 spec/mbt-traces.sh lease /tmp/traces 2000
-spec/mbt-traces.sh budget /tmp/traces 2000
 spec/mbt-traces.sh joined /tmp/traces 500
 spec/mbt-traces.sh joined2 /tmp/traces 500
 RESEAL_MBT_DIR=/tmp/traces go test -run 'Follows?The.*Model' ./managed/
@@ -1096,36 +837,22 @@ Calls that run at the same time are checked for linearizability:
 `internal/lincheck` records when each call started and returned and
 searches for one order of the calls, each at some instant of its duration,
 in which a sequential description gives every call its result.
-`TestConsumeIsLinearizable` checks a `managed.UsageBudget` (exactly the
-slots of the limit, and a refusal only when all are spent),
-`TestEncryptAndRefreshAreLinearizable` a `managed.Engine` whose key set
-is switched and revoked while callers encrypt and refresh, and
-`TestAllocateIsLinearizable` the allocators of PostgreSQL, MySQL and
-SQLite with several processes on one usage record.
-The allocators are tested against a server that is killed without a
-shutdown while slots are allocated, and started again
-(`TestGrantsSurviveACrashOfTheServer` for PostgreSQL and MySQL, with the
-commands in `RESEAL_TEST_POSTGRES_CRASH` and `RESEAL_TEST_POSTGRES_START`,
-or `RESEAL_TEST_MYSQL_CRASH` and `RESEAL_TEST_MYSQL_START`), and against
-writers that are killed in the middle of an allocation
-(`TestGrantsSurviveAKilledWriter` for SQLite): no slot that was handed
-out may be missing from the record afterwards.
+`TestEncryptAndRefreshAreLinearizable` checks a `managed.Engine` whose key
+set is switched and revoked while callers encrypt and refresh.
 
 `quint verify` runs the Apalache model checker and needs Java; `mise.toml`
 pins Java and Node for it. The module `sealWithoutRecheck` omits the deadline
-check after `Consume`. `spec/expect-violation.sh` checks that it violates
+check before the seal. `spec/expect-violation.sh` checks that it violates
 `noLateSeal` and fails when the checker stops for any other reason.
 
 `spec/seal.qnt` is a [Quint](https://quint-lang.org) model of the steps
-between the deadline checks, `Consume` and the seal, with several writers
-sharing one real key. It checks that seals never exceed granted slots, that
-slots never come back, and that nothing is sealed at or after the deadline.
-The module `sealUnlimited` is the same path for a real key
-without a limit: no `Consume`, no slot, and the same deadline checks.
+between the first check of the deadline, the wait for the key, the last
+check and the seal, with several writers. It checks that nothing is sealed
+at or after the deadline.
 
 `spec/keyperiod.qnt` models a real key that a key management service
 allows for a period, as a `reseal.RevocableKeyProvider` gives it out:
-requests, late answers, the wait for a usage slot and the withdrawal of the
+requests, late answers, a writer that is held up and the withdrawal of the
 key. It checks that nothing is sealed a period or more after the key was
 withdrawn; a variant without the check before the seal must violate that.
 

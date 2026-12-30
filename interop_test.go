@@ -38,9 +38,8 @@ func TestConsumerContract(t *testing.T) {
 		t.Fatal("bind(nil) must be nil")
 	}
 	keys := keysOf(map[string]byte{"k1": 1, "k2": 2})
-	budget := budgetOf(map[string]int{"k1": 100, "k2": 100})
 	cfg := func(rows ...reseal.KeyMetadata) *reseal.Engine {
-		e, err := reseal.NewStatic(reseal.StaticConfig{Unbound: reseal.AllowUnbound, Metadata: rows, Keys: keys, Consume: budget.Consume})
+		e, err := reseal.NewStatic(reseal.StaticConfig{Unbound: reseal.AllowUnbound, Metadata: rows, Keys: keys})
 		noErr(t, err)
 		return e
 	}
@@ -100,7 +99,6 @@ func TestConsumerContract(t *testing.T) {
 	// by the old binding is read while both keys are held, re-encrypted, and
 	// then read without the old key.
 	keys.keys["k3"] = fill(3)
-	budget.remaining["k3"] = 10
 	next := cfg(ro("pii", "k1", 1), live(rw("pii", "k3", 2)))
 	nextEmail, err := next.For(emailScope)
 	noErr(t, err)

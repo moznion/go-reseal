@@ -23,10 +23,6 @@ const identityLabel = "reseal/v1 real key identity"
 // as the process runs, so that an Engine notices a provider that hands the
 // same key out under two real key IDs, or two keys under one.
 //
-// The limit of encryptions is counted per real key ID. Two IDs with one
-// key would each have a count of their own, and the key would seal more
-// values than either count allows.
-//
 // It keeps a fingerprint, not the key: see [Fingerprint].
 type KeyRegistry struct {
 	mu     sync.RWMutex

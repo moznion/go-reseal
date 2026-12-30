@@ -27,8 +27,9 @@ const (
 	// and those of the pair, after the insert.
 	readIdentity = "SELECT COUNT(*), COALESCE(SUM(key_id = ? AND fingerprint = ?), 0) FROM encryption_key_identities WHERE key_id = ? OR fingerprint = ?"
 	// identityServer tells whether the server that answers is read-only,
-	// as a replica is, and whether it writes every commit through to disk,
-	// as lockRow does for the Allocator.
+	// as a replica is, and whether it writes every commit through to disk:
+	// the redo log at each commit, and the binary log, which a crash
+	// recovery and the replicas follow, when it is on.
 	identityServer = "SELECT (@@global.read_only OR @@global.super_read_only OR @@global.innodb_read_only), (@@global.innodb_flush_log_at_trx_commit = 1 AND (NOT @@global.log_bin OR @@global.sync_binlog = 1))"
 )
 

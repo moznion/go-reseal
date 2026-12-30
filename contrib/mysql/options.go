@@ -10,7 +10,7 @@ import (
 	"unicode/utf8"
 )
 
-// Option configures an Allocator, a KeyStore or a WrappedKeyStore.
+// Option configures a KeyStore, a WrappedKeyStore or an IdentityStore.
 type Option func(*options)
 
 type options struct {
@@ -52,7 +52,7 @@ func apply(opts []Option) (options, error) {
 }
 
 // tables matches the names of the tables in the statements of this package.
-var tables = regexp.MustCompile(`\bencryption_(?:key_usage|key_sets|key_versions|key_identities|wrapped_keys)\b`)
+var tables = regexp.MustCompile(`\bencryption_(?:key_sets|key_versions|key_identities|wrapped_keys)\b`)
 
 // in returns the statement with every table named in the database of o, or
 // unchanged when o names none.

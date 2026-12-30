@@ -7,8 +7,8 @@
 // A writer asks the service for the key. The service answers while it
 // allows the key; the period of the key counts from the time of the
 // request, and an answer that arrives after the period is not used. The
-// writer then waits for its usage slot, for any length of time, and seals
-// after the last check. The administrator withdraws the key at some time;
+// writer is then held up, for any length of time, and seals after the last
+// check. The administrator withdraws the key at some time;
 // from then on the service answers no request.
 //
 // The module checks that no value is sealed PERIOD or more after the key
@@ -82,13 +82,7 @@ module keyperiod {
   // The service answers, or refuses. An answer after the period of the
   // request is not used.
   action answer(w: str): bool = all {
-    if (withdrawnAt < 0 and now < askedAt.get(w) + PERIOD) move(w, "asking", "waiting") else move(w, "asking", "idle"),
-    askedAt' = askedAt,
-  }
-
-  // The usage slot arrives.
-  action slot(w: str): bool = all {
-    move(w, "waiting", "ready"),
+    if (withdrawnAt < 0 and now < askedAt.get(w) + PERIOD) move(w, "asking", "ready") else move(w, "asking", "idle"),
     askedAt' = askedAt,
   }
 
@@ -114,7 +108,7 @@ module keyperiod {
     withdraw,
     {
       nondet w = WRITERS.oneOf()
-      any { ask(w), answer(w), slot(w), finish(w) }
+      any { ask(w), answer(w), finish(w) }
     },
   }
 

@@ -38,10 +38,6 @@ const (
 	// MaxNameSize is the largest length of a Scope ID or a key set name.
 	MaxNameSize = 65535
 
-	// MaxEncryptionsPerKey is the highest limit of encryptions a ledger may
-	// declare for one key. The format itself needs no limit.
-	MaxEncryptionsPerKey = 1 << 32
-
 	// aadPrefix is a protocol constant of format v1. Changing it makes every
 	// stored value unreadable.
 	aadPrefix = "reseal/v1"

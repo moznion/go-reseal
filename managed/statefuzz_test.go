@@ -13,8 +13,8 @@ import (
 )
 
 // The fuzz targets of this file read their input as a list of steps, two
-// bytes each: what happens, and a detail of it. They drive an Engine or a
-// UsageBudget through states that no hand-written test lines up, and check
+// bytes each: what happens, and a detail of it. They drive an Engine
+// through states that no hand-written test lines up, and check
 // after every step what must hold in all of them. Like the models of spec/,
 // they check that nothing wrong happens, not that something happens.
 
@@ -93,7 +93,7 @@ func (s *fuzzStore) publish(set int, detail byte, start time.Time) {
 	for v := uint32(1); v <= uint32(n); v++ {
 		m := reseal.KeyMetadata{KeyName: name, KeyID: realKeys[v-1], Version: v}
 		if v == current {
-			m.CanDecrypt, m.CanEncrypt, m.MaxEncryptions, m.ExpiresAt = true, true, 1000, farFuture
+			m.CanDecrypt, m.CanEncrypt, m.ExpiresAt = true, true, farFuture
 			if detail&0x80 != 0 {
 				m.ExpiresAt = start.Add(5 * time.Minute)
 			}
@@ -125,12 +125,13 @@ func currentOf(st managed.KeySetState) (reseal.KeyMetadata, bool) {
 
 // FuzzEngineStates drives one Engine with two key sets that share their
 // real keys through Revisions, refreshes with stale, partial, failing, slow
-// and contradicting answers, time, restarts and used-up slots.
+// and contradicting answers, time, restarts and keys that cannot be
+// resolved.
 //
 // It checks that every value the Engine seals is sealed with the current
 // generation of the applied Revision, before the lease of that Revision
 // ended, counted from the start of the Load that confirmed it, before the
-// encryption deadline, with a slot of the real key, and not while the
+// encryption deadline, with the real key of that generation, and not while the
 // store contradicts the applied Revision; that such a conflict ends only
 // with a higher Revision, and none begins while the store is consistent;
 // that the applied Revision never goes back;
@@ -143,7 +144,7 @@ func FuzzEngineStates(f *testing.F) {
 	f.Add([]byte{0, 3, 0, 5, 6, 1, 1, 0, 3, 0, 9, 0, 3, 0})             // a stale answer, a restart
 	f.Add([]byte{3, 0, 10, 0, 3, 0, 1, 0, 3, 0})                        // the store contradicts itself
 	f.Add([]byte{0, 0x83, 1, 0, 2, 9, 1, 0, 2, 9, 1, 0, 2, 9, 1, 0, 3}) // the deadline passes
-	f.Add([]byte{3, 1, 8, 1, 3, 1, 7, 1, 1, 0, 3, 0, 5, 0, 1, 0, 3, 0}) // no slots, a partial answer, a failing store
+	f.Add([]byte{3, 1, 8, 1, 3, 1, 7, 1, 1, 0, 3, 0, 5, 0, 1, 0, 3, 0}) // a missing key, a partial answer, a failing store
 	f.Add([]byte{11, 6, 1, 0, 2, 6, 3, 0, 2, 1, 3, 0})                  // a slow answer uses up half of the lease
 	f.Fuzz(func(t *testing.T, steps []byte) {
 		clock := newClock()
@@ -154,7 +155,7 @@ func FuzzEngineStates(f *testing.F) {
 			names = append(names, set.name)
 			store.history[set.name] = []managed.KeySetState{state(set.name, 1, row(set.name, set.keys[0], 1, true))}
 		}
-		slots := newCounter(map[string]int{"k1": 1000, "k2": 1000, "k3": 1000, "k4": 1000})
+		provider := &failingKeys{keys: fuzzKeys, fail: map[string]bool{}}
 
 		var e *managed.Engine
 		confirmed := map[string]time.Time{} // when the Load that confirmed the applied Revision began
@@ -202,7 +203,7 @@ func FuzzEngineStates(f *testing.F) {
 			var err error
 			e, err = managed.NewEngineWithClock(ctx, managed.EngineConfig{
 				NoMinRevisions: true, Unbound: reseal.AllowUnbound,
-				Store: store, Keys: fuzzKeys, Consume: slots.Consume, KeyNames: names,
+				Store: store, Keys: provider, KeyNames: names,
 				LeaseDuration: lease, LoadTimeout: loadTimeout,
 			}, clock.Now)
 			if err != nil {
@@ -266,14 +267,17 @@ func FuzzEngineStates(f *testing.F) {
 					t.Fatalf("%s: sealed at %v, after the deadline %v", name, now, cur.ExpiresAt)
 				}
 				values = append(values, sealed{set, plaintext, ct})
-				with := 0 // values sealed with the same real key, in either key set
-				for _, v := range values {
-					if m, _ := rowOf(store.latest(fuzzSets[v.set].name), generationOf(v.ct)); m.KeyID == cur.KeyID {
-						with++
-					}
+				// Only the real key of the generation opens it.
+				reader, err := reseal.NewStatic(reseal.StaticConfig{
+					Unbound:  reseal.AllowUnbound,
+					Metadata: []reseal.KeyMetadata{{KeyName: name, KeyID: cur.KeyID, Version: cur.Version, CanDecrypt: true}},
+					Keys:     fuzzKeys,
+				})
+				if err != nil {
+					t.Fatal(err)
 				}
-				if used := slots.Used(cur.KeyID); with > used {
-					t.Fatalf("%d values sealed with %s, %d slots taken", with, cur.KeyID, used)
+				if pt, err := reader.Decrypt(ctx, fuzzSets[set].scope, ct); err != nil || !bytes.Equal(pt, plaintext) {
+					t.Fatalf("%s: a value of generation %d does not open with %s: %v", name, cur.Version, cur.KeyID, err)
 				}
 				if pt, err := e.Decrypt(ctx, fuzzSets[set].scope, ct); err != nil || !bytes.Equal(pt, plaintext) {
 					t.Fatalf("%s: a value does not open right after its seal: %v", name, err)
@@ -305,11 +309,9 @@ func FuzzEngineStates(f *testing.F) {
 				store.stale[name] = int(detail >> 1)
 			case 7: // the store leaves a key set out
 				store.omit[name] = detail&2 != 0
-			case 8: // the slots of a real key are used up
+			case 8: // a real key cannot be resolved, or can be again
 				key := fmt.Sprintf("k%d", int(detail)%3+1)
-				slots.mu.Lock()
-				slots.left[key] = 0
-				slots.mu.Unlock()
+				provider.fail[key] = !provider.fail[key]
 			case 9: // the process starts again
 				boot()
 			case 11: // the store takes its time to answer
@@ -326,114 +328,6 @@ func FuzzEngineStates(f *testing.F) {
 					t.Fatalf("%s: no conflict after a contradicting answer", name)
 				}
 				note()
-			}
-		}
-	})
-}
-
-// FuzzBudgetStates drives a UsageBudget and its allocator through requests
-// that fail, answers that are lost, time and restarts.
-//
-// It checks that, over all lives of the process, no more slots of a real
-// key are handed out than the allocator recorded, that the record never
-// exceeds the limit, that one life hands out no more than was recorded
-// during it, and that a working allocator with slots left is asked again
-// once the wait after a failure is over.
-func FuzzBudgetStates(f *testing.F) {
-	f.Add([]byte{3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0})                // one block after another
-	f.Add([]byte{1, 2, 1, 0, 0, 0, 0, 5, 0, 0, 0})                // a failure and the wait after it
-	f.Add([]byte{2, 3, 1, 0, 0, 0, 6, 0, 0, 0})                   // a lost answer
-	f.Add([]byte{4, 0, 0, 4, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0}) // restarts
-	f.Add([]byte{0x87, 0, 0, 0, 0, 7, 0, 0, 0, 0, 1, 1, 1, 1, 1}) // prefetching, both real keys
-	f.Fuzz(func(t *testing.T, steps []byte) {
-		if len(steps) == 0 {
-			return
-		}
-		limits := map[string]uint64{"a": 7, "b": 20}
-		a := newAllocator(map[string]uint64{"a": 7, "b": 20})
-		clock := newClock()
-		cfg := managed.UsageBudgetConfig{Allocator: a, BlockSize: uint64(steps[0]&7) + 1, AllocateTimeout: time.Minute}
-		if steps[0]&0x80 != 0 {
-			cfg.PrefetchThreshold = 0.5
-		}
-		var b *managed.UsageBudget
-		total := map[string]uint64{}
-		life := map[string]uint64{}
-		atBoot := map[string]uint64{}
-		boot := func() {
-			if b != nil {
-				if err := b.Close(); err != nil {
-					t.Fatal(err)
-				}
-				if err := b.Consume(ctx, a.Req("a")); !errors.Is(err, managed.ErrClosed) {
-					t.Fatalf("after Close: %v", err)
-				}
-			}
-			var err error
-			if b, err = managed.NewUsageBudgetWithClock(cfg, clock.Now); err != nil {
-				t.Fatal(err)
-			}
-			for key := range limits {
-				life[key], atBoot[key] = 0, a.Allocated(key)
-			}
-		}
-		boot()
-		defer func() { _ = b.Close() }()
-		consume := func(key string) error {
-			err := b.Consume(ctx, a.Req(key))
-			b.WaitIdle(key)
-			if err == nil {
-				total[key]++
-				life[key]++
-			}
-			return err
-		}
-		for i, step := range steps[1:] {
-			if i >= fuzzSteps {
-				break
-			}
-			key := "a"
-			if step&0x10 != 0 {
-				key = "b"
-			}
-			switch step % 8 {
-			case 0, 1: // a slot is taken
-				_ = consume(key)
-			case 2: // the allocator fails, or works again
-				a.set(func(a *fakeAllocator) {
-					if a.fail == nil {
-						a.fail = errors.New("fuzz: allocator down")
-					} else {
-						a.fail = nil
-					}
-				})
-			case 3: // answers of the allocator are lost, or arrive again
-				a.set(func(a *fakeAllocator) { a.lose = !a.lose })
-			case 4: // the process starts again
-				boot()
-			case 5: // time passes
-				clock.Advance(time.Duration(step>>5) * time.Second)
-			case 6: // the allocator works and the wait is over
-				a.set(func(a *fakeAllocator) { a.fail, a.lose = nil, false })
-				clock.Advance(managed.BackoffLimit + time.Second)
-				left := a.Allocated(key) < limits[key]
-				if err := consume(key); err != nil && left {
-					t.Fatalf("%s: a working allocator with slots left: %v", key, err)
-				}
-			case 7: // the next block is requested ahead
-				_ = b.Prefetch(a.Req(key))
-				b.WaitIdle(key)
-			}
-			for key, limit := range limits {
-				recorded := a.Allocated(key)
-				switch {
-				case recorded > limit:
-					t.Fatalf("%s: %d recorded, the limit is %d", key, recorded, limit)
-				case total[key] > recorded:
-					t.Fatalf("%s: %d slots handed out, %d recorded", key, total[key], recorded)
-				case life[key] > recorded-atBoot[key]:
-					t.Fatalf("%s: %d slots handed out in this life, %d recorded during it", key, life[key], recorded-atBoot[key])
-				}
 			}
 		}
 	})

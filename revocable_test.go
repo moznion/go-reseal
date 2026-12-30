@@ -31,23 +31,16 @@ func (k *revocableKeys) ResolveRevocable(ctx context.Context, keyID string) ([32
 func TestRevocableKeyIsCheckedBeforeTheSeal(t *testing.T) {
 	scope := reseal.Scope{ID: "account.email.v1", KeyName: "pii"}
 	for name, tc := range map[string]struct {
-		answers         []bool
-		resolves, slots int
-		want            error
+		answers  []bool
+		resolves int
+		want     error
 	}{
-		"usable":               {[]bool{true}, 1, 1, nil},
-		"withdrawn once":       {[]bool{false, true}, 2, 2, nil},
-		"withdrawn every time": {[]bool{false}, 2, 2, reseal.ErrKeyUnavailable},
+		"usable":               {[]bool{true}, 1, nil},
+		"withdrawn once":       {[]bool{false, true}, 2, nil},
+		"withdrawn every time": {[]bool{false}, 2, reseal.ErrKeyUnavailable},
 	} {
 		keys := &revocableKeys{testKeys: keysOf(map[string]byte{"k1": 1}), answers: tc.answers}
-		budget := budgetOf(map[string]int{"k1": 10})
-		e := mustEngine(t, newClock(), keys, budget, rw("pii", "k1", 1))
-		// usable is asked after Consume returned.
-		budget.hook = func() {
-			if keys.asked != budget.consumed["k1"]-1 {
-				t.Errorf("%s: usable was asked %d times when slot %d was granted", name, keys.asked, budget.consumed["k1"])
-			}
-		}
+		e := mustEngine(t, newClock(), keys, rw("pii", "k1", 1))
 		out, err := e.Encrypt(context.Background(), scope, []byte("v"))
 		if tc.want == nil {
 			noErr(t, err)
@@ -61,8 +54,8 @@ func TestRevocableKeyIsCheckedBeforeTheSeal(t *testing.T) {
 				t.Fatalf("%s: a result with an error", name)
 			}
 		}
-		if keys.revocable != tc.resolves || keys.asked != tc.resolves || budget.Consumed("k1") != tc.slots {
-			t.Fatalf("%s: %d keys resolved, usable asked %d times, %d slots", name, keys.revocable, keys.asked, budget.Consumed("k1"))
+		if keys.revocable != tc.resolves || keys.asked != tc.resolves {
+			t.Fatalf("%s: %d keys resolved, usable asked %d times", name, keys.revocable, keys.asked)
 		}
 	}
 }
@@ -72,7 +65,7 @@ func TestRevocableKeyIsCheckedBeforeTheSeal(t *testing.T) {
 func TestRevocableKeyOnReencryptAndDecrypt(t *testing.T) {
 	scope := reseal.Scope{ID: "account.email.v1", KeyName: "pii"}
 	keys := &revocableKeys{testKeys: keysOf(map[string]byte{"k1": 1}), answers: []bool{true, false}}
-	e := mustEngine(t, newClock(), keys, budgetOf(map[string]int{"k1": 10}), rw("pii", "k1", 1))
+	e := mustEngine(t, newClock(), keys, rw("pii", "k1", 1))
 	out, err := e.Encrypt(context.Background(), scope, []byte("v"))
 	noErr(t, err)
 	if _, err := e.Decrypt(context.Background(), scope, out); err != nil || keys.revocable != 1 {

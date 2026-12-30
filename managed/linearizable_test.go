@@ -21,60 +21,8 @@ import (
 // linearizable: that the calls can be put into one order, each at some
 // instant of its duration, in which a sequential description of the
 // component gives every call its result. A result that only a state in
-// between two instants explains, such as a slot beyond the limit or a
-// generation older than one a finished call already used, fails the test.
-
-// A UsageBudget on an allocator that works hands out exactly the slots of
-// the limit, to whoever asks, and refuses only when all are spent: a
-// caller is not refused while slots are left in memory or in the record.
-func TestConsumeIsLinearizable(t *testing.T) {
-	const limit, callers, calls = 20, 6, 5
-	// The slots used so far. A call takes one, or is refused at the limit.
-	counter := lincheck.Model{
-		Init: 0,
-		Step: func(state, _, output any) []any {
-			used := state.(int)
-			switch {
-			case output == true && used < limit:
-				return []any{used + 1}
-			case output == false && used == limit:
-				return []any{used}
-			}
-			return nil
-		},
-	}
-	overlaps := 0
-	for round := range 200 {
-		for _, threshold := range []float64{0, 0.5} {
-			a := newAllocator(map[string]uint64{"k": limit})
-			b, _ := newBudget(t, a, uint64(1+round%4), threshold)
-			var r lincheck.Recorder
-			var wg sync.WaitGroup
-			for range callers {
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					for range calls {
-						r.Do(func() (any, any) { return nil, b.Consume(context.Background(), a.Req("k")) == nil })
-					}
-				}()
-			}
-			wg.Wait()
-			history := r.History()
-			overlaps += lincheck.Overlaps(history)
-			if ok, err := lincheck.Check(counter, history); !ok || err != nil {
-				t.Fatalf("round %d, threshold %v: not linearizable (%v): %+v", round, threshold, err, history)
-			}
-			if got := a.Allocated("k"); got != limit {
-				t.Fatalf("round %d: %d slots recorded, want %d", round, got, limit)
-			}
-			_ = b.Close()
-		}
-	}
-	if overlaps == 0 {
-		t.Fatal("no two calls ran at the same time")
-	}
-}
+// between two instants explains, such as a generation older than one a
+// finished call already used, fails the test.
 
 // linStore is a store whose Revision r has the generations 1 to r; the
 // current one is r, and every fourth Revision allows no encryption.
@@ -97,9 +45,19 @@ func linPause() {
 	}
 }
 
-// linSlot is where the Consume of an Encrypt notes the instant it
-// returned.
-type linSlot struct{}
+// linResolved is where linKeys notes the instant it returned the key of an
+// Encrypt.
+type linResolved struct{}
+
+// linKeys is a KeyProvider that pauses.
+type linKeys struct{ r *lincheck.Recorder }
+
+func (k linKeys) Resolve(ctx context.Context, keyID string) ([32]byte, error) {
+	linPause()
+	key, err := mbtKeys{}.Resolve(ctx, keyID)
+	ctx.Value(linResolved{}).(*atomic.Int64).Store(k.r.Now())
+	return key, err
+}
 
 func linWritable(revision uint64) bool { return revision%4 != 0 }
 
@@ -116,7 +74,7 @@ func (s *linStore) Load(context.Context, []string) ([]managed.KeySetState, error
 	for v := uint64(1); v <= revision; v++ {
 		row := reseal.KeyMetadata{KeyName: "pii", KeyID: fmt.Sprintf("k%d", v), Version: uint32(v), CanDecrypt: true}
 		if v == revision && linWritable(revision) {
-			row.CanEncrypt, row.ExpiresAt, row.MaxEncryptions = true, farFuture, 1000
+			row.CanEncrypt, row.ExpiresAt = true, farFuture
 		}
 		rows = append(rows, row)
 	}
@@ -165,15 +123,14 @@ type linState struct{ store, applied uint64 }
 //     Revision or with nothing, and with nothing when that Revision allows
 //     no encryption.
 //
-// An Encrypt counts from the instant its Consume returned, not from its
-// start: the slot is spent on the state that holds when the value is
-// sealed. The store and Consume both pause, so that the key set is
-// switched while a Refresh has its answer and while an Encrypt waits for
-// its slot.
+// An Encrypt counts from the instant its last Resolve returned, not from
+// its start: the value is sealed under the state that holds then or later.
+// The store and the KeyProvider both pause, so that the key set is switched
+// while a Refresh has its answer and while an Encrypt waits for its key.
 //
 // So no value is sealed with a generation older than one that a Refresh
-// had applied when the slot of the value was handed out, and none after
-// such a Refresh had applied a revocation.
+// had applied when the key of the value was given out, and none after such
+// a Refresh had applied a revocation.
 func TestEncryptAndRefreshAreLinearizable(t *testing.T) {
 	model := lincheck.Model{
 		Init: linState{1, 1},
@@ -211,12 +168,7 @@ func TestEncryptAndRefreshAreLinearizable(t *testing.T) {
 		var r lincheck.Recorder
 		e, err := managed.NewEngineWithClock(ctx, managed.EngineConfig{
 			NoMinRevisions: true, Unbound: reseal.AllowUnbound,
-			Store: store, Keys: mbtKeys{}, KeyNames: []string{"pii"},
-			Consume: func(ctx context.Context, _ reseal.UsageRequest) error {
-				linPause()
-				ctx.Value(linSlot{}).(*atomic.Int64).Store(r.Now())
-				return nil
-			},
+			Store: store, Keys: linKeys{&r}, KeyNames: []string{"pii"},
 			LeaseDuration: lease, LoadTimeout: loadTimeout,
 		}, clock.Now)
 		if err != nil {
@@ -259,17 +211,17 @@ func TestEncryptAndRefreshAreLinearizable(t *testing.T) {
 			go func() {
 				defer wg.Done()
 				for range 8 {
-					var slot atomic.Int64
-					slot.Store(r.Now())
+					var resolved atomic.Int64
+					resolved.Store(r.Now())
 					generation := uint32(0)
-					ct, err := e.Encrypt(context.WithValue(ctx, linSlot{}, &slot), email, []byte("value"))
+					ct, err := e.Encrypt(context.WithValue(ctx, linResolved{}, &resolved), email, []byte("value"))
 					if err == nil {
 						generation = generationOf(ct)
 						sealedValues.Add(1)
 					} else if refused.Add(1); !errors.Is(err, reseal.ErrKeyUnavailable) {
 						failed <- err
 					}
-					r.Add(lincheck.Op{Call: slot.Load(), Return: r.Now(), Input: linEncrypt{}, Output: generation})
+					r.Add(lincheck.Op{Call: resolved.Load(), Return: r.Now(), Input: linEncrypt{}, Output: generation})
 				}
 			}()
 		}
@@ -292,8 +244,8 @@ func TestEncryptAndRefreshAreLinearizable(t *testing.T) {
 		if err := e.Refresh(ctx); err != nil {
 			t.Fatalf("round %d: Refresh once the store stands still: %v", round, err)
 		}
-		var slot atomic.Int64
-		ct, err := e.Encrypt(context.WithValue(ctx, linSlot{}, &slot), email, []byte("value"))
+		var resolved atomic.Int64
+		ct, err := e.Encrypt(context.WithValue(ctx, linResolved{}, &resolved), email, []byte("value"))
 		if err != nil {
 			t.Fatalf("round %d: Encrypt once the store stands still: %v", round, err)
 		}

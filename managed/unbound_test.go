@@ -15,17 +15,17 @@ func TestUnboundScopes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	build := func(policy reseal.UnboundScopes) (*managed.Engine, *counter, error) {
-		slots := newCounter(map[string]int{"k1": 100})
+	build := func(policy reseal.UnboundScopes) (*managed.Engine, *watchedKeys, error) {
+		keys := watch(engineKeys)
 		e, err := managed.NewEngineWithClock(ctx, managed.EngineConfig{
-			Store: newStore(piiV1()), Keys: engineKeys, Consume: slots.Consume, KeyNames: []string{"pii"},
+			Store: newStore(piiV1()), Keys: keys, KeyNames: []string{"pii"},
 			MinRevisions: map[string]uint64{"pii": 1}, Unbound: policy,
 			LeaseDuration: lease, LoadTimeout: loadTimeout,
 		}, newClock().Now)
 		if err == nil {
 			t.Cleanup(func() { _ = e.Close() })
 		}
-		return e, slots, err
+		return e, keys, err
 	}
 	writer, _, err := build(reseal.AllowUnbound)
 	if err != nil {
@@ -37,7 +37,7 @@ func TestUnboundScopes(t *testing.T) {
 		reseal.DecryptUnbound: {true, false},
 		reseal.AllowUnbound:   {true, true},
 	} {
-		e, slots, err := build(policy)
+		e, keys, err := build(policy)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -49,6 +49,7 @@ func TestUnboundScopes(t *testing.T) {
 		}
 		_, err = e.Decrypt(ctx, email, old)
 		check("Decrypt", allowed.read, err)
+		reads := keys.Calls("k1")
 		_, err = e.NeedsRotation(ctx, email, old)
 		check("NeedsRotation", allowed.read, err)
 		_, err = e.For(email)
@@ -57,8 +58,8 @@ func TestUnboundScopes(t *testing.T) {
 		check("Encrypt", allowed.seal, err)
 		again, err := e.Reencrypt(ctx, email, old)
 		check("Reencrypt", allowed.seal, err)
-		if !allowed.seal && (out != nil || again != nil || slots.Used("k1") != 0) {
-			t.Errorf("policy %d: a refused call returned a value or took %d slots", policy, slots.Used("k1"))
+		if !allowed.seal && (out != nil || again != nil || keys.Calls("k1") != reads) {
+			t.Errorf("policy %d: a refused call returned a value or reached the key provider", policy)
 		}
 		// A bound Scope works under every policy.
 		mustDecrypt(t, e, record, mustEncrypt(t, e, record, "v"), "v")

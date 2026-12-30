@@ -41,8 +41,8 @@ const (
 //
 // An Engine remembers an identity the store confirmed and does not ask
 // again, so a confirmation has to outlast a crash of the server. Claim
-// therefore sets synchronous_commit for its transaction as the Allocator
-// does, so that its commit waits for the disk and for the synchronous
+// therefore sets synchronous_commit for its transaction, so that its commit
+// waits for the disk and for the synchronous
 // standbys whatever the role, the database or the session sets, and
 // refuses a server that runs with fsync off or is in recovery. A record
 // that is lost all the same, with a failover to a standby that was behind

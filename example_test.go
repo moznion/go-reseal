@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"sync/atomic"
 	"time"
 
 	"github.com/moznion/go-reseal"
@@ -23,27 +22,6 @@ func (k exampleKeys) Resolve(_ context.Context, keyID string) ([32]byte, error) 
 	return key, nil
 }
 
-// exampleBudget returns a test-only Consume that grants n slots per key ID
-// held in memory. It is not a production implementation: in production the
-// operator records a finite, non-reusable allotment per real key in a durable
-// ledger before start-up and hands it to exactly one process, once. A counter
-// that comes back after a restart breaks the 2^32 limit.
-func exampleBudget(n int64, keyIDs ...string) func(context.Context, reseal.UsageRequest) error {
-	remaining := map[string]*atomic.Int64{}
-	for _, id := range keyIDs {
-		remaining[id] = new(atomic.Int64)
-		remaining[id].Store(n)
-	}
-	return func(_ context.Context, req reseal.UsageRequest) error {
-		r, ok := remaining[req.KeyID]
-		// The allotment must fit the limit the ledger declares for the key.
-		if !ok || uint64(n) > req.MaxEncryptions || r.Add(-1) < 0 {
-			return errors.New("no usage slot left")
-		}
-		return nil
-	}
-}
-
 // The smallest configuration: one key set with one generation.
 func Example() {
 	ctx := context.Background()
@@ -51,11 +29,9 @@ func Example() {
 		Metadata: []reseal.KeyMetadata{{
 			KeyName: "pii", KeyID: "pii-key-001", Version: 1,
 			CanEncrypt: true, CanDecrypt: true,
-			ExpiresAt:      time.Now().Add(90 * 24 * time.Hour),
-			MaxEncryptions: 1_000_000_000,
+			ExpiresAt: time.Now().Add(90 * 24 * time.Hour),
 		}},
-		Keys:    exampleKeys{"pii-key-001": {1, 2, 3}}, // test-only key
-		Consume: exampleBudget(1000, "pii-key-001"),    // test-only budget
+		Keys: exampleKeys{"pii-key-001": {1, 2, 3}}, // test-only key
 	})
 	if err != nil {
 		panic(err)
@@ -116,10 +92,9 @@ func Example_rotation() {
 	ctx := context.Background()
 	scope := bound(reseal.Scope{ID: "account.email.v1", KeyName: "pii"}, "user-42")
 	keys := exampleKeys{"pii-key-001": {1}, "pii-key-002": {2}} // test-only keys
-	consume := exampleBudget(1000, "pii-key-001", "pii-key-002")
 	deadline := time.Now().Add(90 * 24 * time.Hour)
 	build := func(rows ...reseal.KeyMetadata) *reseal.Engine {
-		e, err := reseal.NewStatic(reseal.StaticConfig{Metadata: rows, Keys: keys, Consume: consume})
+		e, err := reseal.NewStatic(reseal.StaticConfig{Metadata: rows, Keys: keys})
 		if err != nil {
 			panic(err)
 		}
@@ -129,7 +104,7 @@ func Example_rotation() {
 
 	// 1. Generation 1 is current.
 	before := build(
-		reseal.KeyMetadata{KeyName: "pii", KeyID: "pii-key-001", Version: 1, CanEncrypt: true, CanDecrypt: true, ExpiresAt: deadline, MaxEncryptions: 1_000_000_000},
+		reseal.KeyMetadata{KeyName: "pii", KeyID: "pii-key-001", Version: 1, CanEncrypt: true, CanDecrypt: true, ExpiresAt: deadline},
 	)
 	stored, err := before.Encrypt(ctx, scope, []byte("alice@example.com"))
 	if err != nil {
@@ -142,7 +117,7 @@ func Example_rotation() {
 	//    generation 2 as current. Generation 1 stays decrypt-only.
 	after := build(
 		reseal.KeyMetadata{KeyName: "pii", KeyID: "pii-key-001", Version: 1, CanDecrypt: true},
-		reseal.KeyMetadata{KeyName: "pii", KeyID: "pii-key-002", Version: 2, CanEncrypt: true, CanDecrypt: true, ExpiresAt: deadline, MaxEncryptions: 1_000_000_000},
+		reseal.KeyMetadata{KeyName: "pii", KeyID: "pii-key-002", Version: 2, CanEncrypt: true, CanDecrypt: true, ExpiresAt: deadline},
 	)
 
 	// 3. Migrate: the application scans its store, and for each candidate
@@ -164,7 +139,7 @@ func Example_rotation() {
 	// 4. Only after every stored value, backup and replica no longer needs
 	//    generation 1 may the ledger drop it.
 	final := build(
-		reseal.KeyMetadata{KeyName: "pii", KeyID: "pii-key-002", Version: 2, CanEncrypt: true, CanDecrypt: true, ExpiresAt: deadline, MaxEncryptions: 1_000_000_000},
+		reseal.KeyMetadata{KeyName: "pii", KeyID: "pii-key-002", Version: 2, CanEncrypt: true, CanDecrypt: true, ExpiresAt: deadline},
 	)
 	plaintext, err := final.Decrypt(ctx, scope, stored)
 	if err != nil {
@@ -184,9 +159,9 @@ func Example_migrationFailure() {
 	scope := bound(reseal.Scope{ID: "account.email.v1", KeyName: "pii"}, "user-42")
 	keys := exampleKeys{"pii-key-001": {1}, "pii-key-002": {2}} // test-only keys
 	deadline := time.Now().Add(90 * 24 * time.Hour)
-	old := reseal.KeyMetadata{KeyName: "pii", KeyID: "pii-key-001", Version: 1, CanEncrypt: true, CanDecrypt: true, ExpiresAt: deadline, MaxEncryptions: 1}
+	old := reseal.KeyMetadata{KeyName: "pii", KeyID: "pii-key-001", Version: 1, CanEncrypt: true, CanDecrypt: true, ExpiresAt: deadline}
 	writer, err := reseal.NewStatic(reseal.StaticConfig{
-		Metadata: []reseal.KeyMetadata{old}, Keys: keys, Consume: exampleBudget(1, "pii-key-001"),
+		Metadata: []reseal.KeyMetadata{old}, Keys: keys,
 	})
 	if err != nil {
 		panic(err)
@@ -196,14 +171,14 @@ func Example_migrationFailure() {
 		panic(err)
 	}
 
-	// The new key has no usage slot left (test-only budget of 0).
+	// The encryption deadline of the new key has passed.
 	old.CanEncrypt = false
 	migrator, err := reseal.NewStatic(reseal.StaticConfig{
 		Metadata: []reseal.KeyMetadata{
 			old,
-			{KeyName: "pii", KeyID: "pii-key-002", Version: 2, CanEncrypt: true, CanDecrypt: true, ExpiresAt: deadline, MaxEncryptions: 1},
+			{KeyName: "pii", KeyID: "pii-key-002", Version: 2, CanEncrypt: true, CanDecrypt: true, ExpiresAt: time.Now().Add(-time.Hour)},
 		},
-		Keys: keys, Consume: exampleBudget(0, "pii-key-002"),
+		Keys: keys,
 	})
 	if err != nil {
 		panic(err)
@@ -221,7 +196,7 @@ func Example_migrationFailure() {
 	}
 
 	err = migrate(stored)
-	fmt.Println("usage denied:", errors.Is(err, reseal.ErrUsageDenied))
+	fmt.Println("deadline reached:", errors.Is(err, reseal.ErrEncryptionExpired))
 
 	damaged := append([]byte(nil), stored...)
 	damaged[len(damaged)-1] ^= 1
@@ -234,7 +209,7 @@ func Example_migrationFailure() {
 	}
 	fmt.Printf("writes: %d, stored value still reads: %s\n", writes, plaintext)
 	// Output:
-	// usage denied: true
+	// deadline reached: true
 	// authentication failed: true
 	// writes: 0, stored value still reads: alice@example.com
 }
@@ -249,11 +224,9 @@ func Example_bindingStoredValues() {
 			Metadata: []reseal.KeyMetadata{{
 				KeyName: "pii", KeyID: "pii-key-001", Version: 1,
 				CanEncrypt: true, CanDecrypt: true,
-				ExpiresAt:      time.Now().Add(90 * 24 * time.Hour),
-				MaxEncryptions: 1_000_000_000,
+				ExpiresAt: time.Now().Add(90 * 24 * time.Hour),
 			}},
 			Keys:    exampleKeys{"pii-key-001": {1, 2, 3}}, // test-only key
-			Consume: exampleBudget(1000, "pii-key-001"),    // test-only budget
 			Unbound: unbound,
 		})
 		if err != nil {

@@ -84,7 +84,7 @@ func (c *fakeConn) QueryContext(_ context.Context, text string, args []driver.Na
 	if c.db.err != nil {
 		return nil, c.db.err
 	}
-	return &fakeRows{cols: 9, rows: c.db.rows, err: c.db.rowsErr}, nil
+	return &fakeRows{cols: 8, rows: c.db.rows, err: c.db.rowsErr}, nil
 }
 
 type fakeRows struct {
@@ -108,12 +108,12 @@ func (r *fakeRows) Next(dest []driver.Value) error {
 }
 
 // row is one row of the store's query.
-func row(name string, revision int64, lease any, version any, keyID any, enc, dec any, expires any, limit any) []driver.Value {
-	return []driver.Value{name, revision, lease, version, keyID, enc, dec, expires, limit}
+func row(name string, revision int64, lease any, version any, keyID any, enc, dec any, expires any) []driver.Value {
+	return []driver.Value{name, revision, lease, version, keyID, enc, dec, expires}
 }
 
 func good(name string, version int64) []driver.Value {
-	return row(name, 7, nil, version, fmt.Sprintf("k%d", version), int64(0), int64(1), nil, int64(10))
+	return row(name, 7, nil, version, fmt.Sprintf("k%d", version), int64(0), int64(1), nil)
 }
 
 func newKeyStore(t *testing.T, db *sql.DB) *sqlite.KeyStore {
@@ -178,20 +178,18 @@ func TestNamesAreSentAsArguments(t *testing.T) {
 func TestOutOfRangeRowsAreLeftOut(t *testing.T) {
 	no, yes := int64(0), int64(1)
 	for name, bad := range map[string][]driver.Value{
-		"revision 0":        row("bad", 0, nil, int64(1), "k1", no, yes, nil, int64(10)),
-		"negative revision": row("bad", -1, nil, int64(1), "k1", no, yes, nil, int64(10)),
-		"lease 0":           row("bad", 7, int64(0), int64(1), "k1", no, yes, nil, int64(10)),
-		"lease too long":    row("bad", 7, int64(9223372037), int64(1), "k1", no, yes, nil, int64(10)),
-		"generation 0":      row("bad", 7, nil, int64(0), "k1", no, yes, nil, int64(10)),
-		"generation 2^32":   row("bad", 7, nil, int64(1)<<32, "k1", no, yes, nil, int64(10)),
-		"no real key":       row("bad", 7, nil, int64(1), nil, no, yes, nil, int64(10)),
-		"empty real key":    row("bad", 7, nil, int64(1), "", no, yes, nil, int64(10)),
-		"no permission":     row("bad", 7, nil, int64(1), "k1", nil, yes, nil, int64(10)),
-		"no read flag":      row("bad", 7, nil, int64(1), "k1", no, nil, nil, int64(10)),
-		"write flag of 2":   row("bad", 7, nil, int64(1), "k1", int64(2), yes, nil, int64(10)),
-		"read flag of -1":   row("bad", 7, nil, int64(1), "k1", no, int64(-1), nil, int64(10)),
-		"limit 0":           row("bad", 7, nil, int64(1), "k1", no, yes, nil, int64(0)),
-		"limit above 2^32":  row("bad", 7, nil, int64(1), "k1", no, yes, nil, int64(1)<<32+1),
+		"revision 0":        row("bad", 0, nil, int64(1), "k1", no, yes, nil),
+		"negative revision": row("bad", -1, nil, int64(1), "k1", no, yes, nil),
+		"lease 0":           row("bad", 7, int64(0), int64(1), "k1", no, yes, nil),
+		"lease too long":    row("bad", 7, int64(9223372037), int64(1), "k1", no, yes, nil),
+		"generation 0":      row("bad", 7, nil, int64(0), "k1", no, yes, nil),
+		"generation 2^32":   row("bad", 7, nil, int64(1)<<32, "k1", no, yes, nil),
+		"no real key":       row("bad", 7, nil, int64(1), nil, no, yes, nil),
+		"empty real key":    row("bad", 7, nil, int64(1), "", no, yes, nil),
+		"no permission":     row("bad", 7, nil, int64(1), "k1", nil, yes, nil),
+		"no read flag":      row("bad", 7, nil, int64(1), "k1", no, nil, nil),
+		"write flag of 2":   row("bad", 7, nil, int64(1), "k1", int64(2), yes, nil),
+		"read flag of -1":   row("bad", 7, nil, int64(1), "k1", no, int64(-1), nil),
 	} {
 		// The bad row is the second of three of its key set, between two
 		// other key sets.
@@ -216,13 +214,13 @@ func TestOutOfRangeRowsAreLeftOut(t *testing.T) {
 	}
 	// The limits themselves are accepted, and the deadline is an instant
 	// in UTC with microseconds.
-	fake = &fakeDB{rows: [][]driver.Value{row("ok", 1, int64(9223372036), int64(4294967295), "k", yes, yes, expiry.UnixMicro()+7, int64(1)<<32)}}
+	fake = &fakeDB{rows: [][]driver.Value{row("ok", 1, int64(9223372036), int64(4294967295), "k", yes, yes, expiry.UnixMicro()+7)}}
 	states, err := newKeyStore(t, sql.OpenDB(fake)).Load(context.Background(), []string{"ok"})
 	if err != nil || len(states) != 1 || states[0].Lease != 9223372036*time.Second {
 		t.Fatalf("%+v, %v", states, err)
 	}
 	v := states[0].Versions[0]
-	if v.Version != 4294967295 || v.MaxEncryptions != 1<<32 || !v.CanEncrypt || !v.CanDecrypt || v.KeyID != "k" ||
+	if v.Version != 4294967295 || !v.CanEncrypt || !v.CanDecrypt || v.KeyID != "k" ||
 		!v.ExpiresAt.Equal(expiry.Add(7*time.Microsecond)) || v.ExpiresAt.Location() != time.UTC {
 		t.Fatalf("%+v", v)
 	}
@@ -235,7 +233,7 @@ func TestDriverErrors(t *testing.T) {
 	for name, fake := range map[string]*fakeDB{
 		"query":    {err: cause},
 		"rows":     {rows: [][]driver.Value{good("a", 1)}, rowsErr: cause},
-		"bad type": {rows: [][]driver.Value{row("a", 7, nil, "not a number", "k1", int64(0), int64(1), nil, int64(10))}},
+		"bad type": {rows: [][]driver.Value{row("a", 7, nil, "not a number", "k1", int64(0), int64(1), nil)}},
 	} {
 		states, err := newKeyStore(t, sql.OpenDB(fake)).Load(context.Background(), []string{"a"})
 		if err == nil || states != nil || !strings.HasPrefix(err.Error(), "reseal/sqlite: load key sets: ") {
@@ -303,17 +301,5 @@ func TestSettingIsReadOnTheSameConnection(t *testing.T) {
 	}
 	if n := db.Stats().InUse; n != 0 {
 		t.Fatalf("%d connections were not returned to the pool", n)
-	}
-}
-
-// A current generation may declare no limit.
-func TestCurrentGenerationWithoutALimit(t *testing.T) {
-	fake := &fakeDB{rows: [][]driver.Value{row("x", 1, nil, int64(1), "k", int64(1), int64(1), expiry.UnixMicro(), nil)}}
-	states, err := newKeyStore(t, sql.OpenDB(fake)).Load(context.Background(), []string{"x"})
-	if err != nil || len(states) != 1 || len(states[0].Versions) != 1 {
-		t.Fatalf("%+v, %v", states, err)
-	}
-	if v := states[0].Versions[0]; v.MaxEncryptions != 0 || !v.CanEncrypt {
-		t.Errorf("%+v", v)
 	}
 }

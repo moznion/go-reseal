@@ -62,16 +62,15 @@ func referenceOpen(data []byte, keys map[uint32][32]byte) ([]byte, bool) {
 
 // FuzzDecoder feeds arbitrary bytes to every operation that takes a
 // ciphertext. No input may panic, return a partial plaintext, change the
-// input or consume budget without a successful seal.
+// input, or make Reencrypt resolve the sealing key before it authenticated.
 func FuzzDecoder(f *testing.F) {
 	ctx := context.Background()
 	clock := newClock()
 	keys := keysOf(map[string]byte{"k1": 0, "k2": 2})
-	budget := budgetOf(map[string]int{"k1": 1 << 40, "k2": 1 << 40})
 	// Generation 1 has the key of the specification's test vector, 32 zero
 	// bytes. Nothing new is sealed under that key, so the vector is the
 	// seed of generation 1.
-	e := mustEngine(f, clock, keys, budget, ro("pii", "k1", 1), rw("pii", "k2", 2))
+	e := mustEngine(f, clock, keys, ro("pii", "k1", 1), rw("pii", "k2", 2))
 
 	seeds := [][]byte{unhex(f, specCiphertextHex)}
 	for _, pt := range [][]byte{nil, []byte("a"), bytes.Repeat([]byte{0xFF}, 100)} {
@@ -107,7 +106,6 @@ func FuzzDecoder(f *testing.F) {
 
 	f.Fuzz(func(t *testing.T, data []byte) {
 		in := bytes.Clone(data)
-		calls := budget.Calls()
 
 		pt, err := e.Decrypt(ctx, emailScope, data)
 		var class error
@@ -129,6 +127,7 @@ func FuzzDecoder(f *testing.F) {
 		}
 
 		generation, perr := reseal.ParseHeader(data)
+		calls := keys.TotalCalls()
 		need, nerr := e.NeedsRotation(ctx, emailScope, data)
 		switch {
 		case perr != nil:
@@ -144,8 +143,8 @@ func FuzzDecoder(f *testing.F) {
 				t.Fatalf("NeedsRotation = %v, %v for unknown generation", need, nerr)
 			}
 		}
-		if budget.Calls() != calls {
-			t.Fatal("reading consumed budget")
+		if keys.TotalCalls() != calls {
+			t.Fatal("NeedsRotation resolved a key")
 		}
 
 		out, rerr := e.Reencrypt(ctx, emailScope, data)
@@ -153,12 +152,12 @@ func FuzzDecoder(f *testing.F) {
 			if rerr == nil || out != nil || classOf(t, rerr) != class {
 				t.Fatalf("Reencrypt: %v, Decrypt: %v", rerr, err)
 			}
-			if budget.Calls() != calls {
-				t.Fatal("rejected input consumed budget")
+			if keys.TotalCalls() > calls+1 {
+				t.Fatal("Reencrypt resolved a second key for a value it refused")
 			}
 		} else {
 			noErr(t, rerr)
-			if budget.Calls() != calls+1 || generationOf(out) != 2 {
+			if keys.TotalCalls() != calls+2 || generationOf(out) != 2 {
 				t.Fatal("Reencrypt must seal once with the current generation")
 			}
 			back, err := e.Decrypt(ctx, emailScope, out)
@@ -177,8 +176,7 @@ func FuzzDecoder(f *testing.F) {
 func FuzzRoundTrip(f *testing.F) {
 	ctx := context.Background()
 	keys := keysOf(map[string]byte{"k1": 1})
-	budget := budgetOf(map[string]int{"k1": 1 << 40})
-	e := mustEngine(f, newClock(), keys, budget, rw("pii", "k1", 1))
+	e := mustEngine(f, newClock(), keys, rw("pii", "k1", 1))
 	f.Add("account.email.v1", []byte("alice"))
 	f.Add("", []byte{})
 	f.Add("\xff", []byte{0})

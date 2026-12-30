@@ -9,9 +9,9 @@
 // # Usage
 //
 // Build an [Engine] with [NewStatic] from a key ledger ([KeyMetadata]), a
-// [KeyProvider] and a usage budget callback. Bind a [Scope] with [Engine.For]
-// and call [Cipher.Encrypt] and [Cipher.Decrypt]. The Scope-taking methods of
-// Engine run exactly the same code as the bound [Cipher].
+// [KeyProvider]. Bind a [Scope] with [Engine.For] and call [Cipher.Encrypt]
+// and [Cipher.Decrypt]. The Scope-taking methods of Engine run exactly the
+// same code as the bound [Cipher].
 //
 // # Stored format v1
 //
@@ -38,18 +38,8 @@
 // A plaintext is at most 1 MiB; a v1 ciphertext is 45 bytes longer.
 // Empty plaintexts are valid and decrypt to an empty, non-nil slice.
 //
-// # Usage limit
-//
 // The 192-bit nonces need no limit on the number of values under one real
-// key. A ledger may declare one all the same, of at most 2^32, in
-// KeyMetadata.MaxEncryptions: it is the total over every process, alias and
-// generation that uses the key. A generation without a limit takes no usage slot.
-//
-// The Engine does not count. For a generation that declares a limit it calls
-// StaticConfig.Consume once, immediately before every seal, with the real key
-// ID and the limit ([UsageRequest]). Whoever supplies Consume guarantees that the total number of granted slots stays within the declared
-// limit, including across restarts and replicas. The package ships no
-// implementation of Consume.
+// key, and the package does not count them.
 //
 // # FIPS 140-only mode
 //

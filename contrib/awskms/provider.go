@@ -45,13 +45,12 @@
 // no key, and its period is Config.UseWithin, 10 seconds by default: it
 // refuses an answer that took longer in the same way.
 //
-// An encryption waits for its usage slot between resolving the key and
-// sealing. The Provider implements reseal.RevocableKeyProvider, so an
-// Engine asks it immediately before the seal whether the period of the key
-// has ended, and starts over with a new request to KMS when it has. The
-// time between that question and the seal, and the caller's write of the
-// value, are not bounded. This holds without a cache too: an encryption
-// that waited longer than Config.UseWithin asks KMS again before it seals.
+// The Provider implements reseal.RevocableKeyProvider, so an Engine asks it
+// immediately before the seal whether the period of the key has ended, and
+// starts over with a new request to KMS when it has. The time between that
+// question and the seal, and the caller's write of the value, are not
+// bounded. This holds without a cache too, with Config.UseWithin as the
+// period.
 //
 // # Keys in memory
 //
@@ -181,8 +180,8 @@ type Config struct {
 	CacheDuration time.Duration
 	// UseWithin is, with the cache off, how long a key is used after the
 	// request to KMS for it began: an answer that takes longer fails the
-	// call, and an encryption that waits longer for its usage slot asks
-	// KMS again before it seals. Zero means DefaultUseWithin. With a
+	// call, and an encryption that takes longer to reach its seal asks
+	// KMS again. Zero means DefaultUseWithin. With a
 	// cache the cache period is that time, and UseWithin is not used.
 	UseWithin time.Duration
 	// MaxKeys is how many real keys the Provider keeps in memory at most.
@@ -340,8 +339,8 @@ var _ reseal.RevocableKeyProvider = (*Provider)(nil)
 // that reports whether the Provider would still use that key: the cache
 // period of the key has not ended, and neither Purge nor Forget ran since
 // the key was requested. An Engine asks it immediately before it seals a
-// value, so that an encryption that waited for its usage slot beyond the
-// period is not sealed with the key from before the wait.
+// value, so that an encryption that was held up beyond the period is not
+// sealed with the key from before.
 //
 // Without a cache the period is Config.UseWithin, counted from the request
 // to KMS.
