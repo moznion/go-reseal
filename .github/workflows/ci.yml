@@ -371,10 +371,13 @@ jobs:
   model:
     name: Quint model
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # The models are checked in three jobs that run side by side. Each takes
+    # half of its time limit or less on an ordinary run, so a slow runner
+    # does not end it.
+    timeout-minutes: 30
     env:
-      # The one place that names the Quint version: the command and the
-      # cache key below are both built from it.
+      # The one place of this job that names the Quint version: the command
+      # and the cache key below are both built from it.
       QUINT_VERSION: "0.35.1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -496,6 +499,30 @@ jobs:
           MAX_STEPS: "15"
         run: |
           spec/expect-violation.sh budgetWithoutBinding limitsAgree 'misuse: true'
+
+  model-joined:
+    name: Quint model (joined)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # The one place of this job that names the Quint version: the command
+      # and the cache key below are both built from it.
+      QUINT_VERSION: "0.35.1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      # Quint downloads its evaluator and Apalache from GitHub releases into
+      # ~/.quint on first use; the unauthenticated download is rate limited.
+      # Both are fixed by the Quint version, so it is the cache key.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.quint
+          key: quint-${{ env.QUINT_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+      # The steps below and spec/expect-violation.sh run Quint as $QUINT.
+      - name: Set the Quint command
+        run: echo "QUINT=npx --yes @informalsystems/quint@${QUINT_VERSION}" >> "$GITHUB_ENV"
       # spec/managed.qnt joins the Engine and the UsageBudget for two
       # processes and two real keys. TLC explores every reachable state of
       # the small size; the simulation covers a larger one.
@@ -531,6 +558,30 @@ jobs:
           spec/expect-violation.sh managedMixedKeepsSlot sealsHaveSlots 'sealedWithOtherSlot = TRUE'
           spec/expect-violation.sh managedLostUpdate withinRecord 'managed_allocated = '
           spec/expect-violation.sh managedMVP neverSealsWithTheSecondKey 'sealedSecond = TRUE'
+
+  model-joined-extended:
+    name: Quint model (joined, extended)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # The one place of this job that names the Quint version: the command
+      # and the cache key below are both built from it.
+      QUINT_VERSION: "0.35.1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      # Quint downloads its evaluator and Apalache from GitHub releases into
+      # ~/.quint on first use; the unauthenticated download is rate limited.
+      # Both are fixed by the Quint version, so it is the cache key.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.quint
+          key: quint-${{ env.QUINT_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+      # The steps below and spec/expect-violation.sh run Quint as $QUINT.
+      - name: Set the Quint command
+        run: echo "QUINT=npx --yes @informalsystems/quint@${QUINT_VERSION}" >> "$GITHUB_ENV"
       # The same model with what the environment may do beyond that, one
       # assumption at a time: two key sets that share the real keys, real
       # keys with a period that can be withdrawn, a wall clock that is set
