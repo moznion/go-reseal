@@ -6,8 +6,8 @@ name: Fuzz
 # fuzz-cache format), so each run resumes from everything earlier runs found.
 #
 # A crasher fails the job, is uploaded as an artifact and is reported as an
-# issue. Commit the crashing input under testdata/fuzz/<target>/: that file is
-# the regression test.
+# issue. Commit the crashing input under testdata/fuzz/<target>/ beside the
+# package of the target: that file is the regression test.
 on:
   schedule:
     - cron: "17 18 * * *" # daily, 03:17 JST
@@ -40,9 +40,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [FuzzDecoder, FuzzRoundTrip]
+        # dir is the directory of the package that holds the target.
+        include:
+          - { target: FuzzDecoder, dir: . }
+          - { target: FuzzRoundTrip, dir: . }
+          - { target: FuzzEngineStates, dir: managed }
+          - { target: FuzzBudgetStates, dir: managed }
+          - { target: FuzzProviderStates, dir: contrib/awskms }
     env:
       TARGET: ${{ matrix.target }}
+      DIR: ${{ matrix.dir }}
       FUZZTIME: ${{ inputs.fuzztime || '10m' }}
       # An explicit cache dir (not $GOCACHE/fuzz) so exactly the corpus is
       # persisted. Not a dot-directory: upload-artifact skips hidden files.
@@ -68,6 +75,7 @@ jobs:
       # The log is kept for the failure report below.
       - name: Fuzz
         id: fuzz
+        working-directory: ${{ matrix.dir }}
         run: |
           set -o pipefail
           go test -run '^$' -fuzz="^$TARGET\$" -fuzztime="$FUZZTIME" \
@@ -94,7 +102,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fuzz-crashers-${{ matrix.target }}
-          path: testdata/fuzz/${{ matrix.target }}/
+          path: ${{ matrix.dir }}/testdata/fuzz/${{ matrix.target }}/
           if-no-files-found: ignore
 
       # Report only failures of the fuzzer itself (not of setup or uploads),
@@ -113,8 +121,8 @@ jobs:
             echo "Run: $RUN_URL"
             echo "Artifact: \`fuzz-crashers-$TARGET\`"
             echo
-            echo "Failing inputs (commit them under \`testdata/fuzz/$TARGET/\` to pin the regression):"
-            git ls-files --others --exclude-standard "testdata/fuzz/$TARGET" | while read -r f; do
+            echo "Failing inputs (commit them under \`$DIR/testdata/fuzz/$TARGET/\` to pin the regression):"
+            git ls-files --others --exclude-standard "$DIR/testdata/fuzz/$TARGET" | while read -r f; do
               echo
               echo "\`$f\`"
               echo '```'

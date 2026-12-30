@@ -287,14 +287,26 @@ jobs:
         run: go test -run '^$' -fuzz '^FuzzDecoder$' -fuzztime 30s .
       - name: Round-trip fuzz (30s)
         run: go test -run '^$' -fuzz '^FuzzRoundTrip$' -fuzztime 30s .
-      # A crasher is written to testdata/fuzz/<target>/ inside the runner.
-      # Commit the uploaded file to pin the regression.
+      # The state fuzz targets read their input as a list of steps and
+      # check after each what must hold in every state.
+      - name: Engine state fuzz (30s)
+        run: go test -run '^$' -fuzz '^FuzzEngineStates$' -fuzztime 30s ./managed
+      - name: Usage budget state fuzz (30s)
+        run: go test -run '^$' -fuzz '^FuzzBudgetStates$' -fuzztime 30s ./managed
+      - name: KMS provider state fuzz (30s)
+        working-directory: contrib/awskms
+        run: go test -run '^$' -fuzz '^FuzzProviderStates$' -fuzztime 30s .
+      # A crasher is written to testdata/fuzz/<target>/ beside its package
+      # inside the runner. Commit the uploaded file to pin the regression.
       - name: Upload any crashing inputs
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fuzz-crashers
-          path: testdata/fuzz/
+          path: |
+            testdata/fuzz/
+            managed/testdata/fuzz/
+            contrib/awskms/testdata/fuzz/
           if-no-files-found: ignore
 
   model:

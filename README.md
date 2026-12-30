@@ -820,7 +820,20 @@ npx @informalsystems/quint run spec/seal.qnt --main=sealMVP --invariant=safety
 mise exec -- npx @informalsystems/quint verify spec/seal.qnt --main=sealMVP --invariant=safety --max-steps=20
 ```
 
-CI fuzzes both targets for 30 seconds per run. `.github/workflows/fuzz.yml`
+Three further targets read their input as a list of steps and check after
+every step what must hold in all states. `FuzzEngineStates` in `managed`
+drives an Engine with two key sets that share their real keys through
+Revisions, refreshes with stale, partial, failing, slow and contradicting
+answers, time, restarts and used-up slots; it checks among others that a
+value is sealed only with the current generation of the applied Revision,
+within its lease and its deadline and with a slot. `FuzzBudgetStates`
+drives a UsageBudget through failing requests, lost answers and restarts,
+and checks that no more slots are handed out than the allocator recorded.
+`FuzzProviderStates` in `contrib/awskms` drives a Provider through
+requests, time, `Purge`, `Forget`, a failing KMS and withdrawn keys, and
+checks that no key is answered or usable after its cache period.
+
+CI fuzzes every target for 30 seconds per run. `.github/workflows/fuzz.yml`
 fuzzes them daily for 10 minutes each, keeps the corpus on the `fuzz-corpus`
 branch, and opens an issue labelled `fuzz-failure` when a target fails.
 
