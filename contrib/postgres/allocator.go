@@ -57,7 +57,7 @@
 // Either way the Allocator and the KeyStore use a table only when it is a
 // permanent one: a temporary table that the name resolves to, or an
 // unlogged table, which a crash empties, is answered like a table without
-// rows.
+// rows. The WrappedKeyStore fails with [ErrNotPermanent] for such a table.
 //
 // # Notifications
 //
