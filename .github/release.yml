@@ -1,0 +1,16 @@
+# The categories of the notes GitHub generates for a release, which tagpr
+# also writes to CHANGELOG.md.
+changelog:
+  exclude:
+    labels:
+      - tagpr
+  categories:
+    - title: Changes
+      labels:
+        - "*"
+      exclude:
+        labels:
+          - dependencies
+    - title: Dependency updates
+      labels:
+        - dependencies

@@ -59,7 +59,18 @@ release that receives security fixes, at its latest patch release.
 
 A release is published by the `Release` workflow from a tag on `main`:
 `v1.2.3` for the root module, `contrib/awskms/v1.2.3` for the module in
-`contrib/awskms`. It holds
+`contrib/awskms`.
+
+The root module is released with [tagpr](https://github.com/Songmu/tagpr).
+The `tagpr` workflow keeps a pull request open that proposes the next
+version and updates `CHANGELOG.md`. A maintainer merges it to release; the
+merged commit is then tagged and published. The next version is a patch
+release, unless the pull request has the label `tagpr:minor` or
+`tagpr:major`. A pull request with the label `minor` or `major` that is
+merged before the release adds the corresponding one. A maintainer tags the
+modules under `contrib` by hand.
+
+A release holds
 
 - the source of the module (`.tar.gz`),
 - its SBOM in CycloneDX format (`.cdx.json`), which lists the modules it
@@ -86,7 +97,7 @@ such a directive cannot be required by another one, so the modules are
 released together at one version, from a commit on `main` that
 `.github/scripts/pin-modules.sh` prepared: it requires the modules of the
 repository at that version and has no `replace` directive for them. The
-core is tagged first, since the other modules download it. The `Release`
+root module is tagged first, since the other modules download it. The `Release`
 workflow refuses a tag on any other kind of commit.
 
 The `Supply chain` workflow rehearses this for every change without

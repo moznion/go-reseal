@@ -7,17 +7,26 @@ name: Release
 # says which commit and which run produced them (SLSA provenance).
 #
 #   gh attestation verify <file> --repo moznion/go-reseal
+#
+# The tag of the root module comes from the tagpr workflow, which calls this
+# one; a tag that is pushed by hand starts it directly.
 on:
   push:
     tags:
       - "v*"
       - "contrib/**/v*"
+  workflow_call:
+    inputs:
+      tag:
+        description: The tag to release. It must point to the commit of the calling run.
+        type: string
+        required: true
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
@@ -31,10 +40,11 @@ jobs:
       attestations: write
     env:
       # A tag name is not put into a script as text.
-      TAG: ${{ github.ref_name }}
+      TAG: ${{ inputs.tag || github.ref_name }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -42,6 +52,11 @@ jobs:
           go-version: stable
           check-latest: true
           cache: false
+
+      # The attestation names the commit of the run, so the tag must point to
+      # it.
+      - name: The tag points to the commit of the run
+        run: test "$(git rev-parse HEAD)" = "$(git rev-parse "$GITHUB_SHA^{commit}")"
 
       # A module with a replace directive, or whose path does not carry the
       # major version of the tag, cannot be required by another module at

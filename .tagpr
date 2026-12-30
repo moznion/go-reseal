@@ -1,0 +1,9 @@
+# tagpr proposes and tags the releases of the root module. The modules under
+# contrib are tagged by hand; see "Releases" in SECURITY.md.
+[tagpr]
+	releaseBranch = main
+	# The version of a Go module is its tag; no file holds it.
+	versionFile = -
+	vPrefix = true
+	# The Release workflow creates the GitHub release with its assets.
+	release = false
