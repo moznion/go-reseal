@@ -34,7 +34,7 @@ and the modules under `contrib`. Examples of what counts:
 - a stored value that decrypts under another key set, scope or generation
   than the one it was encrypted for,
 - a value encrypted with a real key at or after its deadline,
-- key material or plaintext in an error, a log or a notification,
+- key material or plaintext in an error or a log,
 - a statement that the documented schemas should refuse but accept.
 
 Out of scope are properties the design states as accepted, among them:

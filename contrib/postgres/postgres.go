@@ -3,9 +3,6 @@
 // database dependencies.
 //
 // The package uses database/sql only and works with any PostgreSQL driver.
-// The optional notifier, which needs a connection of
-// github.com/jackc/pgx/v5, is the separate module pgxnotifier; this module
-// does not require pgx.
 //
 // # One set of tables for all processes
 //
@@ -29,16 +26,6 @@
 // temporary table that the name resolves to, or an unlogged table, which a
 // crash empties, is answered like a table without rows. The WrappedKeyStore
 // fails with [ErrNotPermanent] for such a table.
-//
-// # Notifications
-//
-// The trigger of [NotifySchema] announces every committed change of the key
-// sets on the channel [NotifyChannel], without a payload. A
-// managed.KeyNotifier that listens there makes a managed.Engine read the
-// key sets soon after a change instead of at its next poll. The module
-// pgxnotifier provides one for pgx/v5; with another driver, implement
-// managed.KeyNotifier on that driver's listener. Notifications only bring
-// the next read forward; an Engine without them polls as usual.
 //
 // # Key set store
 //

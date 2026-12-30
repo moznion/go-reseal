@@ -237,28 +237,6 @@ that state, with the generations and permissions of that time.
   `Refresh`. `Close` stops the polling, ends a load in flight and makes
   every later operation fail with `managed.ErrClosed`; a call that is
   waiting for a key fails the same way when its wait ends.
-- With a `Notifier` (a `managed.KeyNotifier`, for example on PostgreSQL
-  `LISTEN`) the polling also refreshes 50 to 100 ms after a notification, so
-  a switch does not wait for the next poll. Notifications bring a refresh
-  forward at most once per second: on PostgreSQL every role of the database
-  may send on the channel, and a stream of notifications must not become a
-  stream of loads. A notification never puts a
-  poll off: the refresh starts when the planned poll was due at the latest.
-  While the store fails, notifications do not bring the next refresh
-  forward: it starts when the back-off ends, or earlier when a `Refresh`
-  of the program succeeded meanwhile and a lease would otherwise end
-  first. A notification only makes the
-  Engine ask the store: it applies no state and extends no lease, and when
-  notifications are lost or stop, polling and the leases work as without
-  them. A `Notifier` requires a `PollInterval`.
-  The separate module
-  `github.com/moznion/go-reseal/contrib/postgres/pgxnotifier` provides one: run
-  `postgres.NotifySchema` once after `postgres.KeySetSchema`, and pass
-  `pgxnotifier.New(pgxnotifier.Config{Connect: ...})` with a function that
-  opens a `*pgx.Conn` to the primary. It uses one connection per Engine,
-  and the notifications carry no payload. Only `pgxnotifier` requires
-  pgx/v5; `contrib/postgres` itself works with any driver, and with another one a `managed.KeyNotifier` can listen on
-  `postgres.NotifyChannel`.
 - A switch reaches a process with its next successful `Refresh`. Until
   then it keeps sealing with the previous generation, for at most the rest
   of its lease. A revocation that must take effect at once needs a block
@@ -266,10 +244,16 @@ that state, with the generations and permissions of that time.
 - Encrypting and decrypting never call the store. The stored format is the
   one of the core: values written by either Engine are read by the other.
 
-`Load` must return a current, consistent read of the place where the state
-is maintained, not a cache or a lagging replica. `managed` itself ships no
-store. The module `github.com/moznion/go-reseal/contrib/postgres` provides
-one on PostgreSQL:
+`managed` itself ships no store. The module
+`github.com/moznion/go-reseal/contrib/postgres` provides one on PostgreSQL
+and works with any `database/sql` driver. For another database or service,
+implement `managed.KeyMetadataStore`, one method: `Load` returns the state
+of the named key sets from one consistent read of the place where it is
+maintained, not from a cache or a lagging replica, and leaves out a key set
+that does not exist. The place has to increase the `Revision` with every
+change of a key set, never lower it, and never give a generation another
+real key; the Engine refuses an answer that breaks this. The store on
+PostgreSQL:
 
 ```go
 store, err := postgres.NewKeyStore(db) // connected to the primary
@@ -295,7 +279,7 @@ one statement per `Load`.
   settings.
 - Name the schema of the tables with the option `postgres.InSchema`
   (`postgres.NewKeyStore(db, postgres.InSchema("reseal"))`, likewise for
-  the other stores of the module): the statements then do not depend on the
+  the store of wrapped keys): the statements then do not depend on the
   `search_path`, and no temporary table stands in for a table. Without the
   option, pin one schema as the `search_path` in the connection settings so
   that it also holds after a reconnect.
@@ -308,61 +292,6 @@ one statement per `Load`.
   starts after the restore has seen nothing: pass the lowest revision it
   may accept as `EngineConfig.MinRevisions`, from a place the restore does
   not set back, and `NewEngine` refuses an older state.
-
-The module `github.com/moznion/go-reseal/contrib/mysql` provides the same
-store on MySQL:
-
-```go
-store, err := mysql.NewKeyStore(db) // a pool used for nothing else, connected to the source server
-```
-
-Run the statements of `mysql.KeySetSchema` in order, once. The tables, the
-triggers and the administrator's procedure are those of the PostgreSQL
-store, with these differences:
-
-- Key set names and key IDs are stored as bytes and limited to 255 bytes.
-  `expires_at` is a `DATETIME(6)` in UTC.
-- Name the database of the tables with the option `mysql.InDatabase`, or
-  name the default database in the DSN so that it also holds after a
-  reconnect. A temporary table of a session is found before the permanent
-  table either way: each call asks the server what the name resolves to and
-  fails with `ErrUnusableTable` unless that is a permanent InnoDB table.
-- The store refuses a server that reports `read_only`, `super_read_only` or
-  `innodb_read_only`. Run every replica with `read_only` on: a writable
-  replica cannot be told from the source.
-- The store reads in a read-only `READ COMMITTED` transaction of its own,
-  so that it neither reuses the snapshot of a transaction left open on the
-  connection nor runs at an isolation level set for the next transaction.
-  It refuses a connection without autocommit and a connection with the
-  isolation level `READ UNCOMMITTED`.
-- `TRUNCATE` fires no trigger. Give the administrator's account no `DROP`
-  privilege on either table; the foreign key protects
-  `encryption_key_sets` only while `foreign_key_checks` is on.
-
-For the processes of one host, the module
-`github.com/moznion/go-reseal/contrib/sqlite` provides a store on a SQLite
-file:
-
-```go
-store, err := sqlite.NewKeyStore(db) // a pool used for nothing else
-```
-
-Run the statements of `sqlite.KeySetSchema` in order, once, in a file that
-is not a database of the application. The rules are those of the PostgreSQL
-store, with these differences:
-
-- `expires_at` is an integer: microseconds since 1970-01-01 00:00:00 UTC.
-- The triggers do not depend on `foreign_keys` or `recursive_triggers` of
-  the administrator's connection. A key set is inserted once, and a
-  statement with `OR REPLACE` that would give a generation another real key,
-  or delete the current generation, is refused.
-- The store refuses a connection with `PRAGMA read_uncommitted` on, whether
-  or not the connection uses a shared cache. In shared-cache mode it would
-  read a switch that another connection of the process has not committed.
-  `Load` reads the setting with a `PRAGMA` statement on the connection that
-  then reads the key sets.
-- Open the file with SQLite's file locking, not with `nolock=1`. When
-  several hosts use the same key set, keep it in a shared database instead.
 
 ## Real keys wrapped by AWS KMS
 
@@ -481,9 +410,8 @@ decision, err := policy.Evaluate(activatedAt, time.Now(), 4)
 
 When a key management service wraps the real keys, as with
 `contrib/awskms`, the wrapped keys must be stored somewhere. Where is the
-user's choice. `contrib/postgres`, `contrib/mysql` and `contrib/sqlite`
-each provide one ready place, a `WrappedKeyStore` on the table of
-`WrappedKeySchema`:
+user's choice. `contrib/postgres` provides one ready place, a
+`WrappedKeyStore` on the table of `WrappedKeySchema`:
 
 ```go
 store, err := postgres.NewWrappedKeyStore(db)
@@ -506,12 +434,10 @@ wrapped, err = store.Load(ctx, "pii-key-001")            // every process: the n
   so it may live in the same database as the data and be read from a
   replica.
 - `Add` and `Replace` run in a transaction of their own and report success
-  only after its commit, whatever the autocommit setting of the connection.
-  `Load` returns committed wrapped keys only: the stores for SQLite and
-  MySQL refuse a connection that reads uncommitted rows
-  (`PRAGMA read_uncommitted`, `READ UNCOMMITTED`). A provider that cached a
-  real key whose wrapped key was then rolled back would write values that
-  nothing can read later.
+  only after its commit, and `Load` returns committed wrapped keys only. A
+  provider that cached a real key whose wrapped key was then rolled back
+  would write values that nothing can read later. A store of your own has
+  to keep both rules.
 - Back the table up before the first value is encrypted with a new real
   key, and keep the backups as long as the data. A database that is
   restored to a state from before an `Add` no longer has that wrapped key,
