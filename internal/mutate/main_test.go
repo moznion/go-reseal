@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Every mutation of the list still applies: its text is in its file
@@ -48,7 +49,8 @@ func TestMutationsApply(t *testing.T) {
 }
 
 // The command tells a killed mutation from one that survives, one that
-// does not apply and one that does not compile, and restores the file.
+// does not apply, one that does not compile and one on which go test fails
+// without a failing test, and restores the file.
 func TestTry(t *testing.T) {
 	dir := t.TempDir()
 	write := func(name, content string) {
@@ -57,24 +59,101 @@ func TestTry(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	const source = "package m\n\nfunc Limit() int { return 3 }\n\nfunc Unused() int { return 7 }\n"
+	const source = "package m\n\nfunc Limit() int { return 3 }\n\nfunc Unused() int { return 7 }\n\n" +
+		"func Wait() bool { return false }\n\nfunc Ready() bool { return true }\n\nfunc Fine() bool { return true }\n"
 	write("go.mod", "module example.test/m\n\ngo 1.25\n")
 	write("m.go", source)
-	write("m_test.go", "package m\n\nimport \"testing\"\n\nfunc TestLimit(t *testing.T) {\n\tif Limit() != 3 {\n\t\tt.Fatal(Limit())\n\t}\n}\n")
+	write("m_test.go", `package m
+
+import (
+	"os"
+	"testing"
+)
+
+func TestMain(m *testing.M) {
+	if !Ready() {
+		os.Exit(1)
+	}
+	os.Exit(m.Run())
+}
+
+func TestLimit(t *testing.T) {
+	if Limit() != 3 {
+		t.Fatal(Limit())
+	}
+}
+
+func TestWait(t *testing.T) {
+	if Wait() {
+		select {}
+	}
+}
+
+func TestFine(t *testing.T) {
+	if !Fine() {
+		panic("not fine")
+	}
+}
+`)
 	file := filepath.Join(dir, "m.go")
-	for want, m := range map[string]mutation{
+	for name, m := range map[string]mutation{
 		killed:   {Old: "return 3", New: "return 4"},
 		survived: {Old: "return 7", New: "return 8"},
 		stale:    {Old: "return 9", New: "return 1"},
 		broken:   {Old: "return 3", New: "return x"},
+		// The test binary ends before it runs a test.
+		unproven: {Old: "Ready() bool { return true }", New: "Ready() bool { return false }"},
+		// A test that ends its binary failed, although it reports nothing.
+		killed + " by a panic":        {Old: "Fine() bool { return true }", New: "Fine() bool { return false }"},
+		killed + " at the time limit": {Old: "return false", New: "return true"},
+		// The selector takes the test that would notice out of the run.
+		survived + " with a selector": {Old: "return 3", New: "return 4", Run: "TestFine"},
+		killed + " with a selector":   {Old: "return 3", New: "return 4", Run: "Limit"},
 	} {
-		m.Name, m.Module, m.File = want, dir, file
-		got, _, err := try(t.Context(), m, 2*60*1e9)
+		m.Name, m.Module, m.File = name, dir, file
+		want := ""
+		for _, outcome := range []string{killed, survived, stale, broken, unproven} {
+			if strings.HasPrefix(name, outcome) {
+				want = outcome
+			}
+		}
+		timeout := time.Minute
+		if strings.HasSuffix(name, "time limit") {
+			timeout = 2 * time.Second
+		}
+		got, detail, err := newRunner(timeout).try(t.Context(), m)
 		if err != nil || got != want {
-			t.Errorf("%s: got %q, %v", want, got, err)
+			t.Errorf("%s: got %q, %v\n%s", name, got, err, detail)
 		}
 		if after, err := os.ReadFile(file); err != nil || string(after) != source {
-			t.Errorf("%s: the file was not restored: %v", want, err)
+			t.Errorf("%s: the file was not restored: %v", name, err)
 		}
+	}
+
+	// A selector that go test refuses, or that selects no test, makes go
+	// test fail or pass whatever the source is: neither is a kill or a
+	// survival, and the file is not touched.
+	for name, selector := range map[string]string{"invalid": "[", "empty": "TestNoSuchTest"} {
+		m := mutation{Name: name, Module: dir, File: file, Old: "return 7", New: "return 8", Run: selector}
+		got, _, err := newRunner(time.Minute).try(t.Context(), m)
+		if err == nil {
+			t.Errorf("the %s selector: got %q, want an error", name, got)
+		}
+		if after, rerr := os.ReadFile(file); rerr != nil || string(after) != source {
+			t.Errorf("the %s selector: the file was changed: %v", name, rerr)
+		}
+	}
+
+	// A list with such a mutation fails as a whole.
+	list := filepath.Join(dir, "list.json")
+	raw, err := json.Marshal([]mutation{{Name: "invalid", Module: dir, File: file, Old: "return 7", New: "return 8", Run: "["}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(list, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if failed, err := run(t.Context(), list, "", time.Minute); err == nil {
+		t.Errorf("a list with an invalid selector: %d not killed and no error", failed)
 	}
 }

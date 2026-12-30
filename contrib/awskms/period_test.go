@@ -213,20 +213,70 @@ func TestExpiredKeyLeavesTheMemory(t *testing.T) {
 	if n, entries := x.p.ResidentKeys(), x.p.Entries(); n != 1 || entries != 1 {
 		t.Fatalf("after the first sweep: %d keys, %d entries, want 1 and 1", n, entries)
 	}
-	// The key that is left has the sweep scheduled again.
-	if len(sweeps) != 2 {
-		t.Fatalf("%d sweeps scheduled, want 2", len(sweeps))
+	// The key that is left has a sweep at the end of its own period, of
+	// which half is over.
+	if len(sweeps) != 2 || delays[1] != 30*time.Second {
+		t.Fatalf("scheduled sweeps: %v, want a second one after 30s", delays)
 	}
 	x.clock.add(30 * time.Second)
-	if n := x.p.HeldKeys(); n != 0 {
-		t.Fatalf("HeldKeys counts %d keys after their period", n)
-	}
+	sweeps[1]()
+	// ResidentKeys, unlike HeldKeys, erases nothing itself.
 	if n, entries := x.p.ResidentKeys(), x.p.Entries(); n != 0 || entries != 0 {
 		t.Fatalf("after the periods: %d keys, %d entries", n, entries)
 	}
-	sweeps[1]()
+	if n := x.p.HeldKeys(); n != 0 {
+		t.Fatalf("HeldKeys counts %d keys after their period", n)
+	}
 	if len(sweeps) != 2 {
 		t.Fatal("a sweep is scheduled although no key is held")
+	}
+}
+
+// The period of a key begins with its request, so the sweep comes that much
+// earlier when KMS took its time; a key whose period ends before the
+// scheduled sweep gets a sweep of its own.
+func TestSweepCountsTheWaitForKMS(t *testing.T) {
+	x := newFixture(t, func(c *awskms.Config) { c.CacheDuration = time.Minute }, "k1", "k2")
+	var delays []time.Duration
+	var sweeps []func()
+	x.p.SetAfter(func(d time.Duration, f func()) { delays, sweeps = append(delays, d), append(sweeps, f) })
+	ctx := context.Background()
+	// k1 is asked for at 0s and answered at 40s; k2 is asked for and
+	// answered at 10s.
+	gate := make(chan struct{})
+	x.kms.entered, x.kms.release = make(chan struct{}), gate
+	first := make(chan error, 1)
+	go func() {
+		_, err := x.p.Resolve(ctx, "k1")
+		first <- err
+	}()
+	<-x.kms.entered
+	x.clock.add(10 * time.Second)
+	x.kms.set(func() { x.kms.entered, x.kms.release = nil, nil })
+	if _, err := x.p.Resolve(ctx, "k2"); err != nil {
+		t.Fatal(err)
+	}
+	if len(delays) != 1 || delays[0] != time.Minute {
+		t.Fatalf("scheduled sweeps: %v, want one after 1m", delays)
+	}
+	x.clock.add(30 * time.Second)
+	close(gate)
+	if err := <-first; err != nil {
+		t.Fatal(err)
+	}
+	// The period of k1 ends at 60s, before the sweep at 70s.
+	if len(delays) != 2 || delays[1] != 20*time.Second {
+		t.Fatalf("scheduled sweeps: %v, want a second one after 20s", delays)
+	}
+	x.clock.add(20 * time.Second)
+	sweeps[1]()
+	if n := x.p.ResidentKeys(); n != 1 {
+		t.Fatalf("at the end of the first period: %d keys in memory, want 1", n)
+	}
+	x.clock.add(10 * time.Second)
+	sweeps[0]()
+	if n, entries := x.p.ResidentKeys(), x.p.Entries(); n != 0 || entries != 0 {
+		t.Fatalf("after the periods: %d keys, %d entries", n, entries)
 	}
 }
 
