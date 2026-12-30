@@ -576,7 +576,10 @@ keys, err := awskms.NewProvider(awskms.Config{
 
 - KMS is called once per real key and cache period (`CacheDuration`, 5
   minutes by default), not once per value. Callers that need the same key
-  at the same time share one request.
+  at the same time share one request. With the cache off (a negative
+  `CacheDuration`) every call asks KMS, and a key is used within
+  `UseWithin` (10 seconds by default) of its request: an encryption that
+  waits longer for its usage slot asks KMS again before it seals.
 - A wrapped key is bound to its real key ID and to the KMS key: KMS refuses
   one that is presented for another real key ID. The binding is the
   encryption context `reseal:key_id`, which appears in CloudTrail; pairs of
