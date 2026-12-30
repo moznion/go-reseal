@@ -11,9 +11,13 @@ on:
 permissions:
   contents: read
 
+# Every push is processed. tagpr looks for a merged release pull
+# request at the commit of its run only, so a run that a later push replaced
+# while it was waiting would leave the release without a tag.
 concurrency:
   group: tagpr
   cancel-in-progress: false
+  queue: max
 
 jobs:
   tagpr:
