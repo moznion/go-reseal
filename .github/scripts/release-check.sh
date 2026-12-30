@@ -18,6 +18,8 @@ if [ "$#" -ne 1 ]; then
   exit 2
 fi
 tag=$1
+# shellcheck source=.github/scripts/semver.sh
+. "$(dirname "$0")/semver.sh"
 fail() {
   echo "::error::$1" >&2
   exit 1
@@ -28,12 +30,11 @@ case "$tag" in
   */v*) dir=${tag%/v*} version=v${tag##*/v} ;;
   *) fail "$tag names no module version" ;;
 esac
-semver='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
-if ! [[ $version =~ $semver ]]; then
+if ! semver_parse "$version"; then
   fail "$version is not a semantic version"
 fi
-major=${BASH_REMATCH[1]}
-prerelease=${BASH_REMATCH[4]:+true}
+major=$semver_major
+prerelease=$semver_prerelease
 
 cd "$(git rev-parse --show-toplevel)"
 # The directory as git knows it: no "..", no absolute path, no trailing

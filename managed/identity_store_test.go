@@ -21,6 +21,7 @@ type identities struct {
 	fail   error
 	panics bool
 	wait   bool // Claim waits for the end of its context
+	late   bool // Claim confirms, but only after the end of its context
 }
 
 func newIdentities() *identities {
@@ -30,7 +31,7 @@ func newIdentities() *identities {
 func (s *identities) Claim(ctx context.Context, keyID string, print [32]byte) error {
 	s.mu.Lock()
 	s.calls = append(s.calls, keyID)
-	fail, panics, wait := s.fail, s.panics, s.wait
+	fail, panics, wait, late := s.fail, s.panics, s.wait, s.late
 	s.mu.Unlock()
 	if panics {
 		panic("test-only panic")
@@ -41,6 +42,9 @@ func (s *identities) Claim(ctx context.Context, keyID string, print [32]byte) er
 	}
 	if fail != nil {
 		return fail
+	}
+	if late {
+		<-ctx.Done()
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -172,6 +176,9 @@ func TestAStoreThatDoesNotConfirm(t *testing.T) {
 		"conflict": func(s *identities) { s.fail = managed.ErrKeyIdentityConflict },
 		"panic":    func(s *identities) { s.panics = true },
 		"timeout":  func(s *identities) { s.wait = true },
+		// A store that does not end with its context and then confirms:
+		// the answer came after LoadTimeout and is not used.
+		"late": func(s *identities) { s.late = true },
 	} {
 		ids := newIdentities()
 		ids.set(broken)
@@ -194,7 +201,7 @@ func TestAStoreThatDoesNotConfirm(t *testing.T) {
 			t.Fatalf("%s: %d slots used", name, slots.Used("k1"))
 		}
 		// When the store answers again, the Engine seals.
-		ids.set(func(s *identities) { s.fail, s.panics, s.wait = nil, false, false })
+		ids.set(func(s *identities) { s.fail, s.panics, s.wait, s.late = nil, false, false, false })
 		mustEncrypt(t, e, email, "alice")
 	}
 }

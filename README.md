@@ -617,7 +617,10 @@ keys, err := awskms.NewProvider(awskms.Config{
   after it is not used. An encryption that waits for its usage slot beyond
   the period is not sealed with the key from before the wait: the Engine
   asks the Provider immediately before the seal and starts over with a new
-  request to KMS. A Provider without a cache has no period.
+  request to KMS. For a Provider without a cache the period is
+  `UseWithin`, 10 seconds by default: it refuses an answer of KMS that
+  took longer, and an encryption that waited longer asks KMS again before
+  it seals.
 - A key leaves the Provider's memory when its cache period ends, also when
   nobody asks for it again. `MaxKeys` limits how many keys are held,
   `Forget` erases the key of a retired real key, and `Purge` all of
@@ -861,6 +864,12 @@ different records. Use identifiers that never change; the resulting ID is
 at most 65535 bytes. The parts are authenticated, not stored: the reader
 supplies them again.
 
+A part may be empty when another one is not. `BoundTo` fails with
+`ErrInvalidScope` when every part is empty: an identifier that was never
+set would otherwise bind every such record of the purpose alike. It
+cannot tell any other wrong identifier from a right one, so check the
+identifiers of a record before they reach `BoundTo`.
+
 An older stored value of the same record still decrypts. To detect a
 roll-back, add a part that the storage cannot set back, such as a counter
 of the record that is kept elsewhere.
@@ -982,9 +991,11 @@ checks that no key is answered or usable after its cache period.
 bugs that each break one promise of the library, such as a limit that is
 not compared or a check that is skipped. `.github/workflows/mutation.yml`
 seeds them one at a time, for the core and for each `contrib` module with
-its database, and fails when the tests pass with a bug in place, when the
-text of a bug is no longer in the source, or when the changed source does
-not compile:
+its database. A bug counts as found when a test fails on it. The run
+fails when the tests pass with a bug in place, when the text of a bug is
+no longer in the source, when the changed source does not compile, when
+`go test` fails without a failing test, or when the tests a bug selects
+do not pass on the unchanged source:
 
 ```sh
 go run ./internal/mutate -module .

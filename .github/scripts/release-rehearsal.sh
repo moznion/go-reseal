@@ -4,7 +4,7 @@
 # is required the way a user requires it, at a version from a module proxy
 # and without a replace directive.
 #
-#   release-rehearsal.sh [work directory]
+#   release-rehearsal.sh [parent directory]
 #
 # The modules of this repository are developed with replace directives, so
 # the ordinary tests never see a module the way "go get" delivers it: with
@@ -19,21 +19,24 @@
 #   4. builds and vets each module, with its tests, from that zip alone,
 #      with the other modules taken from the proxy.
 #
-# Nothing is written outside the work directory, and the module cache of
-# the user is only read.
+# It works in a directory of its own that it creates below the parent
+# directory, or below the directory for temporary files without one, and
+# removes when it ends. Nothing else in the parent directory is read,
+# changed or removed, nothing is written outside the new directory, and
+# the module cache of the user is only read.
 set -euo pipefail
 
 version=v0.999.0
 root=github.com/moznion/go-reseal
 top=$(git rev-parse --show-toplevel)
 scripts=$top/.github/scripts
-work=${1:-$(mktemp -d)}
-mkdir -p "$work"
-work=$(cd "$work" && pwd)
+parent=${1:-${TMPDIR:-/tmp}}
+mkdir -p "$parent"
+# A new directory for every run: a module cache from an earlier run would
+# answer for the modules of the repository with what they held then.
+work=$(mktemp -d "$(cd "$parent" && pwd)/release-rehearsal.XXXXXX")
+trap 'rm -rf "$work"' EXIT
 tree=$work/tree proxy=$work/proxy stage=$work/stage modcache=$work/modcache
-# A module cache from an earlier run would answer for the modules of the
-# repository with what they held then.
-rm -rf "$tree" "$proxy" "$stage" "$modcache"
 mkdir -p "$tree" "$proxy" "$stage"
 
 # 1. The tracked files of HEAD, pinned.
@@ -43,7 +46,7 @@ cd "$tree"
 git init -q
 git add -A
 mkdir -p .github/scripts
-cp "$scripts/release-check.sh" .github/scripts/
+cp "$scripts/release-check.sh" "$scripts/semver.sh" .github/scripts/
 
 dirs=$(git ls-files 'go.mod' '*/go.mod' | xargs -n1 dirname | sort)
 

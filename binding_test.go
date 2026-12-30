@@ -18,6 +18,8 @@ func TestBoundToEncoding(t *testing.T) {
 	}
 	for name, call := range map[string]func() (reseal.Scope, error){
 		"no part":            func() (reseal.Scope, error) { return purpose.BoundTo() },
+		"an empty part":      func() (reseal.Scope, error) { return purpose.BoundTo("") },
+		"only empty parts":   func() (reseal.Scope, error) { return purpose.BoundTo("", "") },
 		"empty ID":           func() (reseal.Scope, error) { return reseal.Scope{KeyName: "pii"}.BoundTo("a") },
 		"invalid UTF-8 ID":   func() (reseal.Scope, error) { return reseal.Scope{ID: "\xff", KeyName: "pii"}.BoundTo("a") },
 		"invalid UTF-8 part": func() (reseal.Scope, error) { return purpose.BoundTo("a", "\xff") },

@@ -137,4 +137,4 @@ jobs:
       # without a replace directive, with the other modules of the
       # repository from a module proxy. Nothing is published.
       - name: Every module builds as a released module
-        run: .github/scripts/release-rehearsal.sh "$RUNNER_TEMP/rehearsal"
+        run: .github/scripts/release-rehearsal_test.sh
