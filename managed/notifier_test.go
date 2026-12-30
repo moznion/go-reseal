@@ -161,13 +161,25 @@ func TestNotificationsAreCoalesced(t *testing.T) {
 	if f.store.Calls() != 2 {
 		t.Fatalf("%d store calls for 100 notifications", f.store.Calls())
 	}
-	// A later notification is answered again.
+	// A notification right after that Refresh is answered again, but
+	// only a second after it: whoever sends notifications does not make
+	// the Engine load as fast as the store answers.
 	n.notify(t)
-	if d := timer.next(t); !isNotifyDelay(d) {
-		t.Fatalf("delay of %v", d)
+	if d := timer.next(t); d != time.Second {
+		t.Fatalf("delay of %v right after a notified refresh, want 1s", d)
 	}
 	timer.tick(t)
 	if f.store.Calls() != 3 {
+		t.Fatalf("%d store calls", f.store.Calls())
+	}
+	// After that second, the short delay applies again.
+	f.clock.Advance(time.Second)
+	n.notify(t)
+	if d := timer.next(t); !isNotifyDelay(d) {
+		t.Fatalf("delay of %v a second after a notified refresh", d)
+	}
+	timer.tick(t)
+	if f.store.Calls() != 4 {
 		t.Fatalf("%d store calls", f.store.Calls())
 	}
 }

@@ -431,7 +431,10 @@ defer engine.Close()
   waiting for a key or a usage slot fails the same way when its wait ends.
 - With a `Notifier` (a `managed.KeyNotifier`, for example on PostgreSQL
   `LISTEN`) the polling also refreshes 50 to 100 ms after a notification, so
-  a switch does not wait for the next poll. A notification never puts a
+  a switch does not wait for the next poll. Notifications bring a refresh
+  forward at most once per second: on PostgreSQL every role of the database
+  may send on the channel, and a stream of notifications must not become a
+  stream of loads. A notification never puts a
   poll off: the refresh starts when the planned poll was due at the latest.
   While the store fails, notifications do not bring the next refresh
   forward: it starts when the back-off ends, or earlier when a `Refresh`
