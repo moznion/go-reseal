@@ -645,8 +645,22 @@
     "name": "core: BoundTo accepts parts that are all empty",
     "module": ".",
     "file": "binding.go",
-    "old": "\tif strings.Join(parts, \"\") == \"\" {",
-    "new": "\tif false {"
+    "old": "\tif !identified {\n\t\treturn Scope{}, errorf(ErrInvalidScope, \"every part",
+    "new": "\tif false {\n\t\treturn Scope{}, errorf(ErrInvalidScope, \"every part"
+  },
+  {
+    "name": "core: BoundTo builds an ID beyond the limit",
+    "module": ".",
+    "file": "binding.go",
+    "old": "\t\tif len(part) > left || fieldSize(len(part)) > left {",
+    "new": "\t\tif left < 0 {"
+  },
+  {
+    "name": "core: BoundTo counts a field without the digits of its length",
+    "module": ".",
+    "file": "binding.go",
+    "old": "\treturn digits + 1 + n + 1",
+    "new": "\treturn 1 + n + 1"
   },
   {
     "name": "core: a length beyond the ID counts as bound",

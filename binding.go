@@ -45,26 +45,57 @@ func (s Scope) BoundTo(parts ...string) (Scope, error) {
 	if len(parts) == 0 {
 		return Scope{}, errorf(ErrInvalidScope, "a binding needs a part that identifies the record")
 	}
-	if strings.Join(parts, "") == "" {
+	// The size and the parts are checked before a byte is written, so that
+	// a list that is refused costs no memory, however long it is.
+	size, identified := len(boundPrefix), false
+	for i := -1; i < len(parts); i++ {
+		part := s.ID
+		if i >= 0 {
+			part = parts[i]
+			identified = identified || part != ""
+		}
+		// Compared with what is left, so that no sum can overflow.
+		left := maxNameSize - size
+		if len(part) > left || fieldSize(len(part)) > left {
+			return Scope{}, errorf(ErrInvalidScope, "the bound ID is longer than %d bytes", maxNameSize)
+		}
+		if !utf8.ValidString(part) {
+			return Scope{}, errorf(ErrInvalidScope, "part %d of the binding is not valid UTF-8", i+1)
+		}
+		size += fieldSize(len(part))
+	}
+	if !identified {
 		return Scope{}, errorf(ErrInvalidScope, "every part of the binding is empty: it identifies no record")
 	}
 	var id strings.Builder
+	id.Grow(size)
 	id.WriteString(boundPrefix)
-	for i, part := range append([]string{s.ID}, parts...) {
-		if !utf8.ValidString(part) {
-			return Scope{}, errorf(ErrInvalidScope, "part %d of the binding is not valid UTF-8", i)
-		}
-		// Length, colon, bytes, comma: the length says where a part
-		// ends, whatever bytes it holds.
-		id.WriteString(strconv.Itoa(len(part)))
-		id.WriteByte(':')
-		id.WriteString(part)
-		id.WriteByte(',')
-		if id.Len() > maxNameSize {
-			return Scope{}, errorf(ErrInvalidScope, "the bound ID is longer than %d bytes", maxNameSize)
-		}
+	writeField(&id, s.ID)
+	for _, part := range parts {
+		writeField(&id, part)
 	}
 	return Scope{ID: id.String(), KeyName: s.KeyName}, nil
+}
+
+// fieldSize is the number of bytes a field of n bytes takes in a bound ID:
+// its length in decimal digits, a colon, the bytes and a comma. The caller
+// has checked that n is at most maxNameSize.
+func fieldSize(n int) int {
+	digits := 1
+	for m := n; m >= 10; m /= 10 {
+		digits++
+	}
+	return digits + 1 + n + 1
+}
+
+// writeField writes one field: the length says where it ends, whatever
+// bytes it holds.
+func writeField(id *strings.Builder, part string) {
+	var digits [20]byte
+	id.Write(strconv.AppendInt(digits[:0], int64(len(part)), 10))
+	id.WriteByte(':')
+	id.WriteString(part)
+	id.WriteByte(',')
 }
 
 // Bound reports whether BoundTo built the ID of s: a purpose and one or
