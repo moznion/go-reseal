@@ -716,8 +716,8 @@ checks that no key is answered after its cache period.
 `internal/mutate` checks the tests themselves: `mutations.json` lists bugs
 that each break one promise of the library, such as a value that is not
 authenticated or a check that is skipped. `.github/workflows/mutation.yml`
-seeds them one at a time, for the core and for each `contrib` module with
-its database. A bug counts as found when a test fails on it. The run fails
+seeds them one at a time, for the core and `managed`, for `contrib/awskms`
+and for the stores of `contrib/postgres` on a PostgreSQL. A bug counts as found when a test fails on it. The run fails
 when the tests pass with a bug in place, when the text of a bug is no longer
 in the source, when the changed source does not compile, when `go test`
 fails without a failing test, or when the tests a bug selects do not pass on
@@ -763,8 +763,8 @@ compares what the code holds with the state of the model after every step.
 model, with one and with two key sets, on two Engines: it holds a writer
 where the model's writer can be interrupted, while it resolves its key and
 between the key and the seal, and checks in addition that `Encrypt` refuses
-where the model's process may not begin to write. The sizes of the joined
-model with a key period and a wall clock that is set back are not replayed.
+where the model's process may not begin to write. The size of the joined
+model with a wall clock that is set back is not replayed.
 `go test` replays the traces in `managed/testdata/mbt`; CI writes new ones
 on every run. To write and replay your own:
 
