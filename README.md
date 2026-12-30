@@ -263,8 +263,7 @@ the key is enabled for writing, with the same limit the ledger declares. Each
 allocation runs in a short transaction of its own and counts only after its
 commit succeeded.
 
-- The module requires Go 1.25 or later; the core and `managed` require
-  Go 1.24.
+- The module requires Go 1.25 or later, as the core and `managed` do.
 - Triggers refuse to lower `allocated`, to change the key ID of a row, to
   delete a row and to truncate the table: a record that goes back hands out
   slots twice. They guard against mistakes, not against a role that may
