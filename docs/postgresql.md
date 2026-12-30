@@ -1,0 +1,99 @@
+# Stores on PostgreSQL
+
+This document describes the module
+`github.com/moznion/go-reseal/contrib/postgres`: a store for the state of
+key sets and a store for wrapped real keys. It is a separate module so that
+the core depends on no database. It uses `database/sql` only and works with
+any PostgreSQL driver.
+
+| Store | Holds | Tables | Used by |
+|---|---|---|---|
+| `KeyStore` | which generations a key set has, and what each may be used for | `postgres.KeySetSchema` | `managed.Engine`, see [managed.md](managed.md) |
+| `WrappedKeyStore` | real keys, encrypted by a key management service | `postgres.WrappedKeySchema` | a `KeyProvider`, see [aws-kms.md](aws-kms.md) |
+
+Both are independent: use either one alone. Neither holds a real key in
+plaintext.
+
+## Key sets
+
+```go
+store, err := postgres.NewKeyStore(db) // connected to the primary
+```
+
+Create the tables from `postgres.KeySetSchema` once. The administrator
+keeps one row per key set in `encryption_key_sets` and one row per
+generation in `encryption_key_versions`; the store only reads them, with
+one statement per `Load`.
+
+- Triggers increase the revision of a key set with every change of its rows
+  and refuse to lower it, to change the real key of a generation and to
+  delete a generation or a key set. To retire a generation, set its `status`
+  to `disabled`.
+- An `INSERT` of a generation has to name its `status`; there is no default.
+  Add a new generation as `decrypt_only`.
+- To switch the current generation, set the `status` of the old row to
+  `decrypt_only` and then that of the new one to `current`, in one
+  transaction. To change a key set only if
+  nobody else changed it, begin that transaction with
+  `UPDATE encryption_key_sets SET revision = revision + 1 WHERE key_name = $1 AND revision = $2`
+  and go on only when it updated a row.
+- An answer from a database in recovery, such as a standby, is refused. A
+  logical replica, and a server that was promoted while the primary still
+  runs, answer like a primary: keep both out of the store's connection
+  settings.
+- Name the schema of the tables with the option `postgres.InSchema`
+  (`postgres.NewKeyStore(db, postgres.InSchema("reseal"))`, likewise for
+  the store of wrapped keys): the statements then do not depend on the
+  `search_path`, and no temporary table stands in for a table. Without the
+  option, pin one schema as the `search_path` in the connection settings so
+  that it also holds after a reconnect.
+- The store returns no key set when a table name resolves to a temporary
+  or an unlogged table. Revoke `TEMPORARY` on the database from its role.
+- Give the store's role `SELECT` on the two tables and nothing else, and
+  write access to the administrator's role only.
+- After a restore of the database to an older state, give every key set a
+  revision above the highest one the writers have seen. A process that
+  starts after the restore has seen nothing: pass the lowest revision it
+  may accept as `EngineConfig.MinRevisions`, from a place the restore does
+  not set back, and `NewEngine` refuses an older state.
+
+## Wrapped real keys
+
+When a key management service wraps the real keys, as with
+`contrib/awskms`, the wrapped keys must be stored somewhere. Where is the
+user's choice. `contrib/postgres` provides one ready place, a
+`WrappedKeyStore` on the table of `WrappedKeySchema`:
+
+```go
+store, err := postgres.NewWrappedKeyStore(db)
+
+err = store.Add(ctx, "pii-key-001", wrapped)             // the administrator, once per real key
+err = store.Replace(ctx, "pii-key-001", wrapped, again)  // after wrapping the same key again
+wrapped, err = store.Load(ctx, "pii-key-001")            // every process: the newest one
+```
+
+- `Load` has the signature a provider of real keys reads wrapped keys with,
+  so `store.Load` is passed as it is. Any other function with that
+  signature replaces it: the store is not required.
+- A wrapped key is the only copy of its real key, so the table only
+  grows. `Add` stores the first wrapped key of a real key ID, and
+  `Replace` adds the same key wrapped again as the newest one, given the
+  wrapped key that is the newest now. Every earlier wrapped key stays, and
+  the table refuses every UPDATE and DELETE. To destroy a real key, its
+  earlier wrapped keys count too: see
+  [Destroying a real key](operations.md#destroying-a-real-key).
+- The store does not interpret the bytes and needs no key management
+  service. A wrapped key is useless without the service that unwraps it,
+  so it may live in the same database as the data and be read from a
+  replica.
+- `Add` and `Replace` run in a transaction of their own and report success
+  only after its commit, and `Load` returns committed wrapped keys only. A
+  provider that cached a real key whose wrapped key was then rolled back
+  would write values that nothing can read later. A store of your own has
+  to keep both rules.
+- Back the table up before the first value is encrypted with a new real
+  key, and keep the backups as long as the data. A database that is
+  restored to a state from before an `Add` no longer has that wrapped key,
+  and the values of its real key cannot be read again.
+- When a replacement does not unwrap, the earlier wrapped key is still in
+  the table: insert it again as the next `wrapping` of its real key.
