@@ -88,11 +88,68 @@ type EngineConfig struct {
 	// background about this often. It must be shorter than LeaseDuration.
 	// With 0 the caller calls Refresh.
 	PollInterval time.Duration
+	// MinRevisions holds, for key sets of KeyNames, the lowest Revision
+	// the Engine accepts. A lower one is refused like one below a Revision
+	// the Engine has seen: NewEngine fails with ErrStoreUnavailable, and a
+	// later Refresh confirms nothing.
+	//
+	// An Engine remembers the Revisions it has seen only while it runs, so
+	// a process that starts after the store was restored to an older state
+	// would accept that state. To prevent it, keep the Revision that
+	// Status reports in a place the restore does not set back, and pass it
+	// here at the next start. Required for every key set of KeyNames, with
+	// 1 for a key set that has never been read, unless NoMinRevisions is
+	// set.
+	MinRevisions map[string]uint64
 	// Notifier, when set, makes the background polling refresh soon after
 	// the state of a key set changed instead of at its next turn. It
 	// requires a PollInterval. Optional.
 	Notifier KeyNotifier
+	// NoMinRevisions states that the Engine accepts every Revision from 1
+	// on at its start, so that a store that was restored to an older state
+	// is not noticed by a process that starts afterwards. MinRevisions
+	// must then be empty.
+	NoMinRevisions bool
+	// Unbound says what the Engine does with a Scope that
+	// reseal.Scope.BoundTo did not build. The zero value,
+	// reseal.RefuseUnbound, refuses it: every value is then bound to its
+	// record.
+	Unbound reseal.UnboundScopes
+	// Identities, when set, is asked before a real key ID seals for the
+	// first time in this Engine; see [KeyIdentityStore]. One call is
+	// bounded by LoadTimeout. Optional.
+	Identities KeyIdentityStore
 }
+
+// KeyIdentityStore records, for every process that shares it and beyond
+// their restarts, which key each real key ID seals with.
+//
+// The limit of encryptions is counted per real key ID. A key that is
+// handed out under two real key IDs has two counts, and seals more values
+// than either allows. An Engine notices that for the keys it has sealed
+// with itself. With a KeyIdentityStore it also notices a key that another
+// process, or an earlier run of this one, sealed with under another real
+// key ID, and a real key ID that came with another key there.
+//
+// The store never sees a key. It sees a fingerprint: HMAC-SHA-256 with the
+// real key as the HMAC key over a fixed label. Whoever reads the store
+// learns which real key IDs share a key and can test a guess of a key
+// against its fingerprint, which is of no use against a key of 256 random
+// bits. Keep the store where the usage record is kept, and give only the
+// components that hold keys access to it.
+type KeyIdentityStore interface {
+	// Claim records that keyID has the fingerprint, and succeeds when it
+	// is recorded so already. It fails with [ErrKeyIdentityConflict] when
+	// keyID is recorded with another fingerprint, or the fingerprint with
+	// another real key ID, and records nothing then. A record is never
+	// changed or deleted. When Claim fails for any reason, the Engine does
+	// not seal with the key.
+	Claim(ctx context.Context, keyID string, fingerprint [32]byte) error
+}
+
+// ErrKeyIdentityConflict is what a [KeyIdentityStore] reports when a real
+// key ID is recorded with another key, or a key with another real key ID.
+var ErrKeyIdentityConflict = errors.New("reseal/managed: the real key ID or the key is recorded with another one")
 
 // KeyNotifier tells an Engine that the state of key sets may have changed,
 // so that the Engine asks its store before the next poll is due. PostgreSQL
@@ -148,6 +205,8 @@ type KeyNotifier interface {
 // together, and notifications that arrive during it lead to one Refresh.
 // A notification never puts a Refresh off: the delay ends at the latest
 // when the wait that was planned before the notification would have ended.
+// Notifications bring a Refresh forward at most once per second, so that
+// whoever may send them cannot make the Engine load without pause.
 // After a failed Refresh, notifications do not bring the next one forward:
 // it starts when the back-off ends.
 //
@@ -188,6 +247,8 @@ type keySet struct {
 	// set in a valid state, applied or refused. Nothing below it is
 	// accepted.
 	highest uint64
+	// floor is the lowest Revision the configuration accepts.
+	floor uint64
 	// conflict is set when the store returned a state that contradicts the
 	// applied one: the same Revision with other content, or a higher
 	// Revision that drops a known generation or maps it to another real
@@ -255,6 +316,10 @@ func prepareEngine(cfg EngineConfig, now func() time.Time, wait func(context.Con
 		return nil, fmt.Errorf("%w: load timeout must be positive and shorter than the lease duration", ErrInvalidConfig)
 	case cfg.PollInterval < 0 || cfg.PollInterval >= cfg.LeaseDuration:
 		return nil, fmt.Errorf("%w: poll interval must be shorter than the lease duration and not negative", ErrInvalidConfig)
+	case cfg.NoMinRevisions && len(cfg.MinRevisions) > 0:
+		return nil, fmt.Errorf("%w: min revisions are given together with no min revisions", ErrInvalidConfig)
+	case !cfg.Unbound.Valid():
+		return nil, fmt.Errorf("%w: unknown policy for unbound scopes", ErrInvalidConfig)
 	case cfg.Notifier != nil && cfg.PollInterval == 0:
 		return nil, fmt.Errorf("%w: a notifier requires a poll interval", ErrInvalidConfig)
 	}
@@ -267,8 +332,23 @@ func prepareEngine(cfg EngineConfig, now func() time.Time, wait func(context.Con
 		if _, dup := e.sets[name]; dup {
 			return nil, fmt.Errorf("%w: key names[%d] is a duplicate", ErrInvalidConfig, i)
 		}
-		e.sets[name] = &keySet{name: name}
+		floor, anchored := cfg.MinRevisions[name]
+		switch {
+		case cfg.NoMinRevisions:
+		case !anchored:
+			return nil, fmt.Errorf("%w: min revisions has no entry for key names[%d]: pass the Revision of Status from the last run, or 1 for a key set that was never read", ErrInvalidConfig, i)
+		case floor == 0:
+			return nil, fmt.Errorf("%w: the min revision of key names[%d] is 0: Revisions begin at 1", ErrInvalidConfig, i)
+		}
+		e.sets[name] = &keySet{name: name, floor: floor}
 	}
+	for name := range cfg.MinRevisions {
+		if _, ok := e.sets[name]; !ok {
+			return nil, fmt.Errorf("%w: min revisions names a key set that is not in key names", ErrInvalidConfig)
+		}
+	}
+	// The Engine keeps no reference to the caller's map.
+	e.cfg.MinRevisions = nil
 	return e, nil
 }
 
@@ -343,6 +423,11 @@ func notifyDelay() time.Duration {
 
 const notifyDelayMax = 100 * time.Millisecond
 
+// notifyInterval is the shortest time between two Refreshes that
+// notifications brought forward. It bounds the load a stream of
+// notifications puts on the store.
+const notifyInterval = time.Second
+
 // poll refreshes until Close. After a success it waits for 90% to 100% of
 // the poll interval; after a failure it waits for a back-off that grows
 // with consecutive failures and never exceeds the poll interval. Neither
@@ -351,7 +436,11 @@ const notifyDelayMax = 100 * time.Millisecond
 func (e *Engine) poll() {
 	defer e.polling.Done()
 	failures := 0
+	// notifiedAt is when the last Refresh that a notification brought
+	// forward started.
+	var notifiedAt time.Time
 	for {
+		byNotification := false
 		d := e.cfg.PollInterval - rand.N(e.cfg.PollInterval/10+1)
 		if failures > 0 {
 			d = min(backoff(failures-1), e.cfg.PollInterval)
@@ -373,7 +462,15 @@ func (e *Engine) poll() {
 			// it off: the delay ends with the planned wait at the
 			// latest. Notifications that arrive during the delay are
 			// answered by the Refresh that follows it.
-			delay := min(notifyDelay(), deadline.Sub(e.now()))
+			delay := notifyDelay()
+			// Whoever may send on the notifier's channel must not make
+			// the Engine load as fast as the store answers: notifications
+			// bring a Refresh forward once per notifyInterval.
+			if since := e.now().Sub(notifiedAt); !notifiedAt.IsZero() && since < notifyInterval {
+				delay = max(delay, notifyInterval-since)
+			}
+			delay = min(delay, deadline.Sub(e.now()))
+			byNotification = delay < deadline.Sub(e.now())
 			if failures > 0 {
 				// The store is failing: a notification does not cut the
 				// back-off short, or a stream of them would keep up the
@@ -403,6 +500,9 @@ func (e *Engine) poll() {
 			case <-e.notified:
 			default:
 			}
+		}
+		if byNotification {
+			notifiedAt = e.now()
 		}
 		if _, err := e.refresh(e.ctx); err != nil {
 			failures++
@@ -762,7 +862,7 @@ const (
 // judge says what next is to the key set. The caller holds mu.
 func (s *keySet) judge(next *setState) int {
 	switch {
-	case next.revision < s.highest:
+	case next.revision < s.highest || next.revision < s.floor:
 		return answerOutdated
 	case next.revision > s.highest:
 		if s.state != nil && next.contradicts(s.state) {
@@ -956,7 +1056,7 @@ func (e *Engine) Status(keyName string) (KeySetStatus, bool) {
 // reseal.ErrInvalidScope when the ID or KeyName is malformed or the Engine
 // does not serve the key set, and with ErrClosed after Close.
 func (e *Engine) For(scope reseal.Scope) (*Cipher, error) {
-	if _, err := e.lookup(scope); err != nil {
+	if _, err := e.lookup(scope, false); err != nil {
 		return nil, err
 	}
 	return &Cipher{engine: e, scope: scope}, nil
@@ -973,7 +1073,7 @@ func (e *Engine) For(scope reseal.Scope) (*Cipher, error) {
 //
 // Errors: those of reseal.Engine.Encrypt, and ErrLeaseExpired.
 func (e *Engine) Encrypt(ctx context.Context, scope reseal.Scope, plaintext []byte) ([]byte, error) {
-	set, err := e.lookup(scope)
+	set, err := e.lookup(scope, true)
 	if err != nil {
 		return nil, err
 	}
@@ -992,7 +1092,7 @@ func (e *Engine) Encrypt(ctx context.Context, scope reseal.Scope, plaintext []by
 //
 // Errors: those of reseal.Engine.Decrypt, and ErrLeaseExpired.
 func (e *Engine) Decrypt(ctx context.Context, scope reseal.Scope, ciphertext []byte) ([]byte, error) {
-	set, err := e.lookup(scope)
+	set, err := e.lookup(scope, false)
 	if err != nil {
 		return nil, err
 	}
@@ -1008,7 +1108,7 @@ func (e *Engine) Decrypt(ctx context.Context, scope reseal.Scope, ciphertext []b
 //
 // Errors: those of reseal.Engine.NeedsRotation, and ErrLeaseExpired.
 func (e *Engine) NeedsRotation(ctx context.Context, scope reseal.Scope, ciphertext []byte) (bool, error) {
-	set, err := e.lookup(scope)
+	set, err := e.lookup(scope, false)
 	if err != nil {
 		return false, err
 	}
@@ -1039,7 +1139,7 @@ func (e *Engine) NeedsRotation(ctx context.Context, scope reseal.Scope, cipherte
 //
 // Errors: those of Decrypt and Encrypt.
 func (e *Engine) Reencrypt(ctx context.Context, scope reseal.Scope, ciphertext []byte) ([]byte, error) {
-	set, err := e.lookup(scope)
+	set, err := e.lookup(scope, true)
 	if err != nil {
 		return nil, err
 	}
@@ -1054,12 +1154,17 @@ func (e *Engine) Reencrypt(ctx context.Context, scope reseal.Scope, ciphertext [
 	return e.seal(ctx, scope, set, plaintext)
 }
 
-func (e *Engine) lookup(scope reseal.Scope) (*keySet, error) {
+// lookup returns the key set of scope; sealing says whether the operation
+// encrypts.
+func (e *Engine) lookup(scope reseal.Scope, sealing bool) (*keySet, error) {
 	if e.closed.Load() {
 		return nil, ErrClosed
 	}
 	if !sealed.ValidName(scope.ID) {
 		return nil, fmt.Errorf("%w: ID must be 1 to %d bytes of valid UTF-8", reseal.ErrInvalidScope, sealed.MaxNameSize)
+	}
+	if !e.cfg.Unbound.Allows(scope, sealing) {
+		return nil, fmt.Errorf("%w: the scope is not bound to a record: build it with BoundTo", reseal.ErrInvalidScope)
 	}
 	if !sealed.ValidName(scope.KeyName) {
 		return nil, fmt.Errorf("%w: key name must be 1 to %d bytes of valid UTF-8", reseal.ErrInvalidScope, sealed.MaxNameSize)
@@ -1101,11 +1206,53 @@ func (e *Engine) aead(ctx context.Context, meta reseal.KeyMetadata, sealing bool
 	if sealing {
 		// One count of encryptions per real key ID is one count per
 		// key only while every ID has a key of its own.
-		if err := e.identity.Check(meta.KeyID, &key); err != nil {
-			return nil, nil, classified(err)
+		if err := e.identify(ctx, meta.KeyID, &key); err != nil {
+			return nil, nil, err
 		}
 	}
 	return aead, usable, nil
+}
+
+// identify checks that keyID seals with the key it sealed with before, and
+// no other real key ID with it: in this Engine, and in the store of
+// identities when one is configured. The store is asked once per real key
+// ID, before the pair is recorded here; a pair it refuses, or cannot
+// confirm, is not recorded and is asked for again by the next call.
+func (e *Engine) identify(ctx context.Context, keyID string, key *[32]byte) error {
+	print := sealed.Fingerprint(key)
+	known, err := e.identity.Known(keyID, print)
+	if err != nil {
+		return classified(err)
+	}
+	if known {
+		return nil
+	}
+	// A contradiction this Engine can see needs no question to the store.
+	if e.cfg.Identities != nil {
+		claim, cancel := context.WithTimeout(ctx, e.cfg.LoadTimeout)
+		err := e.claim(claim, keyID, print)
+		// A store that does not end with its context may confirm after
+		// LoadTimeout; such an answer is not used.
+		late := claim.Err() != nil
+		cancel()
+		if cerr := contextError(ctx); cerr != nil {
+			return cerr
+		}
+		if err != nil || late {
+			return fmt.Errorf("%w: the identity of the real key is not confirmed", reseal.ErrKeyUnavailable)
+		}
+	}
+	return classified(e.identity.Record(keyID, print))
+}
+
+// claim calls the store of identities; a panic of the store is a failure.
+func (e *Engine) claim(ctx context.Context, keyID string, print [32]byte) (err error) {
+	defer func() {
+		if recover() != nil {
+			err = errors.New("the store of identities panicked")
+		}
+	}()
+	return e.cfg.Identities.Claim(ctx, keyID, print)
 }
 
 // sealAttempts bounds how often one call starts over because the state was

@@ -56,6 +56,7 @@ func TestNotifierOnPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	e, err := managed.NewEngine(ctx, managed.EngineConfig{
+		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
 		Store: store, Keys: keys{"k1": {1}, "k2": {2}, "k3": {3}}, Consume: newBudget(t, a, 2).Consume,
 		KeyNames: []string{"pii"}, LeaseDuration: time.Hour, LoadTimeout: 10 * time.Second,
 		PollInterval: 30 * time.Minute, Notifier: notifier,
