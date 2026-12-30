@@ -2,6 +2,7 @@ package sealed
 
 import (
 	"bytes"
+	"crypto/sha3"
 	"encoding/hex"
 	"testing"
 )
@@ -71,5 +72,59 @@ func TestXAESSubkeyReduction(t *testing.T) {
 	}
 	if len(seen) != 2 {
 		t.Fatal("no key with each value of the top bit was found")
+	}
+}
+
+// The accumulated test of the XAES-256-GCM specification (C2SP): keys,
+// nonces, plaintexts and additional data of up to 255 bytes are read from
+// SHAKE-128 of the empty string, and the digest of all ciphertexts is
+// compared with the one the specification gives. It covers every length of
+// plaintext and additional data, which the two fixed vectors do not.
+func TestXAESMatchesTheAccumulatedVectors(t *testing.T) {
+	for _, tc := range []struct {
+		iterations int
+		want       string
+	}{
+		{10_000, "e6b9edf2df6cec60c8cbd864e2211b597fb69a529160cd040d56c0c210081939"},
+		{1_000_000, "2163ae1445985a30b60585ee67daa55674df06901b890593e824b8a7c885ab15"},
+	} {
+		if tc.iterations > 10_000 && testing.Short() {
+			continue
+		}
+		source, digest := sha3.NewSHAKE128(), sha3.NewSHAKE128()
+		read := func(n int) []byte {
+			b := make([]byte, n)
+			if _, err := source.Read(b); err != nil {
+				t.Fatal(err)
+			}
+			return b
+		}
+		for i := range tc.iterations {
+			var key [KeySize]byte
+			copy(key[:], read(KeySize))
+			var nonce [xaesNonceSize]byte
+			copy(nonce[:], read(xaesNonceSize))
+			plaintext := read(int(read(1)[0]))
+			aad := read(int(read(1)[0]))
+			x, err := newXAES(&key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sealedValue := x.sealWith(nil, &nonce, plaintext, aad)
+			if opened, err := x.Open(nil, nil, sealedValue, aad); err != nil || !bytes.Equal(opened, plaintext) {
+				t.Fatalf("iteration %d: the value does not open: %v", i, err)
+			}
+			// The specification's ciphertext does not contain the nonce.
+			if _, err := digest.Write(sealedValue[xaesNonceSize:]); err != nil {
+				t.Fatal(err)
+			}
+		}
+		sum := make([]byte, 32)
+		if _, err := digest.Read(sum); err != nil {
+			t.Fatal(err)
+		}
+		if got := hex.EncodeToString(sum); got != tc.want {
+			t.Errorf("%d iterations: digest %s, want %s", tc.iterations, got, tc.want)
+		}
 	}
 }
