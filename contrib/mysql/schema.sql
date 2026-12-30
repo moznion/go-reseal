@@ -6,8 +6,10 @@
 --
 -- allocated only grows: a record that goes back hands out slots a second
 -- time, and the same real key is then used beyond its limit. The triggers
--- refuse to lower allocated, to change the key ID of a row and to delete a
--- row; REPLACE deletes the row it conflicts with and is refused with it.
+-- refuse to lower allocated, to change the key ID or the limit of a row and
+-- to delete a row; REPLACE deletes the row it conflicts with and is refused
+-- with it. A limit that could be raised would allow more encryptions than
+-- the key was created for.
 --
 -- The triggers guard against mistakes, not against the table's owner.
 -- TRUNCATE fires no trigger: give no account the DROP privilege on the
@@ -30,6 +32,9 @@ CREATE TRIGGER encryption_key_usage_guard_update BEFORE UPDATE ON encryption_key
 BEGIN
     IF NOT (NEW.key_id <=> OLD.key_id) THEN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'reseal: the real key of a usage record cannot change';
+    END IF;
+    IF NOT (NEW.max_encryptions <=> OLD.max_encryptions) THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'reseal: the limit of a usage record cannot change';
     END IF;
     IF NEW.allocated IS NULL OR NEW.allocated < OLD.allocated THEN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'reseal: the allocated slots of a usage record cannot go back';

@@ -46,7 +46,17 @@ const (
 // The mapping (KeyName, Version) to KeyID is append-only. Never replace the
 // key behind a row or reuse a retired Version. The same key material must
 // always use the same KeyID, also under another KeyName, because KeyID is the
-// unit of the usage limit.
+// unit of the usage limit: under two KeyIDs one key would have two counts,
+// and would seal more values than either allows.
+//
+// An Engine checks this for the keys it seals with, for as long as it
+// lives: Encrypt and Reencrypt fail with ErrKeyUnavailable when the
+// KeyProvider returns a key that sealed under another KeyID before, or
+// another key than the KeyID sealed with before. The check does not reach
+// other Engines, other processes or earlier runs, so the rule stays the
+// operator's to keep. Generate every real key as 32 bytes from a
+// cryptographic random source, which makes two equal keys an error of the
+// configuration and not a matter of chance.
 type KeyMetadata struct {
 	// KeyName is the logical key set, 1 to 65535 bytes of valid UTF-8.
 	KeyName string
@@ -148,6 +158,10 @@ type StaticConfig struct {
 	// over all processes, aliases and restarts, never exceed
 	// req.MaxEncryptions.
 	Consume func(ctx context.Context, req UsageRequest) error
+	// Unbound says what the Engine does with a Scope that Scope.BoundTo
+	// did not build. The zero value, RefuseUnbound, refuses it: every
+	// value is then bound to its record.
+	Unbound UnboundScopes
 }
 
 // UsageRequest asks for one usage slot of a real key.
@@ -189,11 +203,14 @@ func (s *keySet) writable() (KeyMetadata, error) {
 // An Engine never changes after construction. To switch the encryption
 // generation, build a new Engine and new Ciphers from the new ledger.
 type Engine struct {
-	sets    map[string]*keySet
-	keys    KeyProvider
-	revoke  RevocableKeyProvider // keys, when it implements the interface
-	consume func(ctx context.Context, req UsageRequest) error
-	now     func() time.Time
+	sets   map[string]*keySet
+	keys   KeyProvider
+	revoke RevocableKeyProvider // keys, when it implements the interface
+	// identity holds which key each real key ID sealed with.
+	identity sealed.KeyRegistry
+	consume  func(ctx context.Context, req UsageRequest) error
+	now      func() time.Time
+	unbound  UnboundScopes
 }
 
 // NewStatic validates and copies the ledger of cfg and returns an Engine.
@@ -225,6 +242,9 @@ func newStatic(cfg StaticConfig, now func() time.Time) (*Engine, error) {
 	}
 	if cfg.Keys == nil {
 		return nil, errorf(ErrInvalidConfig, "keys is nil")
+	}
+	if !cfg.Unbound.Valid() {
+		return nil, errorf(ErrInvalidConfig, "unknown policy for unbound scopes")
 	}
 	sets := make(map[string]*keySet)
 	declared := make(map[string]uint64) // KeyID to its non-zero MaxEncryptions
@@ -295,5 +315,5 @@ func newStatic(cfg StaticConfig, now func() time.Time) (*Engine, error) {
 		usedKeyIDs[setKey{meta.KeyName, meta.KeyID}] = struct{}{}
 	}
 	revoke, _ := cfg.Keys.(RevocableKeyProvider)
-	return &Engine{sets: sets, keys: cfg.Keys, revoke: revoke, consume: cfg.Consume, now: now}, nil
+	return &Engine{sets: sets, keys: cfg.Keys, revoke: revoke, consume: cfg.Consume, now: now, unbound: cfg.Unbound}, nil
 }

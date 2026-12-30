@@ -92,6 +92,7 @@ func TestDriverErrorStopsAtTheBudget(t *testing.T) {
 	engineBudget := newBudget(t, a, 10)
 
 	e, err := reseal.NewStatic(reseal.StaticConfig{
+		Unbound: reseal.AllowUnbound,
 		Metadata: []reseal.KeyMetadata{{
 			KeyName: "pii", KeyID: "k", Version: 1, CanEncrypt: true, CanDecrypt: true,
 			ExpiresAt: time.Now().Add(time.Hour), MaxEncryptions: 100,
@@ -180,6 +181,7 @@ func TestEnginesShareTheLimitThroughMySQL(t *testing.T) {
 	}
 	engine := func(declared uint64, block uint64) *reseal.Engine {
 		e, err := reseal.NewStatic(reseal.StaticConfig{
+			Unbound: reseal.AllowUnbound,
 			Metadata: []reseal.KeyMetadata{{
 				KeyName: "pii", KeyID: "k", Version: 1, CanEncrypt: true, CanDecrypt: true,
 				ExpiresAt: time.Now().Add(time.Hour), MaxEncryptions: declared,
@@ -269,6 +271,7 @@ func TestManagedEngineOnMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	e, err := managed.NewEngine(ctx, managed.EngineConfig{
+		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
 		Store: store, Keys: keys{"k1": {1}, "k2": {2}}, Consume: newBudget(t, a, 2).Consume,
 		KeyNames: []string{"pii"}, LeaseDuration: time.Minute, LoadTimeout: 10 * time.Second,
 	})
@@ -389,6 +392,7 @@ func TestPollingOnMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	e, err := managed.NewEngine(ctx, managed.EngineConfig{
+		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
 		Store: store, Keys: keys{"k1": {1}, "k2": {2}}, Consume: newBudget(t, a, 2).Consume,
 		KeyNames: []string{"pii"}, LeaseDuration: time.Minute, LoadTimeout: 10 * time.Second,
 		PollInterval: 20 * time.Millisecond,
@@ -458,6 +462,7 @@ func TestManagedEngineSealsWithScheme2(t *testing.T) {
 		slots = map[string]int{}
 	)
 	e, err := managed.NewEngine(ctx, managed.EngineConfig{
+		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
 		Store: store, Keys: keys{"k1": {1}, "x2": {2}},
 		Consume: func(_ context.Context, req reseal.UsageRequest) error {
 			mu.Lock()
