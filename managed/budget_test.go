@@ -375,6 +375,7 @@ func TestEnginesWithDifferentLimits(t *testing.T) {
 		b, clock := newBudget(t, a, 10, 0)
 		build := func(limit uint64) *reseal.Engine {
 			e, err := reseal.NewStatic(reseal.StaticConfig{
+				Unbound: reseal.AllowUnbound,
 				Metadata: []reseal.KeyMetadata{{
 					KeyName: "pii", KeyID: "k", Version: 1, CanEncrypt: true, CanDecrypt: true,
 					ExpiresAt: time.Now().Add(time.Hour), MaxEncryptions: limit,
@@ -811,6 +812,7 @@ func TestWithEngine(t *testing.T) {
 	}
 	build := func(rows ...reseal.KeyMetadata) *reseal.Engine {
 		e, err := reseal.NewStatic(reseal.StaticConfig{
+			Unbound:  reseal.AllowUnbound,
 			Metadata: rows, Keys: keys{"shared": {1}, "k2": {2}}, Consume: b.Consume,
 		})
 		if err != nil {

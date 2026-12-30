@@ -68,7 +68,9 @@ ORDER BY s.key_name, v.version`
 // KeyStore reads the state of key sets from MySQL. It implements
 // managed.KeyMetadataStore and is safe for concurrent use.
 type KeyStore struct {
-	db *sql.DB
+	db   *sql.DB
+	opts options
+	load string
 }
 
 var _ managed.KeyMetadataStore = (*KeyStore)(nil)
@@ -77,13 +79,17 @@ var _ managed.KeyMetadataStore = (*KeyStore)(nil)
 // that is used for nothing else and connect to the source server with
 // autocommit on and an isolation level of READ COMMITTED or above, and
 // every connection must use the
-// default database that holds the tables the administrator maintains; see
-// the package documentation.
-func NewKeyStore(db *sql.DB) (*KeyStore, error) {
+// default database that holds the tables the administrator maintains,
+// unless [InDatabase] names it; see the package documentation.
+func NewKeyStore(db *sql.DB, opts ...Option) (*KeyStore, error) {
 	if db == nil {
 		return nil, fmt.Errorf("%w: nil database", ErrInvalidArgument)
 	}
-	return &KeyStore{db: db}, nil
+	o, err := apply(opts)
+	if err != nil {
+		return nil, err
+	}
+	return &KeyStore{db: db, opts: o, load: o.in(loadKeySets)}, nil
 }
 
 // Load returns the current state of the named key sets, read with one
@@ -93,9 +99,10 @@ func NewKeyStore(db *sql.DB) (*KeyStore, error) {
 // rows hold values outside the ranges of [KeySetSchema], is left out. Load
 // fails with [ErrNotPrimary] when the server is read-only, with
 // [ErrNoAutocommit] when the connection does not autocommit, with
-// [ErrReadUncommitted] when its isolation level is READ UNCOMMITTED, and with
-// [ErrInvalidArgument] for a name the table cannot store; other errors wrap
-// the driver's error.
+// [ErrReadUncommitted] when its isolation level is READ UNCOMMITTED, with
+// [ErrUnusableTable] when a table name resolves to a temporary table, a
+// view or a table that is not InnoDB, and with [ErrInvalidArgument] for a
+// name the table cannot store; other errors wrap the driver's error.
 func (s *KeyStore) Load(ctx context.Context, keyNames []string) ([]managed.KeySetState, error) {
 	if len(keyNames) == 0 {
 		return nil, nil
@@ -108,7 +115,7 @@ func (s *KeyStore) Load(ctx context.Context, keyNames []string) ([]managed.KeySe
 		// Bytes, not text: the column is binary.
 		args[i] = []byte(name)
 	}
-	query := fmt.Sprintf(loadKeySets, strings.TrimSuffix(strings.Repeat("?, ", len(args)), ", "))
+	query := fmt.Sprintf(s.load, strings.TrimSuffix(strings.Repeat("?, ", len(args)), ", "))
 	// The level is set for this transaction, and the server refuses to
 	// set it while the connection has a transaction open.
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted, ReadOnly: true})
@@ -116,6 +123,13 @@ func (s *KeyStore) Load(ctx context.Context, keyNames []string) ([]managed.KeySe
 		return nil, fmt.Errorf("reseal/mysql: load key sets: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
+	// A temporary table of this session would be read instead of what the
+	// administrator maintains.
+	for _, table := range []string{"encryption_key_sets", "encryption_key_versions"} {
+		if err := s.opts.usable(ctx, tx, table); err != nil {
+			return nil, err
+		}
+	}
 	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("reseal/mysql: load key sets: %w", err)

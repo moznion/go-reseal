@@ -362,6 +362,7 @@ func (p *joinedProc) boot() {
 		names[i] = joinedSet(s)
 	}
 	e, err := managed.NewUnloadedEngine(managed.EngineConfig{
+		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
 		Store: p.store, Keys: mbtKeys{}, Consume: p.consume, KeyNames: names,
 		LeaseDuration: joinedLease * mbtUnit, LoadTimeout: mbtUnit,
 	}, p.d.clock.Now)
