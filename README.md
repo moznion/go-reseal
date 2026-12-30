@@ -743,6 +743,19 @@ engine, err := managed.NewEngine(ctx, managed.EngineConfig{
   contradicts the record, a store that fails and a store that does not
   answer within `LoadTimeout` all end the call with `ErrKeyUnavailable`,
   before a usage slot is taken. Decrypting does not ask the store.
+- An Engine remembers a pair the store confirmed and does not ask again,
+  so the stores of `contrib/postgres` and `contrib/mysql` confirm a pair
+  only after its commit, in a transaction of their own, on a server that
+  writes the commit through to disk. The PostgreSQL store makes its commit
+  wait for the disk whatever `synchronous_commit` the session sets and
+  refuses a server with `fsync` off; the MySQL store refuses a server on
+  which `innodb_flush_log_at_trx_commit` or `sync_binlog` is not 1, and
+  works with or without autocommit. Both refuse a replica.
+- A failover to a server that was behind, or a restore, can still lose
+  pairs, and the next process that starts records them again with the key
+  it holds then. Before writers resume after either, compare the table
+  with the one the old primary had, or stop sealing with the real keys in
+  use.
 - The store holds fingerprints, never keys: HMAC-SHA-256 with the real key
   as the HMAC key over a fixed label. Whoever reads the store learns which
   real key IDs share a key, and can test a guess of a key against its

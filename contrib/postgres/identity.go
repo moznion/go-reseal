@@ -38,6 +38,18 @@ const (
 // The table holds fingerprints of real keys, never keys; see
 // managed.KeyIdentityStore for what a fingerprint reveals. Give the role of
 // the store SELECT and INSERT on the table and nothing else.
+//
+// An Engine remembers an identity the store confirmed and does not ask
+// again, so a confirmation has to outlast a crash of the server. Claim
+// therefore sets synchronous_commit for its transaction as the Allocator
+// does, so that its commit waits for the disk and for the synchronous
+// standbys whatever the role, the database or the session sets, and
+// refuses a server that runs with fsync off or is in recovery. A record
+// that is lost all the same, with a failover to a standby that was behind
+// or a restore, is written again by the next process that starts, with the
+// key it holds then: before writers resume after either, compare the table
+// with the one the old primary had, or stop sealing with the real keys in
+// use.
 type IdentityStore struct {
 	db          *sql.DB
 	claim, read string
@@ -59,31 +71,55 @@ func NewIdentityStore(db *sql.DB, opts ...Option) (*IdentityStore, error) {
 }
 
 // Claim records that keyID has the fingerprint, and succeeds when it is
-// recorded so already. It fails with managed.ErrKeyIdentityConflict when
-// keyID is recorded with another fingerprint, or the fingerprint with
-// another real key ID, and records nothing then. It fails with
-// [ErrNotPermanent] when the table is a temporary or an unlogged one, and
-// with [ErrInvalidArgument] for an ID the table cannot hold; other errors
-// wrap the driver's error.
+// recorded so already. It runs one short Read Committed transaction of
+// its own and succeeds only after the commit succeeded: on any error,
+// including a commit whose outcome is unknown, the identity is not
+// confirmed.
+//
+// It fails with managed.ErrKeyIdentityConflict when keyID is recorded with
+// another fingerprint, or the fingerprint with another real key ID, and
+// records nothing then. It fails with [ErrNotPrimary] when the server is
+// in recovery, with [ErrNotDurable] when the server runs with fsync off,
+// with [ErrNotPermanent] when the table is a temporary or an unlogged one,
+// and with [ErrInvalidArgument] for an ID the table cannot hold; other
+// errors wrap the driver's error.
 func (s *IdentityStore) Claim(ctx context.Context, keyID string, fingerprint [32]byte) error {
 	if keyID == "" || !utf8.ValidString(keyID) || strings.ContainsRune(keyID, 0) {
 		return fmt.Errorf("%w: a real key ID must be non-empty UTF-8 without NUL", ErrInvalidArgument)
 	}
-	// One connection: both statements resolve the name to the same table.
-	conn, err := s.db.Conn(ctx)
+	// A transaction of its own: both statements resolve the name to the
+	// same table, and the commit is made to wait for the disk.
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
+		return fmt.Errorf("reseal/postgres: claim a key identity: begin: %w", err)
+	}
+	// After a successful Commit this is a no-op.
+	defer func() { _ = tx.Rollback() }()
+	var synchronous, fsync string
+	var recovery bool
+	if err := tx.QueryRowContext(ctx, prepare).Scan(&synchronous, &fsync, &recovery); err != nil {
+		return fmt.Errorf("reseal/postgres: claim a key identity: prepare: %w", err)
+	}
+	if recovery {
+		return ErrNotPrimary
+	}
+	// A commit that a crash can lose confirms nothing.
+	if fsync != "on" {
+		return fmt.Errorf("%w: fsync is %s", ErrNotDurable, fsync)
+	}
+	if synchronous != "on" && synchronous != "remote_apply" {
+		return fmt.Errorf("%w: synchronous_commit is %s", ErrNotDurable, synchronous)
+	}
+	if _, err := tx.ExecContext(ctx, s.claim, keyID, fingerprint[:]); err != nil {
 		return fmt.Errorf("reseal/postgres: claim a key identity: %w", err)
 	}
-	defer func() { _ = conn.Close() }()
-	if _, err := conn.ExecContext(ctx, s.claim, keyID, fingerprint[:]); err != nil {
-		return fmt.Errorf("reseal/postgres: claim a key identity: %w", err)
-	}
-	// Rows never change, so what this reads holds from here on.
+	// Rows never change, so a row another transaction committed holds from
+	// here on; the row of this transaction holds once it is committed.
 	var (
 		permanent sql.NullBool
 		recorded  int
 	)
-	if err := conn.QueryRowContext(ctx, s.read, keyID, fingerprint[:]).Scan(&permanent, &recorded); err != nil {
+	if err := tx.QueryRowContext(ctx, s.read, keyID, fingerprint[:]).Scan(&permanent, &recorded); err != nil {
 		return fmt.Errorf("reseal/postgres: claim a key identity: %w", err)
 	}
 	if !permanent.Bool {
@@ -91,6 +127,9 @@ func (s *IdentityStore) Claim(ctx context.Context, keyID string, fingerprint [32
 	}
 	if recorded != 1 {
 		return managed.ErrKeyIdentityConflict
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("reseal/postgres: claim a key identity: commit: %w", err)
 	}
 	return nil
 }

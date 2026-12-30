@@ -178,3 +178,40 @@ func TestIdentitiesNeedAPermanentTable(t *testing.T) {
 	}
 	claim(t, s, "k2", 1, managed.ErrKeyIdentityConflict)
 }
+
+// A confirmed claim is committed, also on a connection without autocommit:
+// another session reads it at once and after the writer's connection is
+// closed. A refusal commits nothing.
+func TestIdentityClaimsAreCommitted(t *testing.T) {
+	readerDB, reader := openIdentities(t)
+	writerDB := connect(t, map[string]string{"autocommit": "0"})
+	writerDB.SetMaxOpenConns(1)
+	var autocommit int
+	if err := writerDB.QueryRow("SELECT @@session.autocommit").Scan(&autocommit); err != nil || autocommit != 0 {
+		t.Fatalf("autocommit is %d, %v", autocommit, err)
+	}
+	writer, err := mysql.NewIdentityStore(writerDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claim(t, writer, "k1", 1, nil)
+	if n := identityRows(t, readerDB); n != 1 {
+		t.Fatalf("another session reads %d rows after the claim, want 1", n)
+	}
+	claim(t, reader, "k1", 1, nil)
+	claim(t, reader, "k2", 1, managed.ErrKeyIdentityConflict)
+	// The same connection again: nothing of the claim before is pending.
+	claim(t, writer, "k1", 1, nil)
+	claim(t, writer, "k1", 9, managed.ErrKeyIdentityConflict)
+	claim(t, writer, "k2", 1, managed.ErrKeyIdentityConflict)
+	claim(t, writer, "k2", 2, nil)
+	if n := identityRows(t, readerDB); n != 2 {
+		t.Fatalf("another session reads %d rows, want 2", n)
+	}
+	if err := writerDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if n := identityRows(t, readerDB); n != 2 {
+		t.Fatalf("%d rows after the writer's connection was closed, want 2", n)
+	}
+}
