@@ -979,7 +979,6 @@ writers that are killed in the middle of an allocation
 (`TestGrantsSurviveAKilledWriter` for SQLite): no slot that was handed
 out may be missing from the record afterwards.
 
-
 `quint verify` runs the Apalache model checker and needs Java; `mise.toml`
 pins Java and Node for it. The module `sealWithoutRecheck` omits the deadline
 check after `Consume`. `spec/expect-violation.sh` checks that it violates
