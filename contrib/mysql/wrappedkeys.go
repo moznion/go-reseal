@@ -63,17 +63,29 @@ const (
 // that acknowledges a commit before it is on disk can lose a wrapped key
 // that was reported as stored.
 type WrappedKeyStore struct {
-	db *sql.DB
+	db                 *sql.DB
+	opts               options
+	load, add, replace string
 }
 
 // NewWrappedKeyStore returns a store that uses the table of
 // [WrappedKeySchema] through db.
-func NewWrappedKeyStore(db *sql.DB) (*WrappedKeyStore, error) {
+func NewWrappedKeyStore(db *sql.DB, opts ...Option) (*WrappedKeyStore, error) {
 	if db == nil {
 		return nil, fmt.Errorf("%w: nil database", ErrInvalidArgument)
 	}
-	return &WrappedKeyStore{db: db}, nil
+	o, err := apply(opts)
+	if err != nil {
+		return nil, err
+	}
+	return &WrappedKeyStore{db: db, opts: o, load: o.in(loadWrappedKey), add: o.in(addWrappedKey), replace: o.in(replaceWrappedKey)}, nil
 }
+
+const (
+	loadWrappedKey    = "SELECT wrapped_key FROM encryption_wrapped_keys WHERE key_id = ? ORDER BY wrapping DESC LIMIT 1"
+	addWrappedKey     = "INSERT INTO encryption_wrapped_keys (key_id, wrapping, wrapped_key) SELECT ?, 1, ? FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM encryption_wrapped_keys WHERE key_id = ?)"
+	replaceWrappedKey = "INSERT INTO encryption_wrapped_keys (key_id, wrapping, wrapped_key) SELECT l.key_id, l.wrapping + 1, ? FROM encryption_wrapped_keys AS l WHERE l.key_id = ? AND l.wrapped_key = ? AND NOT EXISTS (SELECT 1 FROM encryption_wrapped_keys AS n WHERE n.key_id = l.key_id AND n.wrapping > l.wrapping)"
+)
 
 // Load returns the newest wrapped key of a real key ID that is committed.
 // It fails with [ErrNoWrappedKey] when none is stored, with
@@ -90,7 +102,7 @@ func (s *WrappedKeyStore) Load(ctx context.Context, keyID string) ([]byte, error
 	}
 	defer func() { _ = conn.Close() }()
 	var wrapped []byte
-	err = conn.QueryRowContext(ctx, "SELECT wrapped_key FROM encryption_wrapped_keys WHERE key_id = ? ORDER BY wrapping DESC LIMIT 1", []byte(keyID)).Scan(&wrapped)
+	err = conn.QueryRowContext(ctx, s.load, []byte(keyID)).Scan(&wrapped)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNoWrappedKey
 	}
@@ -110,7 +122,7 @@ func (s *WrappedKeyStore) Add(ctx context.Context, keyID string, wrapped []byte)
 	if err := checkWrappedKey(wrapped); err != nil {
 		return err
 	}
-	return s.insert(ctx, "add a wrapped key", ErrWrappedKeyExists, "INSERT INTO encryption_wrapped_keys (key_id, wrapping, wrapped_key) SELECT ?, 1, ? FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM encryption_wrapped_keys WHERE key_id = ?)", []byte(keyID), wrapped, []byte(keyID))
+	return s.insert(ctx, "add a wrapped key", ErrWrappedKeyExists, s.add, []byte(keyID), wrapped, []byte(keyID))
 }
 
 // Replace adds replacement as the newest wrapped key of the real key ID:
@@ -136,12 +148,13 @@ func (s *WrappedKeyStore) Replace(ctx context.Context, keyID string, old, replac
 	if string(old) == string(replacement) {
 		return fmt.Errorf("%w: the replacement is the wrapped key it replaces", ErrInvalidArgument)
 	}
-	return s.insert(ctx, "replace a wrapped key", ErrWrappedKeyChanged, "INSERT INTO encryption_wrapped_keys (key_id, wrapping, wrapped_key) SELECT l.key_id, l.wrapping + 1, ? FROM encryption_wrapped_keys AS l WHERE l.key_id = ? AND l.wrapped_key = ? AND NOT EXISTS (SELECT 1 FROM encryption_wrapped_keys AS n WHERE n.key_id = l.key_id AND n.wrapping > l.wrapping)", replacement, []byte(keyID), old)
+	return s.insert(ctx, "replace a wrapped key", ErrWrappedKeyChanged, s.replace, replacement, []byte(keyID), old)
 }
 
 // conn takes one connection of the pool for the caller and checks its
 // settings on that connection; what names the caller's work in an error.
-// It fails with [ErrReadUncommitted] unless the isolation level is one that
+// It fails with [ErrUnusableTable] unless the table is a permanent InnoDB
+// table, with [ErrReadUncommitted] unless the isolation level is one that
 // reads committed data only, and, when autocommit is required, with
 // [ErrNoAutocommit] without it.
 func (s *WrappedKeyStore) conn(ctx context.Context, what string, autocommit bool) (*sql.Conn, error) {
@@ -161,6 +174,10 @@ func (s *WrappedKeyStore) conn(ctx context.Context, what string, autocommit bool
 		err = ErrReadUncommitted
 	case autocommit && on != 1:
 		err = ErrNoAutocommit
+	default:
+		// A wrapped key in a temporary table is gone when the session
+		// ends, and it is the only copy of its real key.
+		err = s.opts.usable(ctx, conn, "encryption_wrapped_keys")
 	}
 	if err != nil {
 		_ = conn.Close()

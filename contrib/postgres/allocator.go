@@ -73,9 +73,11 @@
 //
 // The Allocator runs UPDATE on the table directly. The triggers of [Schema]
 // refuse the statements that would hand out slots a second time by mistake:
-// lowering allocated, changing the key ID of a row, deleting a row and
-// truncating the table. They do not stop a role that may disable or drop
-// them, or that raises allocated to block a key. Run the Allocator only in a component
+// lowering allocated, changing the key ID or the limit of a row, deleting a
+// row and truncating the table. They do not stop a role that may disable
+// or drop them, or that raises allocated to block a key.
+// [Allocator.CheckAccount] reports such a role, and guards that are missing
+// or disabled; call it when the component starts. Run the Allocator only in a component
 // that is trusted with the usage record — the process that holds the keys, or
 // an allocation service — and give no other role write access to the table.
 // A pool of its own does not separate privileges; it only keeps a business
@@ -210,9 +212,9 @@ RETURNING g.n, u.allocated`
 
 // Allocator records usage slots in PostgreSQL. It is safe for concurrent use.
 type Allocator struct {
-	db       *sql.DB
-	allocate string
-	mark     watermark
+	db                *sql.DB
+	allocate, account string
+	mark              watermark
 }
 
 // NewAllocator returns an Allocator that uses db. Every connection of db must
@@ -227,7 +229,7 @@ func NewAllocator(db *sql.DB, opts ...Option) (*Allocator, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Allocator{db: db, allocate: o.in(allocate)}, nil
+	return &Allocator{db: db, allocate: o.in(allocate), account: o.in(account)}, nil
 }
 
 // Allocate records up to size more slots for keyID and returns the number

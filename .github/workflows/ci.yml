@@ -127,6 +127,28 @@ jobs:
           go test -count=1 -race ./...
           go mod tidy
           git diff --exit-code -- go.mod go.sum
+      # The target reads its input as a list of steps for two processes on
+      # one usage table of the service above, and checks every answer and
+      # the record.
+      - name: Allocator state fuzz (30s)
+        working-directory: contrib/postgres/integration
+        run: go test -run '^$' -fuzz '^FuzzAllocatorStates$' -fuzztime 30s .
+      # The last step that uses the server: it is killed without a shutdown
+      # while slots are allocated, and started again, three times. No slot
+      # that was handed out may be missing from the record afterwards.
+      - name: Kill the server while slots are allocated
+        working-directory: contrib/postgres/integration
+        env:
+          RESEAL_TEST_POSTGRES_CRASH: docker kill --signal=KILL ${{ job.services.postgres.id }}
+          RESEAL_TEST_POSTGRES_START: docker start ${{ job.services.postgres.id }}
+        run: go test -count=1 -run '^TestGrantsSurviveACrashOfTheServer$' -v .
+      - name: Upload any crashing inputs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-crashers-postgres
+          path: contrib/postgres/integration/testdata/fuzz/
+          if-no-files-found: ignore
 
   mysql:
     name: contrib/mysql
@@ -184,6 +206,26 @@ jobs:
           go test -count=1 -race ./...
           go mod tidy
           git diff --exit-code -- go.mod go.sum
+      # The target reads its input as a list of steps for two processes on
+      # one usage table of the service above, and checks every answer and
+      # the record.
+      - name: Allocator state fuzz (30s)
+        run: go test -run '^$' -fuzz '^FuzzAllocatorStates$' -fuzztime 30s .
+      # The last step that uses the server: it is killed without a shutdown
+      # while slots are allocated, and started again, three times. No slot
+      # that was handed out may be missing from the record afterwards.
+      - name: Kill the server while slots are allocated
+        env:
+          RESEAL_TEST_MYSQL_CRASH: docker kill --signal=KILL ${{ job.services.mysql.id }}
+          RESEAL_TEST_MYSQL_START: docker start ${{ job.services.mysql.id }}
+        run: go test -count=1 -run '^TestGrantsSurviveACrashOfTheServer$' -v .
+      - name: Upload any crashing inputs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-crashers-mysql
+          path: contrib/mysql/testdata/fuzz/
+          if-no-files-found: ignore
 
   sqlite:
     name: contrib/sqlite

@@ -42,6 +42,7 @@ type ledgerDriver struct {
 	updateErr error  // returned by the UPDATE
 	affected  *int64 // when set, reported instead of the rows changed
 	noCount   bool   // RowsAffected fails
+	ddl       string // what SHOW CREATE TABLE answers; empty for a permanent InnoDB table
 }
 
 func (d *ledgerDriver) Connect(context.Context) (driver.Conn, error) { return &ledgerConn{d: d}, nil }
@@ -65,6 +66,9 @@ func (c *ledgerConn) BeginTx(_ context.Context, opts driver.TxOptions) (driver.T
 func (c *ledgerConn) QueryContext(_ context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	c.d.mu.Lock()
 	defer c.d.mu.Unlock()
+	if rows, ok := describe(query, c.d.ddl); ok {
+		return rows, nil
+	}
 	c.d.selects++
 	if c.d.selectErr != nil {
 		return nil, c.d.selectErr
