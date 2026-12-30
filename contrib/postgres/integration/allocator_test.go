@@ -251,23 +251,42 @@ func TestDeclaredLimitMustMatchTheRecord(t *testing.T) {
 	if n, err := a.Allocate(ctx, "k", 100, 10); err != nil || n != 10 {
 		t.Fatalf("got %d, %v", n, err)
 	}
-	// Also after slots were granted, and after the administrator changed
-	// the recorded limit: the old declaration no longer matches.
+	// Also after slots were granted. The recorded limit cannot be changed
+	// to match another declaration.
 	if n, err := a.Allocate(ctx, "k", 4, 10); !errors.Is(err, postgres.ErrNotGranted) || n != 0 {
 		t.Fatalf("got %d, %v", n, err)
 	}
-	if _, err := db.Exec("UPDATE encryption_key_usage SET max_encryptions = 50 WHERE key_id = 'k'"); err != nil {
-		t.Fatal(err)
+	refused(t, db, "lower the limit", "UPDATE encryption_key_usage SET max_encryptions = 50 WHERE key_id = 'k'")
+	refused(t, db, "raise the limit", "UPDATE encryption_key_usage SET max_encryptions = 101 WHERE key_id = 'k'")
+	if n, err := a.Allocate(ctx, "k", 100, 100); err != nil || n != 90 {
+		t.Fatalf("got %d, %v, want the 90 that are left", n, err)
 	}
-	if n, err := a.Allocate(ctx, "k", 100, 10); !errors.Is(err, postgres.ErrNotGranted) || n != 0 {
-		t.Fatalf("got %d, %v", n, err)
+	if allocated(t, db, "k") != 100 {
+		t.Fatalf("allocated %d, want 100", allocated(t, db, "k"))
 	}
-	if n, err := a.Allocate(ctx, "k", 50, 100); err != nil || n != 40 {
-		t.Fatalf("got %d, %v, want the 40 that are left", n, err)
+}
+
+// The limit of a usage record is the one the key was created with.
+func TestLimitOfARecordCannotChange(t *testing.T) {
+	db := openDB(t)
+	addKey(t, db, "k", 10)
+	for name, stmt := range map[string]string{
+		"raise":           "UPDATE encryption_key_usage SET max_encryptions = 11 WHERE key_id = 'k'",
+		"raise to 2^32":   "UPDATE encryption_key_usage SET max_encryptions = 4294967296 WHERE key_id = 'k'",
+		"lower":           "UPDATE encryption_key_usage SET max_encryptions = 9 WHERE key_id = 'k'",
+		"raise all":       "UPDATE encryption_key_usage SET max_encryptions = max_encryptions + 1",
+		"with allocated":  "UPDATE encryption_key_usage SET max_encryptions = 20, allocated = 5 WHERE key_id = 'k'",
+		"upsert":          "INSERT INTO encryption_key_usage (key_id, max_encryptions) VALUES ('k', 20) ON CONFLICT (key_id) DO UPDATE SET max_encryptions = 20",
+		"insert a second": "INSERT INTO encryption_key_usage (key_id, max_encryptions) VALUES ('k', 20)",
+	} {
+		refused(t, db, name, stmt)
 	}
-	if allocated(t, db, "k") != 50 {
-		t.Fatalf("allocated %d, want 50", allocated(t, db, "k"))
+	var limit int64
+	if err := db.QueryRow("SELECT max_encryptions FROM encryption_key_usage WHERE key_id = 'k'").Scan(&limit); err != nil || limit != 10 {
+		t.Fatalf("limit %d, %v, want 10", limit, err)
 	}
+	// The same value is no change.
+	exec(t, db, "UPDATE encryption_key_usage SET max_encryptions = 10, enabled = false WHERE key_id = 'k'")
 }
 
 // While another transaction holds the row, a request waits. When its context
@@ -437,5 +456,48 @@ func TestOnlyAPermanentTableIsTheRecord(t *testing.T) {
 	n, err = a.Allocate(context.Background(), "k", 10, 5)
 	if n != 0 || !errors.Is(err, postgres.ErrNotGranted) || allocated(t, db, "k") != 5 {
 		t.Fatalf("with an unlogged table: got %d, %v, recorded %d", n, err, allocated(t, db, "k"))
+	}
+}
+
+// The commit of an allocation waits for the disk whatever the session sets:
+// a weaker synchronous_commit is replaced for the transaction, a stronger
+// one is kept, and the session's own setting is as before afterwards.
+func TestAllocationCommitsSynchronously(t *testing.T) {
+	admin := openDB(t)
+	addKey(t, admin, "k", 100)
+	// The trigger notes the setting the allocating transaction runs with.
+	for _, statement := range []string{
+		"CREATE TABLE seen_setting (value text NOT NULL)",
+		`CREATE FUNCTION note_setting() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    INSERT INTO seen_setting VALUES (current_setting('synchronous_commit'));
+    RETURN NULL;
+END
+$$`,
+		"CREATE TRIGGER note_setting AFTER UPDATE ON encryption_key_usage FOR EACH ROW EXECUTE FUNCTION note_setting()",
+	} {
+		if _, err := admin.Exec(statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for session, want := range map[string]string{"off": "on", "local": "on", "remote_write": "on", "on": "on", "remote_apply": "remote_apply"} {
+		db := connect(t, os.Getenv("RESEAL_TEST_POSTGRES_DSN"), os.Getenv("RESEAL_TEST_SCHEMA")+"&synchronous_commit="+session)
+		db.SetMaxOpenConns(1)
+		if _, err := admin.Exec("DELETE FROM seen_setting"); err != nil {
+			t.Fatal(err)
+		}
+		if n, err := newAllocator(t, db).Allocate(context.Background(), "k", 100, 5); err != nil || n != 5 {
+			t.Fatalf("%s: got %d, %v", session, n, err)
+		}
+		var during, after string
+		if err := admin.QueryRow("SELECT value FROM seen_setting").Scan(&during); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.QueryRow("SELECT current_setting('synchronous_commit')").Scan(&after); err != nil {
+			t.Fatal(err)
+		}
+		if during != want || after != session {
+			t.Fatalf("session %s: the allocation ran with %s, want %s; the session has %s afterwards", session, during, want, after)
+		}
 	}
 }
