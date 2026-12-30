@@ -44,7 +44,9 @@ type KeySetState struct {
 	// every generation of the earlier ones, each with the same KeyID;
 	// a retired generation stays as a row without permissions. A real key
 	// has one limit: rows of the same KeyID in different key sets declare
-	// the same MaxEncryptions, unless it is 0.
+	// the same MaxEncryptions. A row with CanEncrypt that leaves it 0
+	// declares that the key has no limit; one without CanEncrypt that
+	// leaves it 0 declares nothing.
 	Versions []reseal.KeyMetadata
 	// Lease, when positive, shortens the lease of this state below
 	// EngineConfig.LeaseDuration. It never lengthens it.
@@ -71,7 +73,9 @@ type EngineConfig struct {
 	// Keys resolves the key material of every real key. Required.
 	Keys reseal.KeyProvider
 	// Consume commits one usage slot of a real key, as in
-	// reseal.StaticConfig. Required. UsageBudget.Consume fits.
+	// reseal.StaticConfig: it is called only for generations that declare
+	// MaxEncryptions. Required also when no key set declares one now,
+	// because a later state can. UsageBudget.Consume fits.
 	Consume func(ctx context.Context, req reseal.UsageRequest) error
 	// KeyNames are the key sets the Engine serves. Required, without
 	// duplicates.
@@ -770,7 +774,8 @@ func (e *Engine) disputedSets(answered map[*keySet]*setState) map[*keySet]bool {
 // disputedKeys returns the real keys for which the key sets declare more
 // than one limit, as reseal.NewStatic refuses them in one ledger. It reads
 // the given state of a key set, or the applied one where none is given.
-// Rows without a limit declare nothing.
+// A row that may encrypt declares its limit also when that is 0, none; any
+// other row without a limit declares nothing.
 func (e *Engine) disputedKeys(answered map[*keySet]*setState) map[string]struct{} {
 	declared := make(map[string]uint64)
 	var disputed map[string]struct{}
@@ -785,7 +790,7 @@ func (e *Engine) disputedKeys(answered map[*keySet]*setState) map[string]struct{
 			continue
 		}
 		for _, meta := range st.versions {
-			if meta.MaxEncryptions == 0 {
+			if meta.MaxEncryptions == 0 && !meta.CanEncrypt {
 				continue
 			}
 			if other, ok := declared[meta.KeyID]; ok && other != meta.MaxEncryptions {

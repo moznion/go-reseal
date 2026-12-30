@@ -37,6 +37,9 @@ func TestNewStaticValidation(t *testing.T) {
 		"max above 2^32, ro": {Metadata: []reseal.KeyMetadata{with(ro("pii", "k1", 1), func(m *reseal.KeyMetadata) { m.MaxEncryptions = 1<<32 + 1 })}, Keys: keys},
 		"max differs, alias": {Metadata: []reseal.KeyMetadata{rw("pii", "k1", 1), with(rw("pii2", "k1", 1), func(m *reseal.KeyMetadata) { m.MaxEncryptions = 5 })}, Keys: keys, Consume: consume},
 		"max differs, ro":    {Metadata: []reseal.KeyMetadata{with(ro("pii", "k1", 1), func(m *reseal.KeyMetadata) { m.MaxEncryptions = 5 }), rw("pii2", "k1", 1)}, Keys: keys, Consume: consume},
+		"max on one alias":   {Metadata: []reseal.KeyMetadata{rw("pii", "k1", 1), unlimited("pii2", "k1", 1)}, Keys: keys, Consume: consume},
+		"no max, then a max": {Metadata: []reseal.KeyMetadata{unlimited("pii2", "k1", 1), rw("pii", "k1", 1)}, Keys: keys, Consume: consume},
+		"max on ro alias":    {Metadata: []reseal.KeyMetadata{unlimited("pii", "k1", 1), with(ro("pii2", "k1", 1), func(m *reseal.KeyMetadata) { m.MaxEncryptions = 5 })}, Keys: keys, Consume: consume},
 		"no consume":         {Metadata: []reseal.KeyMetadata{rw("pii", "k1", 1)}, Keys: keys},
 		"no consume, mixed":  {Metadata: []reseal.KeyMetadata{ro("pii", "k1", 1), rw("other", "k2", 1)}, Keys: keys},
 	}
@@ -60,6 +63,8 @@ func TestNewStaticValidation(t *testing.T) {
 		"smallest max":              {Metadata: []reseal.KeyMetadata{with(rw("pii", "k1", 1), func(m *reseal.KeyMetadata) { m.MaxEncryptions = 1 })}, Keys: keys, Consume: consume},
 		"max kept on retired row":   {Metadata: []reseal.KeyMetadata{with(ro("pii", "k1", 1), func(m *reseal.KeyMetadata) { m.MaxEncryptions = 1 << 32 }), rw("pii", "k2", 2)}, Keys: keys, Consume: consume},
 		"alias leaves max unset":    {Metadata: []reseal.KeyMetadata{rw("pii", "k1", 1), ro("pii2", "k1", 1)}, Keys: keys, Consume: consume},
+		"max unset, alias first":    {Metadata: []reseal.KeyMetadata{ro("pii2", "k1", 1), rw("pii", "k1", 1)}, Keys: keys, Consume: consume},
+		"no alias has a max":        {Metadata: []reseal.KeyMetadata{unlimited("pii", "k1", 1), unlimited("pii2", "k1", 1), ro("pii3", "k1", 1)}, Keys: keys},
 		"longest names":             {Metadata: []reseal.KeyMetadata{ro(long, "k1", 0xFFFFFFFF)}, Keys: keys},
 	}
 	for name, cfg := range valid {

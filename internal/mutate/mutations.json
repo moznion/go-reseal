@@ -750,5 +750,19 @@
     "old": "\t\t\t\tif !p.within(p.now(), r.until, r.untilWall) {",
     "new": "\t\t\t\tif p.cache > 0 && !p.within(p.now(), r.until, r.untilWall) {",
     "run": "TestWaitingCallerAsksAgainAfterThePeriod"
+  },
+  {
+    "name": "core: an unlimited writable alias of a limited key is accepted",
+    "module": ".",
+    "file": "static.go",
+    "old": "if meta.MaxEncryptions != 0 || meta.CanEncrypt {",
+    "new": "if meta.MaxEncryptions != 0 {"
+  },
+  {
+    "name": "engine: an unlimited writable alias of a limited key is accepted",
+    "module": ".",
+    "file": "managed/engine.go",
+    "old": "if meta.MaxEncryptions == 0 && !meta.CanEncrypt {",
+    "new": "if meta.MaxEncryptions == 0 {"
   }
 ]

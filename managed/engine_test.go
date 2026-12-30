@@ -1433,7 +1433,23 @@ func TestOneLimitPerRealKey(t *testing.T) {
 	})
 	wantIs(t, err, managed.ErrStoreUnavailable)
 
-	// A row without a limit declares nothing.
+	// A row that may encrypt without a limit disputes the limit of another
+	// key set, whichever of them has it.
+	for name, states := range map[string][]managed.KeySetState{
+		"the second has no limit": {pii(1, 1000), shared(1, 0)},
+		"the first has no limit":  {pii(1, 0), shared(1, 1000)},
+	} {
+		_, err := managed.NewEngine(ctx, managed.EngineConfig{
+			NoMinRevisions: true, Unbound: reseal.AllowUnbound,
+			Store: newStore(states...), Keys: engineKeys, Consume: newCounter(nil).Consume,
+			KeyNames: []string{"pii", "audit"}, LeaseDuration: lease, LoadTimeout: loadTimeout,
+		})
+		if !errors.Is(err, managed.ErrStoreUnavailable) {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+
+	// A row that only decrypts and has no limit declares nothing.
 	f := newEngine(t, newStore(piiV1(), state("audit", 1, retired("audit", "k1", 1), row("audit", "audit1", 2, true))), "pii", "audit")
 	mustEncrypt(t, f.e, email, "v")
 	mustEncrypt(t, f.e, audit, "v")
@@ -1477,6 +1493,41 @@ func TestOneLimitPerRealKey(t *testing.T) {
 	for _, name := range []string{"pii", "audit"} {
 		if got, _ := f.e.Status(name); got.Revision != 2 {
 			t.Fatalf("%s: %+v", name, got)
+		}
+	}
+}
+
+// A Refresh that brings a key set that seals without a limit with a real
+// key that is limited elsewhere, or the other way round, applies neither.
+func TestRefreshRefusesAnUnlimitedAlias(t *testing.T) {
+	audit := reseal.Scope{ID: "log.actor.v1", KeyName: "audit"}
+	of := func(name string, revision, limit uint64) managed.KeySetState {
+		r := row(name, "k1", 1, true)
+		r.MaxEncryptions = limit
+		return state(name, revision, r)
+	}
+	for name, limits := range map[string]struct{ before, after uint64 }{
+		"the limit is gone": {1000, 0},
+		"the limit is new":  {0, 1000},
+	} {
+		f := newEngine(t, newStore(of("pii", 1, limits.before), of("audit", 1, limits.before)), "pii", "audit")
+		f.store.put(of("audit", 2, limits.after))
+		wantIs(t, f.e.Refresh(ctx), managed.ErrStoreUnavailable)
+		for _, set := range []string{"pii", "audit"} {
+			if got, _ := f.e.Status(set); got.Revision != 1 || got.Conflict {
+				t.Fatalf("%s, %s: %+v", name, set, got)
+			}
+		}
+		// The states from before stay in effect until their lease ends.
+		mustEncrypt(t, f.e, email, "v")
+		mustEncrypt(t, f.e, audit, "v")
+		// Both declare the same again.
+		f.store.put(of("pii", 2, limits.after))
+		refresh(t, f.e)
+		for _, set := range []string{"pii", "audit"} {
+			if got, _ := f.e.Status(set); got.Revision != 2 {
+				t.Fatalf("%s, %s: %+v", name, set, got)
+			}
 		}
 	}
 }

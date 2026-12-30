@@ -183,12 +183,17 @@ uses the real key.
 
 Declare the limit of each encryption key in `KeyMetadata.MaxEncryptions`
 (at most 2^32). `NewStatic` rejects a value above 2^32 and different values
-for the same `KeyID`. The `Engine` does not count: the
+for the same `KeyID`. A row with `CanEncrypt` and `MaxEncryptions` 0 declares
+that the key has no limit, so it is rejected next to a row of the same `KeyID`
+that declares one, also when the latter only decrypts. A row without
+`CanEncrypt` may leave it 0. A `managed.Engine` applies the same rule to its
+key sets, at the start and on every refresh. The `Engine` does not count: the
 number of slots that `Consume` grants for the key over its whole life must
 stay within the declared limit.
 
 The `Engine` calls `Consume(ctx, UsageRequest{KeyID, MaxEncryptions})`
-exactly once immediately before each seal. `MaxEncryptions` is the declared
+exactly once immediately before each seal of a generation that declares a
+limit, and not for any other. `MaxEncryptions` is the declared
 limit of the key, so your implementation can compare it with the limit in its
 own durable ledger and refuse the slot when they disagree. If it returns an error, nothing is sealed (`ErrUsageDenied`). A granted
 slot is never given back — not when the deadline or the context ends while
@@ -963,7 +968,10 @@ store the application must survive.
   concurrent use, as is `Consume`. Nothing is encrypted under a key of 32
   zero bytes, which a provider returns when it reports no error for a key
   it did not find.
-- The usage limit described above.
+- The usage limit described above. Separate ledgers that use the same real
+  key all declare the same limit for it, or all none: an Engine compares only
+  the rows it is given, and a ledger without the limit seals without taking
+  slots.
 - A process that holds usage slots is not copied while it runs. A restored
   snapshot of a virtual machine or a container, a clone or a checkpoint of
   the process has the same slots in memory a second time, and both copies

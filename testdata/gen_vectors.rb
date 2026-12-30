@@ -5,7 +5,14 @@
 # written. Test-only keys and fixed nonces, so that a run gives the same
 # bytes every time.
 #
-#   ruby testdata/gen_vectors.rb > testdata/v1_vectors.json
+# Write to a temporary file and compare it with the committed one, so that a
+# run that fails leaves the committed vectors alone:
+#
+#   ruby testdata/gen_vectors.rb > "${TMPDIR:-/tmp}/v1_vectors.json" &&
+#     cmp "${TMPDIR:-/tmp}/v1_vectors.json" testdata/v1_vectors.json
+#
+# Tested with Ruby 4.0.10, its openssl gem 4.0.2 and OpenSSL 3.5.5. The
+# script needs Ruby 3.0 or later; the Ruby 2.6 of macOS cannot parse it.
 #
 # From the first release on, the committed vectors are never generated
 # again.

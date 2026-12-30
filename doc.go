@@ -43,12 +43,11 @@
 // The 192-bit nonces need no limit on the number of values under one real
 // key. A ledger may declare one all the same, of at most 2^32, in
 // KeyMetadata.MaxEncryptions: it is the total over every process, alias and
-// generation that uses the key. A row without a limit takes no usage slot.
+// generation that uses the key. A generation without a limit takes no usage slot.
 //
-// The Engine does not count. It calls StaticConfig.Consume once, immediately
-// before every seal, with the real key ID and its declared limit
-// ([UsageRequest]). Whoever supplies Consume
-// guarantees that the total number of granted slots stays within the declared
+// The Engine does not count. For a generation that declares a limit it calls
+// StaticConfig.Consume once, immediately before every seal, with the real key
+// ID and the limit ([UsageRequest]). Whoever supplies Consume guarantees that the total number of granted slots stays within the declared
 // limit, including across restarts and replicas. The package ships no
 // implementation of Consume.
 //

@@ -70,8 +70,12 @@ type KeyMetadata struct {
 	// alias and restart, at most 2^32. It may be 0: the 192-bit nonces of
 	// the format need no limit, and the Engine then calls Consume for no
 	// encryption of the generation. Rows that share a KeyID must declare
-	// the same value or leave it 0.
+	// the same value. A row with CanEncrypt that leaves it 0 declares that
+	// the key has no limit; a row without CanEncrypt that leaves it 0
+	// declares nothing.
 	//
+	// NewStatic compares the rows of one ledger only: the same rule holds
+	// between separate ledgers that use the key, and the operator keeps it.
 	// NewStatic validates the declaration and the Engine passes it to
 	// StaticConfig.Consume in every UsageRequest. The Engine does not count:
 	// the supplier of Consume keeps the slots it grants for the key within
@@ -128,13 +132,16 @@ type StaticConfig struct {
 	// Consume commits one usage slot of the real key req.KeyID and returns
 	// nil, or returns an error without granting a slot. It is required when
 	// a row with CanEncrypt declares MaxEncryptions, and must be safe for
-	// concurrent use.
+	// concurrent use. A ledger whose rows with CanEncrypt all leave
+	// MaxEncryptions 0 may omit it.
 	//
-	// The Engine calls it exactly once immediately before each seal and never
-	// gives a slot back, even when the operation fails afterwards. The
-	// supplier guarantees that the slots granted for one real key, summed
-	// over all processes, aliases and restarts, never exceed
-	// req.MaxEncryptions.
+	// The Engine calls it exactly once immediately before each seal of a
+	// generation that declares MaxEncryptions. It does not call it for a
+	// generation without a limit, also when Consume is set, so Consume is no
+	// hook that sees every write. The Engine never gives a slot back, even
+	// when the operation fails afterwards. The supplier guarantees that the
+	// slots granted for one real key, summed over all processes, aliases and
+	// restarts, never exceed req.MaxEncryptions.
 	Consume func(ctx context.Context, req UsageRequest) error
 	// Unbound says what the Engine does with a Scope that Scope.BoundTo
 	// did not build. The zero value, RefuseUnbound, refuses it: every
@@ -223,7 +230,7 @@ func newStatic(cfg StaticConfig, now func() time.Time) (*Engine, error) {
 		return nil, errorf(ErrInvalidConfig, "unknown policy for unbound scopes")
 	}
 	sets := make(map[string]*keySet)
-	declared := make(map[string]uint64) // KeyID to its non-zero MaxEncryptions
+	declared := make(map[string]uint64) // KeyID to the MaxEncryptions its rows declare
 	type setKey struct{ keyName, keyID string }
 	usedKeyIDs := make(map[setKey]struct{}) // key IDs already used in a key set
 	for i, meta := range cfg.Metadata {
@@ -250,7 +257,9 @@ func newStatic(cfg StaticConfig, now func() time.Time) (*Engine, error) {
 		if meta.MaxEncryptions > maxEncryptionsPerKey {
 			return nil, errorf(ErrInvalidConfig, "metadata[%d]: max encryptions exceeds 2^32", i)
 		}
-		if meta.MaxEncryptions != 0 {
+		// A row that may encrypt declares its limit also when that is 0,
+		// none: next to a limited row it would seal past the limit.
+		if meta.MaxEncryptions != 0 || meta.CanEncrypt {
 			if other, ok := declared[meta.KeyID]; ok && other != meta.MaxEncryptions {
 				return nil, errorf(ErrInvalidConfig, "metadata[%d]: max encryptions differs from another row of the same key ID", i)
 			}
