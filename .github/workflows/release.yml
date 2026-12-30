@@ -1,0 +1,97 @@
+name: Release
+
+# A tag publishes one module: v1.2.3 the root module, contrib/awskms/v1.2.3
+# the module in contrib/awskms. The release holds the source of the module,
+# its SBOM and their SHA-256 sums. The source and the SBOM are attested:
+# a statement signed through Sigstore with the identity of this workflow
+# says which commit and which run produced them (SLSA provenance).
+#
+#   gh attestation verify <file> --repo moznion/go-reseal
+on:
+  push:
+    tags:
+      - "v*"
+      - "contrib/**/v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write # the release
+      id-token: write # the Sigstore signature
+      attestations: write
+    env:
+      # A tag name is not put into a script as text.
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          check-latest: true
+          cache: false
+
+      # A module with a replace directive, or whose path does not carry the
+      # major version of the tag, cannot be required by another module at
+      # this tag.
+      - name: Read the module and the version from the tag
+        id: tag
+        run: .github/scripts/release-check.sh "$TAG" >> "$GITHUB_OUTPUT"
+
+      # A release is made of reviewed code only.
+      - name: The commit is on main
+        run: git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+
+      - name: Verify the dependencies
+        working-directory: ${{ steps.tag.outputs.dir }}
+        run: go mod verify
+      - name: Vet and tests
+        working-directory: ${{ steps.tag.outputs.dir }}
+        run: |
+          go vet ./...
+          go test -count=1 ./...
+      - name: govulncheck
+        working-directory: ${{ steps.tag.outputs.dir }}
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+
+      - name: Build the source archive and the SBOM
+        id: assets
+        env:
+          DIR: ${{ steps.tag.outputs.dir }}
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          base=$(.github/scripts/release-assets.sh "$DIR" "$VERSION" dist | tail -n 1)
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+
+      - name: Attest the source archive and the SBOM
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/${{ steps.assets.outputs.base }}.tar.gz
+            dist/${{ steps.assets.outputs.base }}.cdx.json
+      - name: Attest the SBOM as the contents of the source archive
+        uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+        with:
+          subject-path: dist/${{ steps.assets.outputs.base }}.tar.gz
+          sbom-path: dist/${{ steps.assets.outputs.base }}.cdx.json
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRERELEASE: ${{ steps.tag.outputs.prerelease }}
+        run: |
+          gh release create "$TAG" dist/* \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --generate-notes \
+            ${PRERELEASE:+--prerelease}

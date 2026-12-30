@@ -80,7 +80,7 @@ func TestLedgerIsCopied(t *testing.T) {
 	keys := keysOf(map[string]byte{"k1": 1, "k2": 2})
 	budget := budgetOf(map[string]int{"k1": 10, "k2": 10})
 	rows := []reseal.KeyMetadata{ro("pii", "k1", 1), rw("pii", "k2", 2)}
-	cfg := reseal.StaticConfig{Metadata: rows, Keys: keys, Consume: budget.Consume}
+	cfg := reseal.StaticConfig{Unbound: reseal.AllowUnbound, Metadata: rows, Keys: keys, Consume: budget.Consume}
 	clock := newClock()
 	e, err := reseal.NewStaticWithClock(cfg, clock.Now)
 	noErr(t, err)

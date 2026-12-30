@@ -158,6 +158,10 @@ type StaticConfig struct {
 	// over all processes, aliases and restarts, never exceed
 	// req.MaxEncryptions.
 	Consume func(ctx context.Context, req UsageRequest) error
+	// Unbound says what the Engine does with a Scope that Scope.BoundTo
+	// did not build. The zero value, RefuseUnbound, refuses it: every
+	// value is then bound to its record.
+	Unbound UnboundScopes
 }
 
 // UsageRequest asks for one usage slot of a real key.
@@ -206,6 +210,7 @@ type Engine struct {
 	identity sealed.KeyRegistry
 	consume  func(ctx context.Context, req UsageRequest) error
 	now      func() time.Time
+	unbound  UnboundScopes
 }
 
 // NewStatic validates and copies the ledger of cfg and returns an Engine.
@@ -237,6 +242,9 @@ func newStatic(cfg StaticConfig, now func() time.Time) (*Engine, error) {
 	}
 	if cfg.Keys == nil {
 		return nil, errorf(ErrInvalidConfig, "keys is nil")
+	}
+	if !cfg.Unbound.Valid() {
+		return nil, errorf(ErrInvalidConfig, "unknown policy for unbound scopes")
 	}
 	sets := make(map[string]*keySet)
 	declared := make(map[string]uint64) // KeyID to its non-zero MaxEncryptions
@@ -307,5 +315,5 @@ func newStatic(cfg StaticConfig, now func() time.Time) (*Engine, error) {
 		usedKeyIDs[setKey{meta.KeyName, meta.KeyID}] = struct{}{}
 	}
 	revoke, _ := cfg.Keys.(RevocableKeyProvider)
-	return &Engine{sets: sets, keys: cfg.Keys, revoke: revoke, consume: cfg.Consume, now: now}, nil
+	return &Engine{sets: sets, keys: cfg.Keys, revoke: revoke, consume: cfg.Consume, now: now, unbound: cfg.Unbound}, nil
 }
