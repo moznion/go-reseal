@@ -18,9 +18,9 @@
 // A ciphertext is a 6-byte header followed by a scheme-specific payload:
 //
 //	[0:1] format version, 0x01
-//	[1:2] scheme ID, 0x01 = local AES-256-GCM
+//	[1:2] scheme ID, 0x01 = local AES-256-GCM, 0x02 = local XAES-256-GCM
 //	[2:6] key generation, unsigned 32-bit big endian, 0 is reserved
-//	[6:]  12-byte nonce, ciphertext, 16-byte tag
+//	[6:]  nonce (12 bytes with scheme 0x01, 24 with 0x02), ciphertext, 16-byte tag
 //
 // The byte range [2:6] is stable across schemes so that maintenance jobs can
 // select rotation candidates by generation. The header is not authenticated
@@ -35,10 +35,16 @@
 // FORMAT.md in the repository is the reference for the format and lists the
 // fixed test vectors.
 //
-// A plaintext is at most 1 MiB; a v1 ciphertext is at most 1 MiB + 34 bytes.
+// A plaintext is at most 1 MiB; a v1 ciphertext is at most 1 MiB + 34 bytes
+// with scheme 0x01 and 1 MiB + 46 bytes with scheme 0x02.
 // Empty plaintexts are valid and decrypt to an empty, non-nil slice.
 //
 // # Usage limit
+//
+// A generation seals with the scheme of its row, KeyMetadata.Scheme. With
+// SchemeXAES256GCM, whose nonce has 192 random bits, a row may declare no
+// limit, and its encryptions take no usage slot. The rest of this section is
+// about rows with a limit.
 //
 // AES-GCM with random nonces must not seal more than 2^32 messages under one
 // real key, summed over every process, alias and generation that uses it.

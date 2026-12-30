@@ -38,7 +38,14 @@
 // reports an error: a record that starts again from zero would hand out
 // slots a second time. For the same reason the file must not be restored
 // to an older state; after a loss or a restore, stop encrypting with the
-// affected keys and switch to new ones.
+// affected keys and switch to new ones. The Allocator remembers the highest
+// record it saw committed for each real key, and reports
+// [ErrRecordWentBack] for the key from then on when the record shows less.
+// This finds only what the running process saw: a process that starts
+// after the restore is not covered. Neither is a file that is written over
+// in place while a process has it open, which SQLite does not support: the
+// process can go on with the pages it holds in memory, and then sees
+// nothing of the older record.
 //
 // The Allocator recognizes its file by device and inode number. A file
 // system can give the number of a removed file to the next file that is
@@ -48,11 +55,19 @@
 //
 // # Transactions
 //
-// Each allocation runs on one connection: it sets synchronous to FULL, so
-// that a commit is on disk before it counts, starts the transaction with
-// BEGIN IMMEDIATE, so that the write lock is held before the record is
-// read, and commits. Set a busy timeout in the connection settings; without
-// one a request fails at once while another process writes.
+// Each allocation runs on one connection: it sets synchronous to EXTRA and
+// fullfsync to ON, so that a commit is on disk before it counts, starts the
+// transaction with BEGIN IMMEDIATE, so that the write lock is held before
+// the record is read, and commits. FULL is not enough: with a journal that
+// is deleted at the commit, a loss of power right after it can bring the
+// journal back, and SQLite then rolls the commit back. fullfsync makes
+// macOS flush the drive's cache; elsewhere it changes nothing. Set a busy
+// timeout in the connection settings; without one a request fails at once
+// while another process writes.
+//
+// Open the file with SQLite's file locking: with nolock=1 or a VFS that
+// does not lock, two processes overwrite each other's allocations, and the
+// Allocator cannot see that setting.
 //
 // The connection must keep its journal on disk: the Allocator grants
 // nothing unless journal_mode is DELETE, TRUNCATE, PERSIST or WAL. With OFF
@@ -98,6 +113,12 @@
 // access to the file and its directory only to the account that runs the
 // component trusted with the usage record.
 //
+// The triggers of [Schema] refuse the statements that would hand out slots
+// a second time by mistake: lowering allocated, changing the key ID or the
+// limit of a row, deleting a row, and inserting a row for a key that has
+// one, also with OR REPLACE. They guard against mistakes, not against a process that
+// may change the schema of the file.
+//
 // # Errors
 //
 // Errors other than the classes below wrap the driver's error, which can
@@ -124,6 +145,7 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+	"io/fs"
 	"math"
 	"os"
 	"strings"
@@ -131,12 +153,14 @@ import (
 	"unicode/utf8"
 )
 
-// Schema is the DDL of the table the Allocator uses, one statement. Run it
-// once when the usage file is set up; the Allocator never creates or alters
-// the table.
-//
 //go:embed schema.sql
-var Schema string
+var schema string
+
+// Schema is the DDL of the table the Allocator uses, with the triggers that
+// keep its record from going back: one statement per element, to be run in
+// order, once, when the usage file is set up. The Allocator never creates
+// or alters the table.
+var Schema = statements(schema)
 
 // Error classes of this package, for use with [errors.Is].
 var (
@@ -148,6 +172,13 @@ var (
 	// no row, is disabled, has reached its limit, or is recorded with a
 	// limit other than the declared one.
 	ErrNotGranted = errors.New("reseal/sqlite: no usage slot granted")
+	// ErrRecordWentBack reports that the usage record of the key shows
+	// fewer allocated slots than this process saw committed: the file
+	// was restored to an older state or lost commits. Slots that were
+	// handed out would be handed out again, so the Allocator grants nothing
+	// for the key until the process ends. Stop encrypting with the key and
+	// switch to a new one.
+	ErrRecordWentBack = errors.New("reseal/sqlite: the usage record went back")
 	// ErrUnusableFile reports that the usage file is not the dedicated,
 	// existing file the Allocator was configured with: it is missing, was
 	// replaced, is in memory, is shared with the application, has no usage
@@ -157,6 +188,9 @@ var (
 
 // maxLimit is the highest limit a real key can have: 2^32 encryptions.
 const maxLimit = 1 << 32
+
+// synchronousExtra is what PRAGMA synchronous reports for EXTRA.
+const synchronousExtra = 3
 
 // rollbackTimeout bounds the ROLLBACK after a failure; the request's own
 // context may have ended by then.
@@ -197,6 +231,7 @@ type Config struct {
 type Allocator struct {
 	db   *sql.DB
 	file os.FileInfo
+	mark watermark
 }
 
 // NewAllocator checks the usage file and returns an Allocator that uses it.
@@ -215,7 +250,14 @@ func NewAllocator(ctx context.Context, cfg Config) (*Allocator, error) {
 		return nil, fmt.Errorf("%w: the file does not exist or is not a regular file", ErrUnusableFile)
 	}
 	for _, other := range cfg.OtherFiles {
-		if info, err := os.Stat(other); err == nil && os.SameFile(file, info) {
+		info, err := os.Stat(other)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			// The application has not created its database yet.
+		case err != nil:
+			// A file that cannot be examined may be the usage file.
+			return nil, fmt.Errorf("%w: a database of the application cannot be examined", ErrUnusableFile)
+		case os.SameFile(file, info):
 			return nil, fmt.Errorf("%w: the file is also a database of the application", ErrUnusableFile)
 		}
 	}
@@ -282,6 +324,51 @@ func (a *Allocator) checkConn(ctx context.Context, conn *sql.Conn) error {
 	return nil
 }
 
+// durable makes the connection write its commits through to disk, and
+// fails when it cannot or when the file has no journal on disk. The caller
+// runs it before its transaction: the settings belong to the connection
+// and cannot change inside one.
+func durable(ctx context.Context, conn *sql.Conn) error {
+	// A commit must be on disk before what it records is used. EXTRA also
+	// syncs the directory after a journal was deleted: with FULL, a loss of
+	// power can bring the journal back and undo the commit. The setting
+	// belongs to the connection and cannot change inside a transaction.
+	if _, err := conn.ExecContext(ctx, "PRAGMA synchronous = EXTRA"); err != nil {
+		return fmt.Errorf("reseal/sqlite: set synchronous: %w", err)
+	}
+	var synchronous int
+	if err := conn.QueryRowContext(ctx, "PRAGMA synchronous").Scan(&synchronous); err != nil {
+		return fmt.Errorf("reseal/sqlite: read synchronous: %w", err)
+	}
+	if synchronous != synchronousExtra {
+		return errors.New("reseal/sqlite: the connection does not write commits through to disk: synchronous must be EXTRA")
+	}
+	// On macOS fsync leaves the data in the drive's cache; F_FULLFSYNC,
+	// which this setting selects, does not. Elsewhere it has no effect.
+	if _, err := conn.ExecContext(ctx, "PRAGMA fullfsync = ON"); err != nil {
+		return fmt.Errorf("reseal/sqlite: set fullfsync: %w", err)
+	}
+	var fullfsync int
+	if err := conn.QueryRowContext(ctx, "PRAGMA fullfsync").Scan(&fullfsync); err != nil {
+		return fmt.Errorf("reseal/sqlite: read fullfsync: %w", err)
+	}
+	if fullfsync != 1 {
+		return errors.New("reseal/sqlite: the connection does not write commits through to disk: fullfsync must be on")
+	}
+	// Without a journal on disk a commit is not atomic, and a crash in
+	// the middle of one can leave the record corrupt.
+	var journal string
+	if err := conn.QueryRowContext(ctx, "PRAGMA main.journal_mode").Scan(&journal); err != nil {
+		return fmt.Errorf("reseal/sqlite: read journal_mode: %w", err)
+	}
+	switch strings.ToLower(journal) {
+	case "delete", "truncate", "persist", "wal":
+	default:
+		return errors.New("reseal/sqlite: the connection keeps no journal on disk: journal_mode must be DELETE, TRUNCATE, PERSIST or WAL")
+	}
+	return nil
+}
+
 // Allocate records up to size more slots for keyID and returns the number
 // recorded, which is at least 1 and at most size. It grants only when
 // maxEncryptions, the limit the caller's ledger declares, equals the limit
@@ -293,8 +380,10 @@ func (a *Allocator) checkConn(ctx context.Context, conn *sql.Conn) error {
 // the file may have recorded them, and they are then lost.
 //
 // It returns ErrNotGranted when the key is unknown, disabled or exhausted, or
-// when the limits differ, and ErrUnusableFile when the file is no longer
-// the one found at start. Other errors wrap the driver's error and can
+// when the limits differ, ErrUnusableFile when the file is no longer
+// the one found at start, and [ErrRecordWentBack] when the record of the
+// key shows fewer slots than this Allocator saw committed, from then on for
+// every call. Other errors wrap the driver's error and can
 // contain file paths or SQL details.
 func (a *Allocator) Allocate(ctx context.Context, keyID string, maxEncryptions, size uint64) (granted uint64, err error) {
 	if keyID == "" || !utf8.ValidString(keyID) || strings.ContainsRune(keyID, 0) {
@@ -306,6 +395,9 @@ func (a *Allocator) Allocate(ctx context.Context, keyID string, maxEncryptions, 
 	if size < 1 || size > math.MaxInt64 {
 		return 0, fmt.Errorf("%w: size must be 1 to 2^63-1", ErrInvalidArgument)
 	}
+	if a.mark.wentBack(keyID) {
+		return 0, ErrRecordWentBack
+	}
 	conn, err := a.db.Conn(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("reseal/sqlite: connect: %w", err)
@@ -314,34 +406,15 @@ func (a *Allocator) Allocate(ctx context.Context, keyID string, maxEncryptions, 
 	if err := a.checkConn(ctx, conn); err != nil {
 		return 0, err
 	}
-	// A commit must be on disk before its slots are used. The setting
-	// belongs to the connection and cannot change inside a transaction.
-	if _, err := conn.ExecContext(ctx, "PRAGMA synchronous = FULL"); err != nil {
-		return 0, fmt.Errorf("reseal/sqlite: set synchronous: %w", err)
-	}
-	var synchronous int
-	if err := conn.QueryRowContext(ctx, "PRAGMA synchronous").Scan(&synchronous); err != nil {
-		return 0, fmt.Errorf("reseal/sqlite: read synchronous: %w", err)
-	}
-	if synchronous < 2 {
-		return 0, errors.New("reseal/sqlite: the connection does not write commits through to disk")
-	}
-	// Without a journal on disk a commit is not atomic, and a crash in
-	// the middle of one can leave the record corrupt.
-	var journal string
-	if err := conn.QueryRowContext(ctx, "PRAGMA main.journal_mode").Scan(&journal); err != nil {
-		return 0, fmt.Errorf("reseal/sqlite: read journal_mode: %w", err)
-	}
-	switch strings.ToLower(journal) {
-	case "delete", "truncate", "persist", "wal":
-	default:
-		return 0, errors.New("reseal/sqlite: the connection keeps no journal on disk: journal_mode must be DELETE, TRUNCATE, PERSIST or WAL")
+	if err := durable(ctx, conn); err != nil {
+		return 0, err
 	}
 
 	// The transaction is the connection's, so BEGIN, the statements and
 	// COMMIT all run on this one connection. IMMEDIATE takes the write lock
 	// before the record is read.
 	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		a.abandonBegin(ctx, conn)
 		return 0, fmt.Errorf("reseal/sqlite: begin: %w", err)
 	}
 	defer func() {
@@ -356,6 +429,9 @@ func (a *Allocator) Allocate(ctx context.Context, keyID string, maxEncryptions, 
 		return 0, fmt.Errorf("%w: key is unknown", ErrNotGranted)
 	case err != nil:
 		return 0, fmt.Errorf("reseal/sqlite: read: %w", err)
+	}
+	if a.mark.check(keyID, allocated) {
+		return 0, ErrRecordWentBack
 	}
 	if limit < 1 || limit > maxLimit || allocated < 0 || allocated > limit || (enabled != 0 && enabled != 1) {
 		return 0, errors.New("reseal/sqlite: the usage record of the key is out of range")
@@ -378,7 +454,23 @@ func (a *Allocator) Allocate(ctx context.Context, keyID string, maxEncryptions, 
 	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
 		return 0, fmt.Errorf("reseal/sqlite: commit: %w", err)
 	}
+	a.mark.raise(keyID, allocated+int64(n))
 	return n, nil
+}
+
+// abandonBegin cleans up after a BEGIN that reported an error. A driver
+// that stops waiting when the context ends can report an error for a BEGIN
+// that SQLite carried out; the connection would then go back to the pool
+// with the write lock held, and every process of the host would find the
+// file busy. A ROLLBACK ends such a transaction. When it fails, there was
+// none — unless the context ended, in which case nothing is known about
+// the connection and it is not used again.
+func (a *Allocator) abandonBegin(ctx context.Context, conn *sql.Conn) {
+	bg, cancel := context.WithTimeout(context.Background(), rollbackTimeout)
+	defer cancel()
+	if _, err := conn.ExecContext(bg, "ROLLBACK"); err != nil && ctx.Err() != nil {
+		_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+	}
 }
 
 // rollback ends the transaction of a failed request. A connection whose

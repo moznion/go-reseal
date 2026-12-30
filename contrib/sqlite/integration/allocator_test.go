@@ -44,8 +44,10 @@ func setUp(t *testing.T) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "encryption_usage.db")
 	db := open(t, path, "rwc")
-	if _, err := db.Exec(sqlite.Schema); err != nil {
-		t.Fatal(err)
+	for _, statement := range sqlite.Schema {
+		if _, err := db.Exec(statement); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
@@ -265,12 +267,40 @@ func TestDeclaredLimitMustMatchTheRecord(t *testing.T) {
 	if n, err := a.Allocate(ctx, "k", 100, 10); err != nil || n != 10 {
 		t.Fatalf("got %d, %v", n, err)
 	}
-	exec(t, db, "UPDATE encryption_key_usage SET max_encryptions = 50 WHERE key_id = 'k'")
-	n, err := a.Allocate(ctx, "k", 100, 10)
-	notGranted(t, "old limit", n, err)
-	if n, err := a.Allocate(ctx, "k", 50, 100); err != nil || n != 40 {
-		t.Fatalf("got %d, %v, want the 40 that are left", n, err)
+	// The recorded limit cannot be changed to match another declaration.
+	refused(t, db, "lower the limit", "UPDATE encryption_key_usage SET max_encryptions = 50 WHERE key_id = 'k'")
+	refused(t, db, "raise the limit", "UPDATE encryption_key_usage SET max_encryptions = 101 WHERE key_id = 'k'")
+	n, err := a.Allocate(ctx, "k", 50, 10)
+	notGranted(t, "another limit", n, err)
+	if n, err := a.Allocate(ctx, "k", 100, 100); err != nil || n != 90 {
+		t.Fatalf("got %d, %v, want the 90 that are left", n, err)
 	}
+}
+
+// The limit of a usage record is the one the key was created with.
+func TestLimitOfARecordCannotChange(t *testing.T) {
+	path := setUp(t)
+	db := open(t, path, "rw")
+	addKey(t, db, "k", 10)
+	for name, stmt := range map[string]string{
+		"raise":           "UPDATE encryption_key_usage SET max_encryptions = 11 WHERE key_id = 'k'",
+		"raise to 2^32":   "UPDATE encryption_key_usage SET max_encryptions = 4294967296 WHERE key_id = 'k'",
+		"lower":           "UPDATE encryption_key_usage SET max_encryptions = 9 WHERE key_id = 'k'",
+		"raise all":       "UPDATE encryption_key_usage SET max_encryptions = max_encryptions + 1",
+		"with allocated":  "UPDATE encryption_key_usage SET max_encryptions = 20, allocated = 5 WHERE key_id = 'k'",
+		"or replace":      "UPDATE OR REPLACE encryption_key_usage SET max_encryptions = 20 WHERE key_id = 'k'",
+		"upsert":          "INSERT INTO encryption_key_usage (key_id, max_encryptions) VALUES ('k', 20) ON CONFLICT (key_id) DO UPDATE SET max_encryptions = 20",
+		"replace":         "INSERT OR REPLACE INTO encryption_key_usage (key_id, max_encryptions) VALUES ('k', 20)",
+		"insert a second": "INSERT INTO encryption_key_usage (key_id, max_encryptions) VALUES ('k', 20)",
+	} {
+		refused(t, db, name, stmt)
+	}
+	var limit int64
+	if err := db.QueryRow("SELECT max_encryptions FROM encryption_key_usage WHERE key_id = 'k'").Scan(&limit); err != nil || limit != 10 {
+		t.Fatalf("limit %d, %v, want 10", limit, err)
+	}
+	// The same value is no change.
+	exec(t, db, "UPDATE encryption_key_usage SET max_encryptions = 10, enabled = 0 WHERE key_id = 'k'")
 }
 
 // The application holds the write lock of its own database, in a file of
@@ -390,8 +420,11 @@ func TestNothingIsCreated(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = memory.Close() }()
-	if _, err := memory.Exec(sqlite.Schema); err != nil {
-		t.Fatal(err)
+	memory.SetMaxOpenConns(1) // every connection has a database of its own
+	for _, statement := range sqlite.Schema {
+		if _, err := memory.Exec(statement); err != nil {
+			t.Fatal(err)
+		}
 	}
 	_, err = sqlite.NewAllocator(ctx, sqlite.Config{DB: memory, Path: path})
 	unusable(t, "in-memory database", err)
@@ -431,7 +464,9 @@ func TestRemovedOrReplacedFileStopsAllocation(t *testing.T) {
 	// A new file at the same path, with the table and a row that starts at
 	// zero: an older backup, or a set-up run by mistake.
 	fresh := open(t, path, "rwc")
-	exec(t, fresh, sqlite.Schema)
+	for _, statement := range sqlite.Schema {
+		exec(t, fresh, statement)
+	}
 	addKey(t, fresh, "k", 100)
 	_, err = a.Allocate(ctx, "k", 100, 10)
 	unusable(t, "replaced file", err)
@@ -522,7 +557,7 @@ func TestRefusalEndsItsTransaction(t *testing.T) {
 
 // The Allocator makes its connection write commits through to disk, also
 // when the pool was opened with a weaker setting.
-func TestSynchronousIsFull(t *testing.T) {
+func TestSynchronousIsExtra(t *testing.T) {
 	path := setUp(t)
 	for _, mode := range []string{"DELETE", "WAL"} {
 		db := open(t, path, "rw", "synchronous(OFF)", "journal_mode("+mode+")")
@@ -532,12 +567,16 @@ func TestSynchronousIsFull(t *testing.T) {
 			t.Fatalf("%s: synchronous %d, %v before", mode, before, err)
 		}
 		a := newAllocator(t, db, path)
-		exec(t, db, "INSERT OR IGNORE INTO encryption_key_usage (key_id, max_encryptions) VALUES ('k', 100)")
+		exec(t, db, "INSERT INTO encryption_key_usage (key_id, max_encryptions) SELECT 'k', 100 WHERE NOT EXISTS (SELECT 1 FROM encryption_key_usage WHERE key_id = 'k')")
 		if n, err := a.Allocate(ctx, "k", 100, 10); err != nil || n != 10 {
 			t.Fatalf("%s: got %d, %v", mode, n, err)
 		}
-		if err := db.QueryRow("PRAGMA synchronous").Scan(&after); err != nil || after != 2 {
-			t.Fatalf("%s: synchronous %d, %v after, want 2 (FULL)", mode, after, err)
+		if err := db.QueryRow("PRAGMA synchronous").Scan(&after); err != nil || after != 3 {
+			t.Fatalf("%s: synchronous %d, %v after, want 3 (EXTRA)", mode, after, err)
+		}
+		var fullfsync int
+		if err := db.QueryRow("PRAGMA fullfsync").Scan(&fullfsync); err != nil || fullfsync != 1 {
+			t.Fatalf("%s: fullfsync %d, %v after, want 1", mode, fullfsync, err)
 		}
 		_ = db.Close()
 	}
@@ -588,6 +627,50 @@ func TestSchemaConstraints(t *testing.T) {
 	}
 }
 
+// The triggers refuse every statement that would let the record of a real
+// key go back, whatever the settings of the connection, and leave the
+// statements of the Allocator and the administrator alone.
+func TestRecordNeverGoesBack(t *testing.T) {
+	for _, pragmas := range [][]string{nil, {"recursive_triggers(1)"}, {"foreign_keys(0)"}} {
+		path := setUp(t)
+		db := open(t, path, "rw", pragmas...)
+		a := newAllocator(t, db, path)
+		addKey(t, db, "k", 10)
+		addKey(t, db, "other", 10)
+		if n, err := a.Allocate(ctx, "k", 10, 7); err != nil || n != 7 {
+			t.Fatalf("got %d, %v", n, err)
+		}
+		for name, stmt := range map[string]string{
+			"lower allocated":      "UPDATE encryption_key_usage SET allocated = 0 WHERE key_id = 'k'",
+			"lower by one":         "UPDATE encryption_key_usage SET allocated = allocated - 1 WHERE key_id = 'k'",
+			"rename":               "UPDATE encryption_key_usage SET key_id = 'k2' WHERE key_id = 'k'",
+			"rename onto another":  "UPDATE OR REPLACE encryption_key_usage SET key_id = 'other' WHERE key_id = 'k'",
+			"delete":               "DELETE FROM encryption_key_usage WHERE key_id = 'k'",
+			"delete all":           "DELETE FROM encryption_key_usage",
+			"insert or replace":    "INSERT OR REPLACE INTO encryption_key_usage (key_id, max_encryptions) VALUES ('k', 10)",
+			"replace":              "REPLACE INTO encryption_key_usage (key_id, allocated, max_encryptions) VALUES ('k', 0, 10)",
+			"insert or ignore":     "INSERT OR IGNORE INTO encryption_key_usage (key_id, max_encryptions) VALUES ('k', 10)",
+			"upsert":               "INSERT INTO encryption_key_usage (key_id, max_encryptions) VALUES ('k', 10) ON CONFLICT (key_id) DO UPDATE SET allocated = 0",
+			"replace by a rowid":   "INSERT OR REPLACE INTO encryption_key_usage (rowid, key_id, max_encryptions) VALUES (1, 'new', 10)",
+			"limit below the used": "UPDATE encryption_key_usage SET max_encryptions = 6 WHERE key_id = 'k'",
+		} {
+			if _, err := db.Exec(stmt); err == nil {
+				t.Errorf("%v, %s: accepted", pragmas, name)
+			}
+		}
+		if got := allocated(t, db, "k"); got != 7 {
+			t.Fatalf("%v: recorded %d, want 7", pragmas, got)
+		}
+		// What the administrator and the Allocator do still works.
+		exec(t, db, "UPDATE encryption_key_usage SET enabled = 0 WHERE key_id = 'k'")
+		exec(t, db, "UPDATE encryption_key_usage SET enabled = 1 WHERE key_id = 'k'")
+		exec(t, db, "UPDATE encryption_key_usage SET allocated = 8 WHERE key_id = 'k'")
+		if n, err := a.Allocate(ctx, "k", 10, 7); err != nil || n != 2 {
+			t.Fatalf("%v: got %d, %v, want the 2 that are left", pragmas, n, err)
+		}
+	}
+}
+
 // Random requests and changes by the administrator, compared step by step
 // with a model of the record that is written without SQL.
 func TestRandomRequestsMatchTheModel(t *testing.T) {
@@ -628,8 +711,8 @@ func TestRandomRequestsMatchTheModel(t *testing.T) {
 			m.enabled = !m.enabled
 			exec(t, db, "UPDATE encryption_key_usage SET enabled = ? WHERE key_id = ?", m.enabled, id)
 		default:
-			m.limit += uint64(r.Intn(5))
-			exec(t, db, "UPDATE encryption_key_usage SET max_encryptions = ? WHERE key_id = ?", m.limit, id)
+			// The limit of a record does not change.
+			refused(t, db, "raise the limit", "UPDATE encryption_key_usage SET max_encryptions = ? WHERE key_id = ?", m.limit+uint64(r.Intn(5))+1, id)
 		}
 		for id, m := range model {
 			if got := allocated(t, db, id); uint64(got) != m.allocated || m.allocated > m.limit {

@@ -25,8 +25,12 @@ type RotationPolicy struct {
 	// MaxAge is how long a real key may be used for encryption, counted
 	// from the instant it was first enabled for writing. Required.
 	MaxAge time.Duration
+	// Scheme is the scheme the generations of the policy seal with. 0
+	// stands for reseal.SchemeAES256GCM.
+	Scheme reseal.Scheme
 	// MaxEncryptions is how many usage slots of a real key may be handed
-	// out, 1 to 2^32. Required.
+	// out, 1 to 2^32. Required, except with reseal.SchemeXAES256GCM: there
+	// 0 declares no limit, and only the age of a key decides.
 	MaxEncryptions uint64
 	// PrepareWithin is how long it takes to bring the next generation into
 	// use: creating the key, distributing it to every reader, verifying,
@@ -47,7 +51,8 @@ type RotationState struct {
 	ActivatedAt time.Time
 	// Allocated is the number of usage slots handed out so far by the
 	// allocator, for all writers and aliases of the real key together.
-	// Slots handed out and never used count.
+	// Slots handed out and never used count. A policy without a limit does
+	// not read it.
 	Allocated uint64
 	// PeakRate is the highest number of slots per second the allocator is
 	// expected to hand out. Use the allocation rate, not the rate of
@@ -131,11 +136,13 @@ type RotationDecision struct {
 	Reasons []RotationReason
 	// ExpiresAt is the deadline of the real key: ActivatedAt plus MaxAge.
 	ExpiresAt time.Time
-	// RemainingSlots is how many usage slots can still be handed out.
+	// RemainingSlots is how many usage slots can still be handed out. Under
+	// a policy without a limit it is the largest uint64.
 	RemainingSlots uint64
 	// ExhaustedIn is how long the remaining slots last at PeakRate. It is 0
 	// when no slot remains, whatever the rate, and the longest duration
-	// when slots remain and PeakRate is 0: the time is then unknown.
+	// when slots remain and PeakRate is 0: the time is then unknown. Under
+	// a policy without a limit it is the longest duration.
 	ExhaustedIn time.Duration
 	// MigrationDue reports more generations in production than the target:
 	// old values should be re-encrypted. It does not change Action.
@@ -144,13 +151,30 @@ type RotationDecision struct {
 
 const longest = time.Duration(math.MaxInt64)
 
+// scheme is the scheme of the policy's generations.
+func (p RotationPolicy) scheme() reseal.Scheme {
+	if p.Scheme == 0 {
+		return reseal.SchemeAES256GCM
+	}
+	return p.Scheme
+}
+
+// unlimited reports a policy that declares no limit of encryptions.
+func (p RotationPolicy) unlimited() bool {
+	return p.MaxEncryptions == 0 && p.scheme() == reseal.SchemeXAES256GCM
+}
+
 // Validate reports whether the policy is usable, with ErrInvalidConfig.
 func (p RotationPolicy) Validate() error {
 	switch {
 	case p.MaxAge <= 0:
 		return fmt.Errorf("%w: max age must be positive", ErrInvalidConfig)
-	case p.MaxEncryptions < 1 || p.MaxEncryptions > sealed.MaxEncryptionsPerKey:
+	case !sealed.ValidScheme(byte(p.scheme())):
+		return fmt.Errorf("%w: unknown scheme %d", ErrInvalidConfig, p.Scheme)
+	case p.MaxEncryptions > sealed.MaxEncryptionsPerKey:
 		return fmt.Errorf("%w: max encryptions must be 1 to 2^32", ErrInvalidConfig)
+	case p.MaxEncryptions == 0 && !p.unlimited():
+		return fmt.Errorf("%w: max encryptions must be 1 to 2^32; only scheme 0x02 needs no limit", ErrInvalidConfig)
 	case p.PrepareWithin <= 0 || p.PrepareWithin >= p.MaxAge:
 		return fmt.Errorf("%w: prepare within must be positive and shorter than max age", ErrInvalidConfig)
 	case p.TargetGenerations < 1:
@@ -160,6 +184,9 @@ func (p RotationPolicy) Validate() error {
 }
 
 // Evaluate judges the current real key of a key set.
+//
+// Under a policy without a limit only the deadline is judged: the usage
+// gives no reason, and Allocated and PeakRate are not read.
 //
 // The key has nothing left to give out (RotationStop) from the instant of
 // its deadline on and once every usage slot was handed out. From the
@@ -184,9 +211,9 @@ func (p RotationPolicy) Evaluate(s RotationState) (RotationDecision, error) {
 		return RotationDecision{}, fmt.Errorf("%w: activation and evaluation instants are required", ErrInvalidState)
 	case s.Now.Before(s.ActivatedAt):
 		return RotationDecision{}, fmt.Errorf("%w: evaluated before the activation", ErrInvalidState)
-	case s.Allocated > p.MaxEncryptions:
+	case !p.unlimited() && s.Allocated > p.MaxEncryptions:
 		return RotationDecision{}, fmt.Errorf("%w: more slots handed out than the policy allows", ErrInvalidState)
-	case math.IsNaN(s.PeakRate) || s.PeakRate < 0:
+	case !p.unlimited() && (math.IsNaN(s.PeakRate) || s.PeakRate < 0):
 		return RotationDecision{}, fmt.Errorf("%w: peak rate must be 0 or more", ErrInvalidState)
 	case s.Generations < 1:
 		return RotationDecision{}, fmt.Errorf("%w: at least the current generation is in production", ErrInvalidState)
@@ -194,11 +221,12 @@ func (p RotationPolicy) Evaluate(s RotationState) (RotationDecision, error) {
 
 	d := RotationDecision{
 		// A deadline is a wall-clock instant, as in the ledger.
-		ExpiresAt:      s.ActivatedAt.Round(0).Add(p.MaxAge),
-		RemainingSlots: p.MaxEncryptions - s.Allocated,
-		MigrationDue:   s.Generations > p.TargetGenerations,
+		ExpiresAt:    s.ActivatedAt.Round(0).Add(p.MaxAge),
+		MigrationDue: s.Generations > p.TargetGenerations,
 	}
-	if d.RemainingSlots > 0 {
+	if p.unlimited() {
+		d.RemainingSlots, d.ExhaustedIn = math.MaxUint64, longest
+	} else if d.RemainingSlots = p.MaxEncryptions - s.Allocated; d.RemainingSlots > 0 {
 		// Unknown without a rate. With one, rounded down, so that the
 		// forecast is never later than the rate says; a result beyond the
 		// longest duration stays the longest.
@@ -232,8 +260,9 @@ func (p RotationPolicy) Evaluate(s RotationState) (RotationDecision, error) {
 }
 
 // Generation returns the ledger row of a new current generation under the
-// policy: it may encrypt and decrypt, until activatedAt plus MaxAge and at
-// most MaxEncryptions times. The administrator records activatedAt once and
+// policy: it seals with the policy's scheme and may encrypt and decrypt,
+// until activatedAt plus MaxAge and at most MaxEncryptions times, or
+// without a limit when the policy declares none. The administrator records activatedAt once and
 // uses the same instant for every later evaluation.
 func (p RotationPolicy) Generation(keyName, keyID string, version uint32, activatedAt time.Time) (reseal.KeyMetadata, error) {
 	if err := p.Validate(); err != nil {
@@ -246,6 +275,7 @@ func (p RotationPolicy) Generation(keyName, keyID string, version uint32, activa
 		KeyName:        keyName,
 		KeyID:          keyID,
 		Version:        version,
+		Scheme:         p.scheme(),
 		CanEncrypt:     true,
 		CanDecrypt:     true,
 		ExpiresAt:      activatedAt.Round(0).Add(p.MaxAge),

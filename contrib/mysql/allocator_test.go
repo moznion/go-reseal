@@ -45,8 +45,10 @@ func openDB(t *testing.T) *sql.DB {
 	})
 	t.Setenv("RESEAL_TEST_DATABASE", name)
 	db := connect(t, nil)
-	if _, err := db.Exec(mysql.Schema); err != nil {
-		t.Fatal(err)
+	for _, statement := range mysql.Schema {
+		if _, err := db.Exec(statement); err != nil {
+			t.Fatal(err)
+		}
 	}
 	return db
 }
@@ -302,20 +304,20 @@ func TestDeclaredLimitMustMatchTheRecord(t *testing.T) {
 	if n, err := a.Allocate(ctx, "k", 100, 10); err != nil || n != 10 {
 		t.Fatalf("got %d, %v", n, err)
 	}
-	// Also after slots were granted, and after the administrator changed
-	// the recorded limit: the old declaration no longer matches.
+	// Also after slots were granted. The recorded limit cannot be changed
+	// to match another declaration.
 	n, err := a.Allocate(ctx, "k", 4, 10)
 	notGranted(t, "declared 4 after a grant", n, err)
-	if _, err := db.Exec("UPDATE encryption_key_usage SET max_encryptions = 50 WHERE key_id = 'k'"); err != nil {
-		t.Fatal(err)
+	for _, limit := range []int{50, 101} {
+		if _, err := db.Exec(fmt.Sprintf("UPDATE encryption_key_usage SET max_encryptions = %d WHERE key_id = 'k'", limit)); err == nil {
+			t.Fatalf("the limit was changed to %d", limit)
+		}
 	}
-	n, err = a.Allocate(ctx, "k", 100, 10)
-	notGranted(t, "old limit", n, err)
-	if n, err := a.Allocate(ctx, "k", 50, 100); err != nil || n != 40 {
-		t.Fatalf("got %d, %v, want the 40 that are left", n, err)
+	if n, err := a.Allocate(ctx, "k", 100, 100); err != nil || n != 90 {
+		t.Fatalf("got %d, %v, want the 90 that are left", n, err)
 	}
-	if allocated(t, db, "k") != 50 {
-		t.Fatalf("allocated %d, want 50", allocated(t, db, "k"))
+	if allocated(t, db, "k") != 100 {
+		t.Fatalf("allocated %d, want 100", allocated(t, db, "k"))
 	}
 }
 
@@ -521,15 +523,121 @@ func TestRandomRequestsMatchTheModel(t *testing.T) {
 				t.Fatal(err)
 			}
 		default:
-			m.limit += uint64(r.Intn(5))
-			if _, err := db.Exec("UPDATE encryption_key_usage SET max_encryptions = ? WHERE key_id = ?", m.limit, []byte(id)); err != nil {
-				t.Fatal(err)
+			// The limit of a record does not change.
+			if _, err := db.Exec("UPDATE encryption_key_usage SET max_encryptions = ? WHERE key_id = ?", m.limit+uint64(r.Intn(5))+1, []byte(id)); err == nil {
+				t.Fatalf("seed %d, step %d: the limit of %q was raised", seed, step, id)
 			}
 		}
 		for id, m := range model {
 			if got := allocated(t, db, id); uint64(got) != m.allocated || m.allocated > m.limit {
 				t.Fatalf("seed %d, step %d: %q recorded %d, model %d of %d", seed, step, id, got, m.allocated, m.limit)
 			}
+		}
+	}
+}
+
+// The triggers refuse every statement that would let the record of a real
+// key go back, and leave the statements of the Allocator and the
+// administrator alone.
+func TestRecordNeverGoesBack(t *testing.T) {
+	db := openDB(t)
+	a := newAllocator(t, db)
+	addKey(t, db, "k", 10)
+	if n, err := a.Allocate(context.Background(), "k", 10, 7); err != nil || n != 7 {
+		t.Fatalf("got %d, %v", n, err)
+	}
+	for name, stmt := range map[string]string{
+		"lower allocated":      "UPDATE encryption_key_usage SET allocated = 0 WHERE key_id = 'k'",
+		"lower by one":         "UPDATE encryption_key_usage SET allocated = allocated - 1 WHERE key_id = 'k'",
+		"rename":               "UPDATE encryption_key_usage SET key_id = 'k2' WHERE key_id = 'k'",
+		"delete":               "DELETE FROM encryption_key_usage WHERE key_id = 'k'",
+		"delete all":           "DELETE FROM encryption_key_usage",
+		"replace":              "REPLACE INTO encryption_key_usage (key_id, max_encryptions) VALUES ('k', 10)",
+		"upsert":               "INSERT INTO encryption_key_usage (key_id, max_encryptions) VALUES ('k', 10) ON DUPLICATE KEY UPDATE allocated = 0",
+		"limit below the used": "UPDATE encryption_key_usage SET max_encryptions = 6 WHERE key_id = 'k'",
+	} {
+		if _, err := db.Exec(stmt); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	if got := allocated(t, db, "k"); got != 7 {
+		t.Fatalf("recorded %d, want 7", got)
+	}
+	// What the administrator and the Allocator do still works.
+	for _, stmt := range []string{
+		"UPDATE encryption_key_usage SET enabled = 0 WHERE key_id = 'k'",
+		"UPDATE encryption_key_usage SET enabled = 1 WHERE key_id = 'k'",
+		"UPDATE encryption_key_usage SET allocated = 8 WHERE key_id = 'k'",
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+	if n, err := a.Allocate(context.Background(), "k", 10, 7); err != nil || n != 2 {
+		t.Fatalf("got %d, %v, want the 2 that are left", n, err)
+	}
+}
+
+// A read-only server, as a replica is configured, records nothing: its
+// record can be behind the source's.
+func TestReadOnlyServerGrantsNothing(t *testing.T) {
+	db := openDB(t)
+	a := newAllocator(t, db)
+	addKey(t, db, "k", 10)
+	for _, variable := range []string{"read_only", "super_read_only"} {
+		if _, err := db.Exec("SET GLOBAL " + variable + " = ON"); err != nil {
+			t.Fatal(err)
+		}
+		n, err := a.Allocate(context.Background(), "k", 10, 5)
+		// OFF for super_read_only leaves read_only on; clear both.
+		for _, clear := range []string{"super_read_only", "read_only"} {
+			if _, err := db.Exec("SET GLOBAL " + clear + " = OFF"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// With super_read_only the server itself refuses the locking read.
+		if n != 0 || err == nil || (variable == "read_only" && !errors.Is(err, mysql.ErrNotPrimary)) {
+			t.Fatalf("%s: got %d, %v, want ErrNotPrimary", variable, n, err)
+		}
+	}
+	if got := allocated(t, db, "k"); got != 0 {
+		t.Fatalf("recorded %d, want 0", got)
+	}
+	if n, err := a.Allocate(context.Background(), "k", 10, 5); err != nil || n != 5 {
+		t.Fatalf("got %d, %v", n, err)
+	}
+}
+
+// A server that does not write every commit through to disk records
+// nothing: a crash would lose allocations whose slots were handed out.
+func TestServerThatLosesCommitsGrantsNothing(t *testing.T) {
+	db := openDB(t)
+	a := newAllocator(t, db)
+	addKey(t, db, "k", 10)
+	for variable, lossy := range map[string]string{"innodb_flush_log_at_trx_commit": "2", "sync_binlog": "0"} {
+		var binlog bool
+		if err := db.QueryRow("SELECT @@global.log_bin").Scan(&binlog); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec("SET GLOBAL " + variable + " = " + lossy); err != nil {
+			t.Fatal(err)
+		}
+		n, err := a.Allocate(context.Background(), "k", 10, 5)
+		if _, err := db.Exec("SET GLOBAL " + variable + " = 1"); err != nil {
+			t.Fatal(err)
+		}
+		// sync_binlog decides nothing on a server without a binary log.
+		if variable == "sync_binlog" && !binlog {
+			if err != nil || n != 5 {
+				t.Fatalf("%s without a binary log: got %d, %v", variable, n, err)
+			}
+			continue
+		}
+		if n != 0 || !errors.Is(err, mysql.ErrNotDurable) {
+			t.Fatalf("%s = %s: got %d, %v, want ErrNotDurable", variable, lossy, n, err)
+		}
+		if got := allocated(t, db, "k"); got != 0 {
+			t.Fatalf("%s: recorded %d, want 0", variable, got)
 		}
 	}
 }

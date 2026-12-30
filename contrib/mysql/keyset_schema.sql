@@ -9,8 +9,8 @@
 --
 --   * the revision of a key set increases with every change of its rows and
 --     never goes back;
---   * the real key of a generation never changes, and a generation is never
---     deleted. To retire a generation, clear its permissions.
+--   * the real key and the scheme of a generation never change, and a
+--     generation is never deleted. To retire a generation, clear its permissions.
 --
 -- To change a key set only if nobody else changed it, start the transaction
 -- with
@@ -24,7 +24,9 @@
 --
 -- The triggers guard against mistakes, not against the tables' owner.
 -- TRUNCATE fires no trigger: give the administrator's account no DROP
--- privilege on encryption_key_versions, and the writers SELECT only.
+-- privilege on either table, and the writers SELECT only. The foreign key
+-- protects encryption_key_sets from TRUNCATE only while foreign_key_checks
+-- is on.
 --
 -- The file holds one statement per section; the sections are divided by
 -- lines that hold "-- statement" only.
@@ -52,6 +54,11 @@ CREATE TABLE encryption_key_versions (
     -- The limit of the real key, equal to max_encryptions of its row in
     -- encryption_key_usage.
     max_encryptions BIGINT NULL,
+    -- The scheme the generation seals with: 1 = AES-256-GCM, 2 =
+    -- XAES-256-GCM. Rows of the same key_id name the same scheme, also in
+    -- different key sets. A current generation of scheme 2 needs no limit;
+    -- without one its encryptions take no usage slot.
+    scheme TINYINT NOT NULL DEFAULT 1,
     -- The key set this generation is the current one of. Unique: at most one
     -- generation of a key set is the current one.
     current_of VARBINARY(255) AS (IF(can_encrypt = 1, key_name, NULL)) VIRTUAL,
@@ -63,15 +70,16 @@ CREATE TABLE encryption_key_versions (
     CONSTRAINT encryption_key_versions_key_id CHECK (key_id <> ''),
     CONSTRAINT encryption_key_versions_flags CHECK (can_encrypt IN (0, 1) AND can_decrypt IN (0, 1)),
     CONSTRAINT encryption_key_versions_limit CHECK (max_encryptions BETWEEN 1 AND 4294967296),
-    CONSTRAINT encryption_key_versions_writable CHECK (can_encrypt = 0 OR (can_decrypt = 1 AND expires_at IS NOT NULL AND max_encryptions IS NOT NULL))
+    CONSTRAINT encryption_key_versions_scheme CHECK (scheme IN (1, 2)),
+    CONSTRAINT encryption_key_versions_writable CHECK (can_encrypt = 0 OR (can_decrypt = 1 AND expires_at IS NOT NULL AND (max_encryptions IS NOT NULL OR scheme = 2)))
 ) ENGINE=InnoDB
 -- statement
 CREATE TRIGGER encryption_key_sets_guard_update BEFORE UPDATE ON encryption_key_sets FOR EACH ROW
 BEGIN
-    IF NEW.key_name <> OLD.key_name THEN
+    IF NOT (NEW.key_name <=> OLD.key_name) THEN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'reseal: a key set cannot be renamed';
     END IF;
-    IF NEW.revision < OLD.revision THEN
+    IF NEW.revision IS NULL OR NEW.revision < OLD.revision THEN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'reseal: the revision of a key set cannot go back';
     END IF;
     IF NEW.revision = OLD.revision AND NOT (NEW.lease_seconds <=> OLD.lease_seconds) THEN
@@ -84,8 +92,8 @@ CREATE TRIGGER encryption_key_sets_guard_delete BEFORE DELETE ON encryption_key_
 -- statement
 CREATE TRIGGER encryption_key_versions_guard_update BEFORE UPDATE ON encryption_key_versions FOR EACH ROW
 BEGIN
-    IF NEW.key_name <> OLD.key_name OR NEW.version <> OLD.version OR NEW.key_id <> OLD.key_id THEN
-        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'reseal: the key set, the number and the real key of a generation cannot change';
+    IF NOT (NEW.key_name <=> OLD.key_name AND NEW.version <=> OLD.version AND NEW.key_id <=> OLD.key_id AND NEW.scheme <=> OLD.scheme) THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'reseal: the key set, the number, the real key and the scheme of a generation cannot change';
     END IF;
 END
 -- statement

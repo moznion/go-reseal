@@ -172,7 +172,10 @@ func TestMalformedHeader(t *testing.T) {
 		{"format 0", set(0, 0), reseal.ErrInvalidFormat},
 		{"format 2", set(0, 2), reseal.ErrInvalidFormat},
 		{"scheme 0", set(1, 0), reseal.ErrInvalidFormat},
-		{"scheme 2", set(1, 2), reseal.ErrInvalidFormat},
+		{"scheme 3", set(1, 3), reseal.ErrInvalidFormat},
+		// Scheme 0x02 is known, but it is not the scheme of the generation.
+		{"scheme of another generation", append(set(1, 2), make([]byte, 12)...), reseal.ErrInvalidFormat},
+		{"scheme 2, too short for it", set(1, 2), reseal.ErrInvalidLength},
 		{"generation 0", set(5, 0), reseal.ErrInvalidFormat},
 		{"unknown generation", set(5, 9), reseal.ErrKeyUnavailable},
 		{"plaintext passed as ciphertext", []byte("this is not a ciphertext but it is long enough"), reseal.ErrInvalidFormat},
