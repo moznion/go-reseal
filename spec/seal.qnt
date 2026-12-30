@@ -6,11 +6,16 @@
 // key, check again, consume one slot, check again, seal. Time advances and
 // writers give up (cancellation, crash) between any two steps.
 //
+// With LIMITED = false the real key is one of scheme 0x02 whose generation
+// declares no limit: a writer does not call Consume and goes from the second
+// deadline check straight to the third.
+//
 // The module checks that the number of seals never exceeds the slots granted,
 // that granted slots never exceed the allotment and never come back, and that
-// no value passes the last deadline check at or after the deadline. With
-// RECHECK = false the check after Consume is skipped and the last property is
-// violated, which shows that the check is necessary.
+// no value passes the last deadline check at or after the deadline. Without a
+// limit it checks that no slot is ever granted; the number of seals is then
+// not bounded. With RECHECK = false the last deadline check is skipped and
+// the last property is violated, which shows that the check is necessary.
 //
 // The action finish treats the last deadline check and the seal as one atomic
 // step. In the Go code the process can be paused between them, so the
@@ -22,6 +27,7 @@ module seal {
   const ALLOTMENT: int
   const DEADLINE: int
   const RECHECK: bool
+  const LIMITED: bool
 
   var now: int
   var remaining: int
@@ -66,9 +72,10 @@ module seal {
     move(w, "idle", "resolved"),
   }
 
-  // Second deadline check, just before Consume is called.
+  // Second deadline check, just before Consume is called. Without a limit
+  // there is no Consume: the writer is ready for the third check.
   action recheck(w: str): bool =
-    if (now < DEADLINE) move(w, "resolved", "consuming") else move(w, "resolved", "idle")
+    if (now < DEADLINE) move(w, "resolved", if (LIMITED) "consuming" else "ready") else move(w, "resolved", "idle")
 
   // Consume grants one slot atomically, or refuses.
   action consume(w: str): bool = all {
@@ -76,7 +83,7 @@ module seal {
     if (remaining > 0) all {
       remaining' = remaining - 1,
       granted' = granted + 1,
-      phase' = phase.set(w, "consumed"),
+      phase' = phase.set(w, "ready"),
     } else all {
       remaining' = remaining,
       granted' = granted,
@@ -87,9 +94,10 @@ module seal {
     lateSeals' = lateSeals,
   }
 
-  // Third deadline check, then seal. The slot is spent either way.
+  // Third deadline check, then seal. A slot that was taken is spent either
+  // way.
   action finish(w: str): bool = all {
-    phase.get(w) == "consumed",
+    phase.get(w) == "ready",
     if (not(RECHECK) or now < DEADLINE) all {
       seals' = seals + 1,
       lateSeals' = if (now < DEADLINE) lateSeals else lateSeals + 1,
@@ -131,7 +139,7 @@ module seal {
   }
 
   val budgetHolds = and {
-    seals <= granted,
+    LIMITED implies seals <= granted,
     granted <= ALLOTMENT,
     remaining >= 0,
     granted + remaining == ALLOTMENT,
@@ -139,14 +147,34 @@ module seal {
 
   val noLateSeal = lateSeals == 0
 
-  val safety = budgetHolds and noLateSeal
+  // Without a limit no slot is granted.
+  val noSlotWithoutLimit = LIMITED or (granted == 0 and remaining == ALLOTMENT)
+
+  // Not a property of the system: without a limit the checker must find a
+  // run that violates it, which shows that the model seals more values
+  // than the allotment holds and that the properties above are not empty.
+  val sealsWithinAllotment = seals <= ALLOTMENT
+
+  val safety = budgetHolds and noLateSeal and noSlotWithoutLimit
 }
 
 module sealMVP {
-  import seal(WRITERS = Set("api", "worker", "batch"), ALLOTMENT = 2, DEADLINE = 3, RECHECK = true).*
+  import seal(WRITERS = Set("api", "worker", "batch"), ALLOTMENT = 2, DEADLINE = 3, RECHECK = true, LIMITED = true).*
 }
 
 // Deliberately broken variant: expected to violate noLateSeal.
 module sealWithoutRecheck {
-  import seal(WRITERS = Set("api", "worker", "batch"), ALLOTMENT = 2, DEADLINE = 3, RECHECK = false).*
+  import seal(WRITERS = Set("api", "worker", "batch"), ALLOTMENT = 2, DEADLINE = 3, RECHECK = false, LIMITED = true).*
+}
+
+// A real key of scheme 0x02 without a limit. Expected to violate
+// sealsWithinAllotment, which is no property of the system.
+module sealUnlimited {
+  import seal(WRITERS = Set("api", "worker", "batch"), ALLOTMENT = 2, DEADLINE = 3, RECHECK = true, LIMITED = false).*
+}
+
+// Deliberately broken variant without a limit: expected to violate
+// noLateSeal.
+module sealUnlimitedWithoutRecheck {
+  import seal(WRITERS = Set("api", "worker", "batch"), ALLOTMENT = 2, DEADLINE = 3, RECHECK = false, LIMITED = false).*
 }

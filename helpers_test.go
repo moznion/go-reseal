@@ -158,7 +158,7 @@ func ro(name, keyID string, version uint32) reseal.KeyMetadata {
 
 func mustEngine(t testing.TB, clock *fakeClock, keys reseal.KeyProvider, budget *testBudget, rows ...reseal.KeyMetadata) *reseal.Engine {
 	t.Helper()
-	cfg := reseal.StaticConfig{Metadata: rows, Keys: keys}
+	cfg := reseal.StaticConfig{Unbound: reseal.AllowUnbound, Metadata: rows, Keys: keys}
 	if budget != nil {
 		cfg.Consume = budget.Consume
 	}
