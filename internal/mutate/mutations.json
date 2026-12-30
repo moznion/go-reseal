@@ -505,5 +505,29 @@
     "file": "contrib/sqlite/allocator.go",
     "old": "\"BEGIN IMMEDIATE\"",
     "new": "\"BEGIN\""
+  },
+  {
+    "name": "engine (linearizability): a value is sealed without a last check of the state",
+    "module": ".",
+    "file": "managed/engine.go",
+    "old": "\tif _, _, err := set.writable(e.now(), state); err != nil {\n\t\treturn nil, err\n\t}\n\t// Likewise for the provider's permission",
+    "new": "\t// Likewise for the provider's permission",
+    "run": "TestEncryptAndRefreshAreLinearizable"
+  },
+  {
+    "name": "engine (linearizability): the last check does not pin the state",
+    "module": ".",
+    "file": "managed/engine.go",
+    "old": "\tif _, _, err := set.writable(e.now(), state); err != nil {\n\t\treturn nil, err\n\t}\n\t// Likewise for the provider's permission",
+    "new": "\tif _, _, err := set.writable(e.now(), nil); err != nil {\n\t\treturn nil, err\n\t}\n\t// Likewise for the provider's permission",
+    "run": "TestEncryptAndRefreshAreLinearizable"
+  },
+  {
+    "name": "engine (linearizability): an older answer replaces the applied state",
+    "module": ".",
+    "file": "managed/engine.go",
+    "old": "\tcase next.revision < s.highest || next.revision < s.floor:\n\t\treturn answerOutdated\n\tcase next.revision > s.highest:\n\t\tif s.state != nil && next.contradicts(s.state) {\n\t\t\treturn answerContradicts\n\t\t}",
+    "new": "\tcase next.revision < s.floor:\n\t\treturn answerOutdated\n\tcase next.revision != s.highest:",
+    "run": "TestEncryptAndRefreshAreLinearizable"
   }
 ]
