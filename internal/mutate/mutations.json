@@ -419,5 +419,96 @@
     "file": "engine.go",
     "old": "\t\tif err := e.identity.Check(meta.KeyID, &key); err != nil {\n\t\t\treturn nil, classified(err)\n\t\t}\n",
     "new": ""
+  },
+  {
+    "name": "postgres key sets: the answer of a standby is used",
+    "module": "contrib/postgres",
+    "file": "contrib/postgres/keystore.go",
+    "old": "\t\tif r.recovery {\n",
+    "new": "\t\tif false {\n"
+  },
+  {
+    "name": "postgres key sets: an invalid row leaves the rest of its key set",
+    "module": "contrib/postgres",
+    "file": "contrib/postgres/keystore.go",
+    "old": "\t\t\tbad[r.keyName] = true\n\t\t\tcontinue\n",
+    "new": "\t\t\tcontinue\n"
+  },
+  {
+    "name": "postgres key sets: InSchema is ignored",
+    "module": "contrib/postgres/integration",
+    "file": "contrib/postgres/keystore.go",
+    "old": "load: o.in(loadKeySets)",
+    "new": "load: options{}.in(loadKeySets + o.in(\"\"))"
+  },
+  {
+    "name": "postgres key sets: a revision can go back",
+    "module": "contrib/postgres/integration",
+    "file": "contrib/postgres/keyset_schema.sql",
+    "old": "    IF NEW.revision < OLD.revision THEN",
+    "new": "    IF false THEN"
+  },
+  {
+    "name": "postgres key sets: a changed lease keeps the revision",
+    "module": "contrib/postgres/integration",
+    "file": "contrib/postgres/keyset_schema.sql",
+    "old": "        NEW.revision := OLD.revision + 1;",
+    "new": "        NEW.revision := OLD.revision;"
+  },
+  {
+    "name": "postgres key sets: a generation can name another real key",
+    "module": "contrib/postgres/integration",
+    "file": "contrib/postgres/keyset_schema.sql",
+    "old": " OR NEW.key_id <> OLD.key_id THEN",
+    "new": " THEN"
+  },
+  {
+    "name": "postgres key sets: a generation can be deleted",
+    "module": "contrib/postgres/integration",
+    "file": "contrib/postgres/keyset_schema.sql",
+    "old": "    BEFORE UPDATE OR DELETE ON encryption_key_versions",
+    "new": "    BEFORE UPDATE ON encryption_key_versions"
+  },
+  {
+    "name": "postgres key sets: a changed generation keeps the revision",
+    "module": "contrib/postgres/integration",
+    "file": "contrib/postgres/keyset_schema.sql",
+    "old": "    AFTER INSERT OR UPDATE ON encryption_key_versions",
+    "new": "    AFTER INSERT ON encryption_key_versions"
+  },
+  {
+    "name": "postgres key sets: two current generations",
+    "module": "contrib/postgres/integration",
+    "file": "contrib/postgres/keyset_schema.sql",
+    "old": "CREATE UNIQUE INDEX encryption_key_versions_current",
+    "new": "CREATE INDEX encryption_key_versions_current"
+  },
+  {
+    "name": "postgres wrapped keys: a temporary table is read",
+    "module": "contrib/postgres/integration",
+    "file": "contrib/postgres/wrappedkeys.go",
+    "old": "\tif !permanent.Bool {\n\t\treturn nil, ErrNotPermanent",
+    "new": "\tif false {\n\t\treturn nil, ErrNotPermanent"
+  },
+  {
+    "name": "postgres wrapped keys: a write is reported without its commit",
+    "module": "contrib/postgres/integration",
+    "file": "contrib/postgres/wrappedkeys.go",
+    "old": "\tif err := tx.Commit(); err != nil {\n\t\treturn fmt.Errorf(\"reseal/postgres: %s: %w\", what, err)\n\t}\n",
+    "new": ""
+  },
+  {
+    "name": "postgres wrapped keys: the oldest one is loaded",
+    "module": "contrib/postgres/integration",
+    "file": "contrib/postgres/wrappedkeys.go",
+    "old": "ORDER BY wrapping DESC LIMIT 1",
+    "new": "ORDER BY wrapping LIMIT 1"
+  },
+  {
+    "name": "postgres wrapped keys: one can be changed or deleted",
+    "module": "contrib/postgres/integration",
+    "file": "contrib/postgres/wrapped_keys_schema.sql",
+    "old": "    BEFORE INSERT OR UPDATE OR DELETE ON encryption_wrapped_keys",
+    "new": "    BEFORE INSERT ON encryption_wrapped_keys"
   }
 ]
