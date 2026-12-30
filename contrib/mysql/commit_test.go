@@ -32,6 +32,7 @@ type ledgerDriver struct {
 	enabled   int64
 	missing   bool
 	readOnly  int64 // what the server reports about itself
+	lossy     int64 // 1 when the server does not write every commit to disk
 	selects   int
 	updates   int
 	commits   int
@@ -77,7 +78,7 @@ func (c *ledgerConn) QueryContext(_ context.Context, query string, args []driver
 	if c.d.missing {
 		return &ledgerRows{}, nil
 	}
-	return &ledgerRows{values: [][]driver.Value{{c.d.allocated, c.d.limit, c.d.enabled, c.d.readOnly}}}, nil
+	return &ledgerRows{values: [][]driver.Value{{c.d.allocated, c.d.limit, c.d.enabled, c.d.readOnly, 1 - c.d.lossy}}}, nil
 }
 
 func (c *ledgerConn) ExecContext(_ context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
@@ -137,7 +138,7 @@ func (r ledgerResult) RowsAffected() (int64, error) {
 type ledgerRows struct{ values [][]driver.Value }
 
 func (r *ledgerRows) Columns() []string {
-	return []string{"allocated", "max_encryptions", "enabled", "read_only"}
+	return []string{"allocated", "max_encryptions", "enabled", "read_only", "durable"}
 }
 func (r *ledgerRows) Close() error { return nil }
 func (r *ledgerRows) Next(dest []driver.Value) error {
@@ -293,5 +294,70 @@ func TestRefusalsFromTheLockedRow(t *testing.T) {
 		if d.updates != 0 || d.commits != 0 || d.rollbacks != 1 {
 			t.Errorf("%s: %d updates, %d commits, %d rollbacks", name, d.updates, d.commits, d.rollbacks)
 		}
+	}
+}
+
+// A server that does not write every commit through to disk gets no update.
+func TestServerThatLosesCommitsIsRefused(t *testing.T) {
+	d := &ledgerDriver{limit: 100, enabled: 1, lossy: 1}
+	n, err := ledgerAllocator(t, d).Allocate(context.Background(), "k", 100, 10)
+	if n != 0 || !errors.Is(err, mysql.ErrNotDurable) {
+		t.Fatalf("got %d, %v, want ErrNotDurable", n, err)
+	}
+	if d.updates != 0 || d.commits != 0 || d.rollbacks != 1 || d.allocated != 0 {
+		t.Fatalf("%d updates, %d commits, %d rollbacks, recorded %d", d.updates, d.commits, d.rollbacks, d.allocated)
+	}
+}
+
+// A record that shows fewer slots than the Allocator saw committed went
+// back: nothing is granted for the key from then on, also when the record
+// passes the old value again.
+func TestRecordThatWentBackGrantsNothing(t *testing.T) {
+	d := &ledgerDriver{limit: 100, enabled: 1}
+	a := ledgerAllocator(t, d)
+	ctx := context.Background()
+	for range 2 {
+		if n, err := a.Allocate(ctx, "k", 100, 10); err != nil || n != 10 {
+			t.Fatalf("got %d, %v", n, err)
+		}
+	}
+	// Another process allocates: the record only grows.
+	d.mu.Lock()
+	d.allocated = 40
+	d.mu.Unlock()
+	if n, err := a.Allocate(ctx, "k", 100, 10); err != nil || n != 10 {
+		t.Fatalf("after another writer: got %d, %v", n, err)
+	}
+	// A restore: 49 is below the 50 this Allocator saw.
+	d.mu.Lock()
+	d.allocated, d.updates, d.commits, d.rollbacks = 49, 0, 0, 0
+	d.mu.Unlock()
+	if n, err := a.Allocate(ctx, "k", 100, 10); n != 0 || !errors.Is(err, mysql.ErrRecordWentBack) {
+		t.Fatalf("after the restore: got %d, %v", n, err)
+	}
+	if d.updates != 0 || d.commits != 0 || d.rollbacks != 1 || d.allocated != 49 {
+		t.Fatalf("%d updates, %d commits, %d rollbacks, recorded %d", d.updates, d.commits, d.rollbacks, d.allocated)
+	}
+	d.mu.Lock()
+	d.allocated = 60
+	selects := d.selects
+	d.mu.Unlock()
+	if n, err := a.Allocate(ctx, "k", 100, 10); n != 0 || !errors.Is(err, mysql.ErrRecordWentBack) {
+		t.Fatalf("later: got %d, %v", n, err)
+	}
+	if d.selects != selects || d.allocated != 60 {
+		t.Fatalf("the record was read or changed again: %d statements, recorded %d", d.selects-selects, d.allocated)
+	}
+	// A commit whose outcome is unknown does not raise the watermark.
+	d3 := &ledgerDriver{limit: 100, enabled: 1, commitErr: errors.New("connection reset during commit")}
+	a3 := ledgerAllocator(t, d3)
+	if _, err := a3.Allocate(ctx, "k", 100, 10); err == nil {
+		t.Fatal("no error")
+	}
+	d3.mu.Lock()
+	d3.commitErr, d3.allocated = nil, 0
+	d3.mu.Unlock()
+	if n, err := a3.Allocate(ctx, "k", 100, 10); err != nil || n != 10 {
+		t.Fatalf("after an unknown commit: got %d, %v", n, err)
 	}
 }

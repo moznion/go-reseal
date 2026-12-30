@@ -278,8 +278,18 @@ commit succeeded.
   unlogged table. Revoke `TEMPORARY` on the database from its role.
 - Its errors can contain connection details. `managed.UsageBudget` does not
   pass them on; log them where the allocator runs.
+- Every allocation commits with `synchronous_commit` set for its
+  transaction, so that the commit waits for the disk and for the
+  synchronous standbys whatever the role or the session sets. A server
+  with `fsync` off is refused with `ErrNotDurable`, one in recovery with
+  `ErrNotPrimary`. Whether the server has synchronous standbys is not
+  visible to the allocator.
 - After a fail-over or a restore that may have lost committed allocations,
-  stop encrypting with the affected real keys and switch to new ones.
+  stop encrypting with the affected real keys and switch to new ones. An
+  allocator that finds the record of a key below what it saw committed
+  grants nothing more for that key (`ErrRecordWentBack`); a process that
+  starts afterwards cannot notice. The MySQL and SQLite allocators do the
+  same.
 
 The module `github.com/moznion/go-reseal/contrib/mysql` provides the same
 on MySQL (InnoDB, MySQL 8.0.16 or later):
@@ -297,6 +307,10 @@ per real key as above. The notes on the PostgreSQL allocator apply, with these d
   it in the DSN so that it also holds after a reconnect, and connect to the
   source server, never to a replica. The allocator refuses a server that
   reports `read_only`, `super_read_only` or `innodb_read_only`.
+- The allocator refuses a server that does not write every commit through
+  to disk (`ErrNotDurable`): `innodb_flush_log_at_trx_commit` must be 1,
+  and `sync_binlog` must be 1 while the binary log is on. How the replicas
+  follow is not visible to it.
 - `TRUNCATE` fires no trigger. Give no account the `DROP` privilege on
   the table.
 - A `COMMIT` that was sent does not end with the request's context. Set

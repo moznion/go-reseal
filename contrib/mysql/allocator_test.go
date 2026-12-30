@@ -607,3 +607,37 @@ func TestReadOnlyServerGrantsNothing(t *testing.T) {
 		t.Fatalf("got %d, %v", n, err)
 	}
 }
+
+// A server that does not write every commit through to disk records
+// nothing: a crash would lose allocations whose slots were handed out.
+func TestServerThatLosesCommitsGrantsNothing(t *testing.T) {
+	db := openDB(t)
+	a := newAllocator(t, db)
+	addKey(t, db, "k", 10)
+	for variable, lossy := range map[string]string{"innodb_flush_log_at_trx_commit": "2", "sync_binlog": "0"} {
+		var binlog bool
+		if err := db.QueryRow("SELECT @@global.log_bin").Scan(&binlog); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec("SET GLOBAL " + variable + " = " + lossy); err != nil {
+			t.Fatal(err)
+		}
+		n, err := a.Allocate(context.Background(), "k", 10, 5)
+		if _, err := db.Exec("SET GLOBAL " + variable + " = 1"); err != nil {
+			t.Fatal(err)
+		}
+		// sync_binlog decides nothing on a server without a binary log.
+		if variable == "sync_binlog" && !binlog {
+			if err != nil || n != 5 {
+				t.Fatalf("%s without a binary log: got %d, %v", variable, n, err)
+			}
+			continue
+		}
+		if n != 0 || !errors.Is(err, mysql.ErrNotDurable) {
+			t.Fatalf("%s = %s: got %d, %v, want ErrNotDurable", variable, lossy, n, err)
+		}
+		if got := allocated(t, db, "k"); got != 0 {
+			t.Fatalf("%s: recorded %d, want 0", variable, got)
+		}
+	}
+}

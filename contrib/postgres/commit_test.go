@@ -26,6 +26,12 @@ type ledgerDriver struct {
 	commitErr error  // returned by Commit after the grant was recorded
 	queryErr  error  // returned by the statement
 	grant     *int64 // when set, returned instead of the computed grant
+	// What the server reports about itself; the zero values stand for a
+	// primary that writes through to disk.
+	synchronous string
+	fsync       string
+	recovery    bool
+	prepares    int
 }
 
 func (d *ledgerDriver) Connect(context.Context) (driver.Conn, error) { return &ledgerConn{d: d}, nil }
@@ -46,6 +52,17 @@ func (c *ledgerConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, erro
 func (c *ledgerConn) QueryContext(_ context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	c.d.mu.Lock()
 	defer c.d.mu.Unlock()
+	if strings.Contains(query, "synchronous_commit") && len(args) == 0 {
+		c.d.prepares++
+		synchronous, fsync := c.d.synchronous, c.d.fsync
+		if synchronous == "" {
+			synchronous = "on"
+		}
+		if fsync == "" {
+			fsync = "on"
+		}
+		return &ledgerRows{values: [][]driver.Value{{synchronous, fsync, c.d.recovery}}}, nil
+	}
 	c.d.queries++
 	if c.d.queryErr != nil {
 		return nil, c.d.queryErr
@@ -63,7 +80,7 @@ func (c *ledgerConn) QueryContext(_ context.Context, query string, args []driver
 	if c.d.grant != nil {
 		n = *c.d.grant
 	}
-	return &ledgerRows{values: []int64{n}}, nil
+	return &ledgerRows{values: [][]driver.Value{{n, c.d.allocated + c.pending}}}, nil
 }
 
 func (c *ledgerConn) Commit() error {
@@ -83,15 +100,21 @@ func (c *ledgerConn) Rollback() error {
 	return nil
 }
 
-type ledgerRows struct{ values []int64 }
+type ledgerRows struct{ values [][]driver.Value }
 
-func (r *ledgerRows) Columns() []string { return []string{"n"} }
-func (r *ledgerRows) Close() error      { return nil }
+func (r *ledgerRows) Columns() []string {
+	if len(r.values) > 0 && len(r.values[0]) == 3 {
+		return []string{"synchronous_commit", "fsync", "recovery"}
+	}
+	return []string{"n", "allocated"}
+}
+func (r *ledgerRows) Close() error { return nil }
 func (r *ledgerRows) Next(dest []driver.Value) error {
 	if len(r.values) == 0 {
 		return io.EOF
 	}
-	dest[0], r.values = r.values[0], r.values[1:]
+	copy(dest, r.values[0])
+	r.values = r.values[1:]
 	return nil
 }
 
@@ -177,5 +200,92 @@ func TestFailuresRollBack(t *testing.T) {
 		if d.commits != 0 || d.rollbacks != 1 || d.allocated != 0 {
 			t.Errorf("%s: %d commits, %d rollbacks, recorded %d", name, d.commits, d.rollbacks, d.allocated)
 		}
+	}
+}
+
+// A server that does not write commits through to disk, or is in recovery,
+// is refused before the record is touched.
+func TestServerThatLosesCommitsIsRefused(t *testing.T) {
+	for name, tc := range map[string]struct {
+		d    *ledgerDriver
+		want error
+	}{
+		"fsync off":                      {&ledgerDriver{limit: 100, fsync: "off"}, postgres.ErrNotDurable},
+		"synchronous_commit stays off":   {&ledgerDriver{limit: 100, synchronous: "off"}, postgres.ErrNotDurable},
+		"synchronous_commit stays local": {&ledgerDriver{limit: 100, synchronous: "local"}, postgres.ErrNotDurable},
+		"in recovery":                    {&ledgerDriver{limit: 100, recovery: true}, postgres.ErrNotPrimary},
+	} {
+		n, err := ledgerAllocator(t, tc.d).Allocate(context.Background(), "k", 100, 10)
+		if n != 0 || !errors.Is(err, tc.want) {
+			t.Errorf("%s: got %d, %v", name, n, err)
+		}
+		if tc.d.prepares != 1 || tc.d.queries != 0 || tc.d.commits != 0 || tc.d.rollbacks != 1 || tc.d.allocated != 0 {
+			t.Errorf("%s: %d statements, %d commits, %d rollbacks, recorded %d", name, tc.d.queries, tc.d.commits, tc.d.rollbacks, tc.d.allocated)
+		}
+	}
+	d := &ledgerDriver{limit: 100, synchronous: "remote_apply"}
+	if n, err := ledgerAllocator(t, d).Allocate(context.Background(), "k", 100, 10); err != nil || n != 10 {
+		t.Fatalf("remote_apply: got %d, %v", n, err)
+	}
+}
+
+// A record that shows fewer slots than the Allocator saw committed went
+// back: nothing is granted for the key from then on, also when the record
+// passes the old value again.
+func TestRecordThatWentBackGrantsNothing(t *testing.T) {
+	d := &ledgerDriver{limit: 100}
+	a := ledgerAllocator(t, d)
+	ctx := context.Background()
+	for range 2 {
+		if n, err := a.Allocate(ctx, "k", 100, 10); err != nil || n != 10 {
+			t.Fatalf("got %d, %v", n, err)
+		}
+	}
+	// Another process allocates: the record only grows.
+	d.mu.Lock()
+	d.allocated = 40
+	d.mu.Unlock()
+	if n, err := a.Allocate(ctx, "k", 100, 10); err != nil || n != 10 {
+		t.Fatalf("after another writer: got %d, %v", n, err)
+	}
+	// A restore: 49 is below the 50 this Allocator saw.
+	d.mu.Lock()
+	d.allocated, d.commits, d.rollbacks = 49, 0, 0
+	d.mu.Unlock()
+	if n, err := a.Allocate(ctx, "k", 100, 10); n != 0 || !errors.Is(err, postgres.ErrRecordWentBack) {
+		t.Fatalf("after the restore: got %d, %v", n, err)
+	}
+	if d.commits != 0 || d.rollbacks != 1 || d.allocated != 49 {
+		t.Fatalf("%d commits, %d rollbacks, recorded %d", d.commits, d.rollbacks, d.allocated)
+	}
+	d.mu.Lock()
+	d.allocated = 60
+	queries := d.queries
+	d.mu.Unlock()
+	if n, err := a.Allocate(ctx, "k", 100, 10); n != 0 || !errors.Is(err, postgres.ErrRecordWentBack) {
+		t.Fatalf("later: got %d, %v", n, err)
+	}
+	if d.queries != queries || d.allocated != 60 {
+		t.Fatalf("the record was read or changed again: %d statements, recorded %d", d.queries-queries, d.allocated)
+	}
+	// The record at exactly the watermark did not go back.
+	d2 := &ledgerDriver{limit: 100}
+	a2 := ledgerAllocator(t, d2)
+	for range 3 {
+		if n, err := a2.Allocate(ctx, "k", 100, 10); err != nil || n != 10 {
+			t.Fatalf("got %d, %v", n, err)
+		}
+	}
+	// A commit whose outcome is unknown does not raise the watermark.
+	d3 := &ledgerDriver{limit: 100, commitErr: errors.New("connection reset during commit")}
+	a3 := ledgerAllocator(t, d3)
+	if _, err := a3.Allocate(ctx, "k", 100, 10); err == nil {
+		t.Fatal("no error")
+	}
+	d3.mu.Lock()
+	d3.commitErr, d3.allocated = nil, 0
+	d3.mu.Unlock()
+	if n, err := a3.Allocate(ctx, "k", 100, 10); err != nil || n != 10 {
+		t.Fatalf("after an unknown commit: got %d, %v", n, err)
 	}
 }

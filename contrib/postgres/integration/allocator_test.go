@@ -439,3 +439,46 @@ func TestOnlyAPermanentTableIsTheRecord(t *testing.T) {
 		t.Fatalf("with an unlogged table: got %d, %v, recorded %d", n, err, allocated(t, db, "k"))
 	}
 }
+
+// The commit of an allocation waits for the disk whatever the session sets:
+// a weaker synchronous_commit is replaced for the transaction, a stronger
+// one is kept, and the session's own setting is as before afterwards.
+func TestAllocationCommitsSynchronously(t *testing.T) {
+	admin := openDB(t)
+	addKey(t, admin, "k", 100)
+	// The trigger notes the setting the allocating transaction runs with.
+	for _, statement := range []string{
+		"CREATE TABLE seen_setting (value text NOT NULL)",
+		`CREATE FUNCTION note_setting() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    INSERT INTO seen_setting VALUES (current_setting('synchronous_commit'));
+    RETURN NULL;
+END
+$$`,
+		"CREATE TRIGGER note_setting AFTER UPDATE ON encryption_key_usage FOR EACH ROW EXECUTE FUNCTION note_setting()",
+	} {
+		if _, err := admin.Exec(statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for session, want := range map[string]string{"off": "on", "local": "on", "remote_write": "on", "on": "on", "remote_apply": "remote_apply"} {
+		db := connect(t, os.Getenv("RESEAL_TEST_POSTGRES_DSN"), os.Getenv("RESEAL_TEST_SCHEMA")+"&synchronous_commit="+session)
+		db.SetMaxOpenConns(1)
+		if _, err := admin.Exec("DELETE FROM seen_setting"); err != nil {
+			t.Fatal(err)
+		}
+		if n, err := newAllocator(t, db).Allocate(context.Background(), "k", 100, 5); err != nil || n != 5 {
+			t.Fatalf("%s: got %d, %v", session, n, err)
+		}
+		var during, after string
+		if err := admin.QueryRow("SELECT value FROM seen_setting").Scan(&during); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.QueryRow("SELECT current_setting('synchronous_commit')").Scan(&after); err != nil {
+			t.Fatal(err)
+		}
+		if during != want || after != session {
+			t.Fatalf("session %s: the allocation ran with %s, want %s; the session has %s afterwards", session, during, want, after)
+		}
+	}
+}
