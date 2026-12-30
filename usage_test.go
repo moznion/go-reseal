@@ -72,6 +72,7 @@ func TestConsumeOncePerSeal(t *testing.T) {
 	current := rw("pii", "real-key-2", 2)
 	current.MaxEncryptions = 12345
 	e, err := reseal.NewStaticWithClock(reseal.StaticConfig{
+		Unbound:  reseal.AllowUnbound,
 		Metadata: []reseal.KeyMetadata{ro("pii", "k1", 1), current},
 		Keys:     keysOf(map[string]byte{"k1": 1, "real-key-2": 2}),
 		Consume:  consume,
@@ -96,6 +97,7 @@ func TestProviderErrorsAreNotExposed(t *testing.T) {
 	budget := budgetOf(map[string]int{"k1": 10})
 	failing := func(context.Context, reseal.UsageRequest) error { return secret }
 	e, err := reseal.NewStaticWithClock(reseal.StaticConfig{
+		Unbound:  reseal.AllowUnbound,
 		Metadata: []reseal.KeyMetadata{rw("pii", "k1", 1)}, Keys: keys, Consume: failing,
 	}, newClock().Now)
 	noErr(t, err)
@@ -203,6 +205,7 @@ func TestEncryptionDeadline(t *testing.T) {
 
 	// Restart with the real clock and a deadline long past: reads continue.
 	past, err := reseal.NewStatic(reseal.StaticConfig{
+		Unbound:  reseal.AllowUnbound,
 		Metadata: []reseal.KeyMetadata{{KeyName: "pii", KeyID: "k1", Version: 1, CanEncrypt: true, CanDecrypt: true, ExpiresAt: time.Unix(1, 0), MaxEncryptions: 1}},
 		Keys:     keys, Consume: budget.Consume,
 	})
@@ -230,6 +233,7 @@ func TestDeadlineIsWallClock(t *testing.T) {
 	row.ExpiresAt = withMonotonic
 	rows := []reseal.KeyMetadata{row}
 	e, err := reseal.NewStatic(reseal.StaticConfig{
+		Unbound:  reseal.AllowUnbound,
 		Metadata: rows, Keys: keysOf(map[string]byte{"k1": 1}), Consume: budgetOf(map[string]int{"k1": 1}).Consume,
 	})
 	noErr(t, err)
@@ -245,6 +249,7 @@ func TestDeadlineIsWallClock(t *testing.T) {
 	noErr(t, err)
 	row.ExpiresAt = fromConfig
 	e2, err := reseal.NewStatic(reseal.StaticConfig{
+		Unbound:  reseal.AllowUnbound,
 		Metadata: []reseal.KeyMetadata{row}, Keys: keysOf(map[string]byte{"k1": 1}), Consume: budgetOf(nil).Consume,
 	})
 	noErr(t, err)
@@ -469,6 +474,7 @@ func TestContext(t *testing.T) {
 	// Consume itself reports the cancellation.
 	ctx := &flipCtx{Context: context.Background()}
 	refusing, err := reseal.NewStaticWithClock(reseal.StaticConfig{
+		Unbound:  reseal.AllowUnbound,
 		Metadata: []reseal.KeyMetadata{rw("pii", "k1", 1)}, Keys: keys,
 		Consume: func(context.Context, reseal.UsageRequest) error {
 			ctx.set(context.Canceled)
@@ -640,6 +646,7 @@ func (zeroKeys) Resolve(context.Context, string) ([32]byte, error) { return [32]
 func TestZeroKeyIsRefused(t *testing.T) {
 	ctx := context.Background()
 	e, err := reseal.NewStaticWithClock(reseal.StaticConfig{
+		Unbound:  reseal.AllowUnbound,
 		Metadata: []reseal.KeyMetadata{rw("pii", "k1", 1)}, Keys: zeroKeys{},
 		Consume: func(context.Context, reseal.UsageRequest) error { return nil },
 	}, newClock().Now)

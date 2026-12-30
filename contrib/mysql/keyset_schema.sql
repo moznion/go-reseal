@@ -76,10 +76,10 @@ CREATE TABLE encryption_key_versions (
 -- statement
 CREATE TRIGGER encryption_key_sets_guard_update BEFORE UPDATE ON encryption_key_sets FOR EACH ROW
 BEGIN
-    IF NEW.key_name <> OLD.key_name THEN
+    IF NOT (NEW.key_name <=> OLD.key_name) THEN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'reseal: a key set cannot be renamed';
     END IF;
-    IF NEW.revision < OLD.revision THEN
+    IF NEW.revision IS NULL OR NEW.revision < OLD.revision THEN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'reseal: the revision of a key set cannot go back';
     END IF;
     IF NEW.revision = OLD.revision AND NOT (NEW.lease_seconds <=> OLD.lease_seconds) THEN
@@ -92,7 +92,7 @@ CREATE TRIGGER encryption_key_sets_guard_delete BEFORE DELETE ON encryption_key_
 -- statement
 CREATE TRIGGER encryption_key_versions_guard_update BEFORE UPDATE ON encryption_key_versions FOR EACH ROW
 BEGIN
-    IF NEW.key_name <> OLD.key_name OR NEW.version <> OLD.version OR NEW.key_id <> OLD.key_id OR NEW.scheme <> OLD.scheme THEN
+    IF NOT (NEW.key_name <=> OLD.key_name AND NEW.version <=> OLD.version AND NEW.key_id <=> OLD.key_id AND NEW.scheme <=> OLD.scheme) THEN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'reseal: the key set, the number, the real key and the scheme of a generation cannot change';
     END IF;
 END

@@ -6,8 +6,10 @@
 --
 -- allocated only grows: a record that goes back hands out slots a second
 -- time, and the same real key is then used beyond its limit. The triggers
--- refuse to lower allocated, to change the key ID of a row, to delete a
--- row, and to insert a row for a key that has one. A statement with OR
+-- refuse to lower allocated, to change the key ID or the limit of a row, to
+-- delete a row, and to insert a row for a key that has one. A limit that
+-- could be raised would allow more encryptions than the key was created
+-- for. A statement with OR
 -- REPLACE deletes the rows it conflicts with, and without
 -- recursive_triggers no DELETE trigger sees that; the INSERT trigger
 -- therefore refuses it before the row is written. The table has no rowid,
@@ -40,6 +42,8 @@ CREATE TRIGGER encryption_key_usage_guard_update BEFORE UPDATE ON encryption_key
 BEGIN
     SELECT RAISE(ABORT, 'reseal: the real key of a usage record cannot change')
     WHERE NEW.key_id IS NOT OLD.key_id;
+    SELECT RAISE(ABORT, 'reseal: the limit of a usage record cannot change')
+    WHERE NEW.max_encryptions IS NOT OLD.max_encryptions;
     SELECT RAISE(ABORT, 'reseal: the allocated slots of a usage record cannot go back')
     WHERE NEW.allocated IS NULL OR NEW.allocated < OLD.allocated;
 END

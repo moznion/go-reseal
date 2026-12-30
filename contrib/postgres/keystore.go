@@ -47,20 +47,25 @@ ORDER BY s.key_name, v.version`
 // KeyStore reads the state of key sets from PostgreSQL. It implements
 // managed.KeyMetadataStore and is safe for concurrent use.
 type KeyStore struct {
-	db *sql.DB
+	db   *sql.DB
+	load string
 }
 
 var _ managed.KeyMetadataStore = (*KeyStore)(nil)
 
 // NewKeyStore returns a KeyStore that reads through db. db must connect to
 // the primary, and every connection must resolve the tables of
-// [KeySetSchema] to the ones the administrator maintains; see the package
-// documentation.
-func NewKeyStore(db *sql.DB) (*KeyStore, error) {
+// [KeySetSchema] to the ones the administrator maintains: name their schema
+// with [InSchema], or see the package documentation.
+func NewKeyStore(db *sql.DB, opts ...Option) (*KeyStore, error) {
 	if db == nil {
 		return nil, fmt.Errorf("%w: nil database", ErrInvalidArgument)
 	}
-	return &KeyStore{db: db}, nil
+	o, err := apply(opts)
+	if err != nil {
+		return nil, err
+	}
+	return &KeyStore{db: db, load: o.in(loadKeySets)}, nil
 }
 
 // Load returns the current state of the named key sets, read with one
@@ -83,7 +88,7 @@ func (s *KeyStore) Load(ctx context.Context, keyNames []string) ([]managed.KeySe
 	if err != nil {
 		return nil, fmt.Errorf("%w: key set names", ErrInvalidArgument)
 	}
-	rows, err := s.db.QueryContext(ctx, loadKeySets, string(names))
+	rows, err := s.db.QueryContext(ctx, s.load, string(names))
 	if err != nil {
 		return nil, fmt.Errorf("reseal/postgres: load key sets: %w", err)
 	}

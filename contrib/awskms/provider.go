@@ -41,8 +41,17 @@
 //
 // The period of a key counts from before the request to KMS. An answer
 // that arrives after the period is not used: Resolve fails, and the callers
-// that waited for the request ask again. A Provider without a cache has no
-// period, and uses every answer.
+// that waited for the request ask again. A Provider without a cache keeps
+// no key, and its period is Config.UseWithin, 10 seconds by default: it
+// refuses an answer that took longer in the same way.
+//
+// An encryption waits for its usage slot between resolving the key and
+// sealing. The Provider implements reseal.RevocableKeyProvider, so an
+// Engine asks it immediately before the seal whether the period of the key
+// has ended, and starts over with a new request to KMS when it has. The
+// time between that question and the seal, and the caller's write of the
+// value, are not bounded. This holds without a cache too: an encryption
+// that waited longer than Config.UseWithin asks KMS again before it seals.
 //
 // # Keys in memory
 //
@@ -127,6 +136,9 @@ const (
 	// a request to KMS.
 	failureHold = time.Second
 	keySize     = 32
+	// DefaultUseWithin is how long a Provider without a cache lets a key
+	// be used after it asked KMS for it, when Config.UseWithin is zero.
+	DefaultUseWithin = 10 * time.Second
 	// DefaultMaxKeys is how many real keys a Provider keeps in memory when
 	// Config.MaxKeys is zero.
 	DefaultMaxKeys = 1024
@@ -167,6 +179,12 @@ type Config struct {
 	// off: every Resolve calls Wrapped and KMS, or shares the result of a
 	// request that is in flight for the same real key.
 	CacheDuration time.Duration
+	// UseWithin is, with the cache off, how long a key is used after the
+	// request to KMS for it began: an answer that takes longer fails the
+	// call, and an encryption that waits longer for its usage slot asks
+	// KMS again before it seals. Zero means DefaultUseWithin. With a
+	// cache the cache period is that time, and UseWithin is not used.
+	UseWithin time.Duration
 	// MaxKeys is how many real keys the Provider keeps in memory at most.
 	// Zero means DefaultMaxKeys. When a further key arrives, the key whose
 	// cache period ends first is erased; it is requested again when it is
@@ -187,6 +205,7 @@ type Provider struct {
 	wrapped   func(ctx context.Context, keyID string) ([]byte, error)
 	context   map[string]string
 	cache     time.Duration
+	use       time.Duration // how long a key is used: cache, or UseWithin without one
 	onError   func(string, error)
 	now       func() time.Time
 	wall      func(time.Time) time.Time // the wall clock reading of an instant
@@ -197,6 +216,7 @@ type Provider struct {
 	mu      sync.Mutex
 	entries map[string]*entry
 	purges  uint64    // how often Purge ran
+	forgets uint64    // how often Forget ran
 	sweepAt time.Time // the earliest scheduled sweep, zero without one
 }
 
@@ -218,10 +238,17 @@ type request struct {
 	done    chan struct{}
 	outcome int
 	key     [keySize]byte
-	purges  uint64 // how often Purge had run when the request began
-	dropped bool   // Forget ran for the real key after the request began
+	dropped bool // Forget ran for the real key after the request began
+	period
+}
+
+// period is the time a key that Resolve returned may be used.
+type period struct {
 	// The key is used before these times, as in an entry.
 	until, untilWall time.Time
+	// How often Purge and Forget had run when the key was requested, or
+	// taken from the cache.
+	purges, forgets uint64
 }
 
 const (
@@ -267,13 +294,23 @@ func NewProvider(cfg Config) (*Provider, error) {
 	if cache == 0 {
 		cache = DefaultCacheDuration
 	}
+	use := cache
+	switch {
+	case cfg.UseWithin < 0:
+		return nil, fmt.Errorf("%w: the time to use a key within is negative", ErrInvalidArgument)
+	case cache > 0:
+	case cfg.UseWithin == 0:
+		use = DefaultUseWithin
+	default:
+		use = cfg.UseWithin
+	}
 	pairs := make(map[string]string, len(cfg.Context))
 	for name, value := range cfg.Context {
 		pairs[name] = value
 	}
 	return &Provider{
 		client: cfg.Client, kmsKeyIDs: kmsKeyIDs, wrapped: cfg.Wrapped,
-		context: pairs, cache: cache, onError: cfg.OnError, maxKeys: maxKeys,
+		context: pairs, cache: cache, use: use, onError: cfg.OnError, maxKeys: maxKeys,
 		after: func(d time.Duration, f func()) { time.AfterFunc(d, f) },
 		now:   time.Now, wall: func(t time.Time) time.Time { return t.Round(0) }, entries: make(map[string]*entry),
 	}, nil
@@ -286,27 +323,59 @@ func NewProvider(cfg Config) (*Provider, error) {
 // a Purge or a Forget they wait for it and make their own. For a second
 // after a failure it fails without a request.
 //
-// A key it returns is within its cache period at that time: an answer of
-// KMS that took longer than the period fails the call, and a caller that
-// waited for such a request, or received its key after the period, asks
-// again.
+// A key it returns is within its period at that time, the cache period or,
+// without a cache, Config.UseWithin: an answer of KMS that took longer
+// than the period fails the call, and a caller that waited for such a
+// request, or received its key after the period, asks again.
 //
 // It fails with [ErrUnavailable], or with the error of ctx when ctx ended.
 func (p *Provider) Resolve(ctx context.Context, keyID string) ([keySize]byte, error) {
+	key, _, err := p.resolve(ctx, keyID)
+	return key, err
+}
+
+var _ reseal.RevocableKeyProvider = (*Provider)(nil)
+
+// ResolveRevocable returns the real key as Resolve does, and a function
+// that reports whether the Provider would still use that key: the cache
+// period of the key has not ended, and neither Purge nor Forget ran since
+// the key was requested. An Engine asks it immediately before it seals a
+// value, so that an encryption that waited for its usage slot beyond the
+// period is not sealed with the key from before the wait.
+//
+// Without a cache the period is Config.UseWithin, counted from the request
+// to KMS.
+func (p *Provider) ResolveRevocable(ctx context.Context, keyID string) ([keySize]byte, func() bool, error) {
+	key, of, err := p.resolve(ctx, keyID)
+	if err != nil {
+		return key, nil, err
+	}
+	return key, func() bool {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if p.purges != of.purges || p.forgets != of.forgets {
+			return false
+		}
+		return p.within(p.now(), of.until, of.untilWall)
+	}, nil
+}
+
+func (p *Provider) resolve(ctx context.Context, keyID string) ([keySize]byte, period, error) {
+	fail := func(err error) ([keySize]byte, period, error) { return [keySize]byte{}, period{}, err }
 	if keyID == "" || !utf8.ValidString(keyID) {
-		return [keySize]byte{}, fmt.Errorf("%w: invalid real key ID", ErrUnavailable)
+		return fail(fmt.Errorf("%w: invalid real key ID", ErrUnavailable))
 	}
 	for {
 		if err := ctx.Err(); err != nil {
-			return [keySize]byte{}, err
+			return fail(err)
 		}
 		p.mu.Lock()
 		now := p.now()
 		e := p.entries[keyID]
 		if e != nil && e.hasKey && p.within(now, e.until, e.untilWall) {
-			key := e.key
+			key, of := e.key, period{e.until, e.untilWall, p.purges, p.forgets}
 			p.mu.Unlock()
-			return key, nil
+			return key, of, nil
 		}
 		// What is asked for is not in memory: the time to drop what
 		// nobody may use any more.
@@ -323,7 +392,7 @@ func (p *Provider) Resolve(ctx context.Context, keyID string) ([keySize]byte, er
 			select {
 			case <-r.done:
 			case <-ctx.Done():
-				return [keySize]byte{}, ctx.Err()
+				return fail(ctx.Err())
 			}
 			if purged {
 				continue
@@ -332,12 +401,12 @@ func (p *Provider) Resolve(ctx context.Context, keyID string) ([keySize]byte, er
 			case succeeded:
 				// The period of the key may have ended while this
 				// caller was on its way here.
-				if p.cache > 0 && !p.within(p.now(), r.until, r.untilWall) {
+				if !p.within(p.now(), r.until, r.untilWall) {
 					continue
 				}
-				return r.key, nil
+				return r.key, r.period, nil
 			case failed:
-				return [keySize]byte{}, fmt.Errorf("%w: the key could not be unwrapped", ErrUnavailable)
+				return fail(fmt.Errorf("%w: the key could not be unwrapped", ErrUnavailable))
 			}
 			// Its caller gave up, or the answer came too late: ask
 			// again.
@@ -345,12 +414,17 @@ func (p *Provider) Resolve(ctx context.Context, keyID string) ([keySize]byte, er
 		}
 		if !e.failedAt.IsZero() && now.Sub(e.failedAt) >= 0 && now.Sub(e.failedAt) < failureHold {
 			p.mu.Unlock()
-			return [keySize]byte{}, fmt.Errorf("%w: the last attempt failed", ErrUnavailable)
+			return fail(fmt.Errorf("%w: the last attempt failed", ErrUnavailable))
 		}
-		r := &request{done: make(chan struct{}), purges: p.purges}
+		r := &request{done: make(chan struct{}), period: period{purges: p.purges, forgets: p.forgets}}
 		e.pending = r
 		p.mu.Unlock()
-		return p.lead(ctx, keyID, e, r, now)
+		key, err := p.lead(ctx, keyID, e, r, now)
+		if err != nil {
+			return fail(err)
+		}
+		// The result of r is written; only this goroutine did.
+		return key, r.period, nil
 	}
 }
 
@@ -387,8 +461,8 @@ func (p *Provider) lead(ctx context.Context, keyID string, e *entry, r *request,
 	e.hasKey = false
 	// The period counts from before the request: KMS allowed the key at
 	// some time after that.
-	until, untilWall := now.Add(p.cache), p.wall(now).Add(p.cache)
-	if cause == nil && p.cache > 0 && !p.within(p.now(), until, untilWall) {
+	until, untilWall := now.Add(p.use), p.wall(now).Add(p.use)
+	if cause == nil && !p.within(p.now(), until, untilWall) {
 		// Nothing says that KMS still allows the key.
 		cause = errLate
 	}
@@ -591,6 +665,7 @@ func (p *Provider) HeldKeys() int {
 func (p *Provider) Forget(keyID string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.forgets++
 	e := p.entries[keyID]
 	if e == nil {
 		return

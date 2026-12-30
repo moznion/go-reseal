@@ -152,12 +152,28 @@ func (f *fakeKMS) set(change func()) {
 type clock struct {
 	mu  sync.Mutex
 	now time.Time
+	// The clock moves by jump before the reading that brings reads to 0.
+	reads int
+	jump  time.Duration
 }
 
 func (c *clock) Now() time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.jump != 0 {
+		if c.reads--; c.reads == 0 {
+			c.now, c.jump = c.now.Add(c.jump), 0
+		}
+	}
 	return c.now
+}
+
+// jumpBefore moves the clock by d immediately before its nth reading from
+// now on: between two readings of the Provider, where add cannot reach.
+func (c *clock) jumpBefore(nth int, d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.reads, c.jump = nth, d
 }
 
 func (c *clock) add(d time.Duration) {

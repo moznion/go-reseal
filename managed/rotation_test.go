@@ -209,6 +209,7 @@ func TestRotationGeneration(t *testing.T) {
 	}
 	// The row is one the core accepts, and its deadline is the policy's.
 	if _, err := reseal.NewStatic(reseal.StaticConfig{
+		Unbound:  reseal.AllowUnbound,
 		Metadata: []reseal.KeyMetadata{meta}, Keys: engineKeys,
 		Consume: newCounter(nil).Consume,
 	}); err != nil {
@@ -365,6 +366,7 @@ func TestRotationStopAndTheEngine(t *testing.T) {
 		a := newAllocator(map[string]uint64{"k1": limit})
 		b, clock := newBudget(t, a, 10, 0)
 		e, err := managed.NewEngineWithClock(ctx, managed.EngineConfig{
+			NoMinRevisions: true, Unbound: reseal.AllowUnbound,
 			Store: newStore(state("pii", 1, current)), Keys: engineKeys, Consume: b.Consume, KeyNames: []string{"pii"},
 			LeaseDuration: lease, LoadTimeout: loadTimeout,
 		}, clock.Now)
@@ -455,7 +457,7 @@ func TestRotationWithoutALimit(t *testing.T) {
 	if err != nil || meta != want {
 		t.Fatalf("%+v, %v", meta, err)
 	}
-	if _, err := reseal.NewStatic(reseal.StaticConfig{Metadata: []reseal.KeyMetadata{meta}, Keys: engineKeys}); err != nil {
+	if _, err := reseal.NewStatic(reseal.StaticConfig{Unbound: reseal.AllowUnbound, Metadata: []reseal.KeyMetadata{meta}, Keys: engineKeys}); err != nil {
 		t.Fatal(err)
 	}
 
