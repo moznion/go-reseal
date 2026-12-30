@@ -4,6 +4,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/moznion/go-reseal"
 	"github.com/moznion/go-reseal/managed"
 )
 
@@ -12,7 +13,8 @@ import (
 func TestMinRevisions(t *testing.T) {
 	start := func(store *fakeStore, min map[string]uint64) (*managed.Engine, error) {
 		return managed.NewEngineWithClock(ctx, managed.EngineConfig{
-			Store: store, Keys: engineKeys, Consume: newCounter(map[string]int{"k1": 10, "k2": 10}).Consume,
+			Unbound: reseal.AllowUnbound,
+			Store:   store, Keys: engineKeys, Consume: newCounter(map[string]int{"k1": 10, "k2": 10}).Consume,
 			KeyNames: []string{"pii"}, MinRevisions: min,
 			LeaseDuration: lease, LoadTimeout: loadTimeout,
 		}, newClock().Now)
@@ -22,7 +24,7 @@ func TestMinRevisions(t *testing.T) {
 	if e, err := start(store, map[string]uint64{"pii": 5}); !errors.Is(err, managed.ErrStoreUnavailable) || e != nil {
 		t.Fatalf("a store below the lowest Revision: %v", err)
 	}
-	for _, min := range []map[string]uint64{nil, {"pii": 0}, {"pii": 4}, {"pii": 3}} {
+	for _, min := range []map[string]uint64{{"pii": 1}, {"pii": 4}, {"pii": 3}} {
 		e, err := start(store, min)
 		if err != nil {
 			t.Fatalf("%v: %v", min, err)
@@ -30,9 +32,37 @@ func TestMinRevisions(t *testing.T) {
 		mustEncrypt(t, e, email, "v")
 		_ = e.Close()
 	}
-	if _, err := start(store, map[string]uint64{"other": 1}); !errors.Is(err, managed.ErrInvalidConfig) {
-		t.Fatalf("an unknown key set: %v", err)
+	// A key set without a lowest Revision is a configuration error: a
+	// process that starts after a restore would accept the older state.
+	for why, min := range map[string]map[string]uint64{
+		"no entry":           nil,
+		"an empty map":       {},
+		"a Revision of 0":    {"pii": 0},
+		"an unknown key set": {"pii": 1, "other": 1},
+		"only another one":   {"other": 1},
+	} {
+		if e, err := start(store, min); !errors.Is(err, managed.ErrInvalidConfig) || e != nil {
+			t.Fatalf("%s: %v", why, err)
+		}
 	}
+	// NoMinRevisions states the choice; it does not go together with a
+	// lowest Revision.
+	unanchored := func(min map[string]uint64) (*managed.Engine, error) {
+		return managed.NewEngineWithClock(ctx, managed.EngineConfig{
+			Unbound: reseal.AllowUnbound, NoMinRevisions: true, MinRevisions: min,
+			Store: store, Keys: engineKeys, Consume: newCounter(map[string]int{"k2": 10}).Consume,
+			KeyNames: []string{"pii"}, LeaseDuration: lease, LoadTimeout: loadTimeout,
+		}, newClock().Now)
+	}
+	if e, err := unanchored(map[string]uint64{"pii": 4}); !errors.Is(err, managed.ErrInvalidConfig) || e != nil {
+		t.Fatalf("both: %v", err)
+	}
+	e0, err := unanchored(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustEncrypt(t, e0, email, "v")
+	_ = e0.Close()
 
 	// A Revision at the lowest one is applied, and later ones follow as usual.
 	e, err := start(store, map[string]uint64{"pii": 4})

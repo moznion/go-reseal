@@ -57,7 +57,11 @@ func Example() {
 	if err != nil {
 		panic(err)
 	}
-	email, err := engine.For(reseal.Scope{ID: "account.email.v1", KeyName: "pii"})
+	scope, err := reseal.Scope{ID: "account.email.v1", KeyName: "pii"}.BoundTo("user-42")
+	if err != nil {
+		panic(err)
+	}
+	email, err := engine.For(scope)
 	if err != nil {
 		panic(err)
 	}
