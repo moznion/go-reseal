@@ -529,5 +529,13 @@
     "old": "\tcase next.revision < s.highest || next.revision < s.floor:\n\t\treturn answerOutdated\n\tcase next.revision > s.highest:\n\t\tif s.state != nil && next.contradicts(s.state) {\n\t\t\treturn answerContradicts\n\t\t}",
     "new": "\tcase next.revision < s.floor:\n\t\treturn answerOutdated\n\tcase next.revision != s.highest:",
     "run": "TestEncryptAndRefreshAreLinearizable"
+  },
+  {
+    "name": "engine: a slot is spent on a state that was replaced while the key was resolved",
+    "module": ".",
+    "file": "managed/engine.go",
+    "old": "\t// Resolve may have waited: check again before spending a slot.\n\tif _, _, err := e.check(ctx, set, state); err != nil {\n\t\treturn nil, err\n\t}\n",
+    "new": "",
+    "run": "TestStateChangeWhileResolvingTheKey|TestCloseWhileResolvingTheKey"
   }
 ]
