@@ -1,0 +1,509 @@
+[
+  {
+    "name": "core: drop deadline recheck after Resolve",
+    "module": ".",
+    "file": "engine.go",
+    "old": "\t// Resolve may have waited: check again before spending a slot.\n\tif err := e.writeAllowed(ctx, meta); err != nil {\n\t\treturn nil, err\n\t}\n",
+    "new": ""
+  },
+  {
+    "name": "core: never call Consume",
+    "module": ".",
+    "file": "engine.go",
+    "old": "e.consume(ctx, UsageRequest{KeyID: meta.KeyID, MaxEncryptions: meta.MaxEncryptions})",
+    "new": "error(nil)"
+  },
+  {
+    "name": "core: wrong limit passed to Consume",
+    "module": ".",
+    "file": "engine.go",
+    "old": "UsageRequest{KeyID: meta.KeyID, MaxEncryptions: meta.MaxEncryptions}",
+    "new": "UsageRequest{KeyID: meta.KeyID, MaxEncryptions: meta.MaxEncryptions + 1}"
+  },
+  {
+    "name": "core: deadline boundary off by one",
+    "module": ".",
+    "file": "engine.go",
+    "old": "if !e.now().Before(meta.ExpiresAt) {",
+    "new": "if e.now().After(meta.ExpiresAt) {"
+  },
+  {
+    "name": "core: plaintext limit +1",
+    "module": ".",
+    "file": "engine.go",
+    "old": "if len(plaintext) > maxPlaintextSize {",
+    "new": "if len(plaintext) > maxPlaintextSize+1 {"
+  },
+  {
+    "name": "core: ignore CanDecrypt",
+    "module": ".",
+    "file": "static.go",
+    "old": "\tif !meta.CanDecrypt {\n\t\treturn KeyMetadata{}, errorf(ErrKeyUnavailable, \"generation %d is not allowed to decrypt\", generation)\n\t}\n",
+    "new": ""
+  },
+  {
+    "name": "core: accept MaxEncryptions > 2^32",
+    "module": ".",
+    "file": "static.go",
+    "old": "if meta.MaxEncryptions > maxEncryptionsPerKey {",
+    "new": "if false {"
+  },
+  {
+    "name": "core: accept two CanEncrypt rows",
+    "module": ".",
+    "file": "static.go",
+    "old": "case set.current != 0:",
+    "new": "case false:"
+  },
+  {
+    "name": "core: accept missing deadline",
+    "module": ".",
+    "file": "static.go",
+    "old": "case meta.ExpiresAt.IsZero():",
+    "new": "case false:"
+  },
+  {
+    "name": "core: keep monotonic reading in deadline",
+    "module": ".",
+    "file": "static.go",
+    "old": "meta.ExpiresAt = meta.ExpiresAt.Round(0)",
+    "new": ""
+  },
+  {
+    "name": "core: accept KeyID reuse in a key set",
+    "module": ".",
+    "file": "static.go",
+    "old": "if _, dup := usedKeyIDs[setKey{meta.KeyName, meta.KeyID}]; dup {",
+    "new": "if false {"
+  },
+  {
+    "name": "sealed: KeyName not in AAD",
+    "module": ".",
+    "file": "internal/sealed/sealed.go",
+    "old": "\taad = binary.BigEndian.AppendUint16(aad, uint16(len(keyName)))\n\taad = append(aad, keyName...)\n",
+    "new": ""
+  },
+  {
+    "name": "sealed: no length prefix for Scope.ID",
+    "module": ".",
+    "file": "internal/sealed/sealed.go",
+    "old": "\taad = binary.BigEndian.AppendUint16(aad, uint16(len(scopeID)))\n",
+    "new": ""
+  },
+  {
+    "name": "sealed: header not in AAD",
+    "module": ".",
+    "file": "internal/sealed/sealed.go",
+    "old": "\treturn append(aad, header...)\n",
+    "new": "\treturn aad\n"
+  },
+  {
+    "name": "sealed: accept generation 0",
+    "module": ".",
+    "file": "internal/sealed/sealed.go",
+    "old": "\tif generation == 0 {\n\t\treturn 0, errorf(InvalidFormat, \"generation 0 is reserved\")\n\t}\n",
+    "new": ""
+  },
+  {
+    "name": "budget: other limit takes slots in memory",
+    "module": ".",
+    "file": "managed/budget.go",
+    "old": "\t\tcase bound != 0:\n\t\t\treturn u.mismatch()\n",
+    "new": "\t\tcase bound != 0:\n\t\t\tif b.take() {\n\t\t\t\treturn nil\n\t\t\t}\n"
+  },
+  {
+    "name": "budget: no per-process cap of grants",
+    "module": ".",
+    "file": "managed/budget.go",
+    "old": "if ok && granted > limit-min(b.granted, limit) {",
+    "new": "if false {"
+  },
+  {
+    "name": "budget: accept late grant",
+    "module": ".",
+    "file": "managed/budget.go",
+    "old": "if err != nil || ctx.Err() != nil {\n\t\t// A late grant",
+    "new": "if err != nil {\n\t\t// A late grant"
+  },
+  {
+    "name": "budget: accept grant above request",
+    "module": ".",
+    "file": "managed/budget.go",
+    "old": "if granted == 0 || granted > size {",
+    "new": "if granted == 0 {"
+  },
+  {
+    "name": "budget: block arriving after Retire is kept",
+    "module": ".",
+    "file": "managed/budget.go",
+    "old": "\tcase b.retired:\n\t\t// Retired while the request ran",
+    "new": "\tcase false:\n\t\t// Retired while the request ran"
+  },
+  {
+    "name": "budget: accept limit > 2^32",
+    "module": ".",
+    "file": "managed/budget.go",
+    "old": "if req.MaxEncryptions > maxEncryptions {",
+    "new": "if false {"
+  },
+  {
+    "name": "budget: Retire keeps slots in memory",
+    "module": ".",
+    "file": "managed/budget.go",
+    "old": "\tb.retired = true\n\tb.remaining.Store(0)\n",
+    "new": "\tb.retired = true\n"
+  },
+  {
+    "name": "engine: lease ignores wall clock",
+    "module": ".",
+    "file": "managed/engine.go",
+    "old": "return now.Before(s.leaseUntil) && now.Round(0).Before(s.leaseUntil.Round(0))",
+    "new": "return now.Before(s.leaseUntil)"
+  },
+  {
+    "name": "engine: lease ignores monotonic clock",
+    "module": ".",
+    "file": "managed/engine.go",
+    "old": "return now.Before(s.leaseUntil) && now.Round(0).Before(s.leaseUntil.Round(0))",
+    "new": "return now.Round(0).Before(s.leaseUntil.Round(0))"
+  },
+  {
+    "name": "engine: lease counted from the answer",
+    "module": ".",
+    "file": "managed/engine.go",
+    "old": "s.leaseUntil = start.Add(lease)",
+    "new": "s.leaseUntil = now().Add(lease)"
+  },
+  {
+    "name": "engine: decrypt after lease",
+    "module": ".",
+    "file": "managed/engine.go",
+    "old": "\tif !s.fresh(now) {\n\t\treturn reseal.KeyMetadata{}, fmt.Errorf(\"%w: key set state not confirmed in time\", ErrLeaseExpired)\n\t}\n\tmeta, ok := s.state.versions[generation]",
+    "new": "\tmeta, ok := s.state.versions[generation]"
+  },
+  {
+    "name": "engine: conflict does not stop encryption",
+    "module": ".",
+    "file": "managed/engine.go",
+    "old": "\tcase s.conflict:\n\t\treturn nil, reseal.KeyMetadata{}, fmt.Errorf(\"%w: the store returned a state that contradicts the applied one\", reseal.ErrKeyUnavailable)\n",
+    "new": ""
+  },
+  {
+    "name": "engine: accept answer after LoadTimeout",
+    "module": ".",
+    "file": "managed/engine.go",
+    "old": "states, err := e.cfg.Store.Load(ctx, append([]string(nil), e.cfg.KeyNames...))\n\tif err != nil || ctx.Err() != nil {",
+    "new": "states, err := e.cfg.Store.Load(ctx, append([]string(nil), e.cfg.KeyNames...))\n\tif err != nil {"
+  },
+  {
+    "name": "engine: store cannot shorten the lease",
+    "module": ".",
+    "file": "managed/engine.go",
+    "old": "if next.lease > 0 && next.lease < lease {",
+    "new": "if false {"
+  },
+  {
+    "name": "engine: open does not recheck permission after Resolve",
+    "module": ".",
+    "file": "managed/engine.go",
+    "old": "\tagain, err := readable()\n\tif err != nil {\n\t\treturn nil, err\n\t}\n",
+    "new": "\tagain := meta\n"
+  },
+  {
+    "name": "engine: rows of another key set accepted",
+    "module": ".",
+    "file": "managed/engine.go",
+    "old": "if meta.KeyName != in.KeyName || meta.KeyID == \"\"",
+    "new": "if meta.KeyID == \"\""
+  },
+  {
+    "name": "awskms: key ID not in encryption context",
+    "module": "contrib/awskms",
+    "file": "contrib/awskms/provider.go",
+    "old": "\tall[ContextKeyID] = keyID\n",
+    "new": ""
+  },
+  {
+    "name": "awskms: Context may set reseal:key_id (overridden anyway?)",
+    "module": "contrib/awskms",
+    "file": "contrib/awskms/provider.go",
+    "old": "\t\tif name == ContextKeyID {\n\t\t\treturn fmt.Errorf(\"%w: the encryption context must not set %s\", ErrInvalidArgument, ContextKeyID)\n\t\t}\n",
+    "new": ""
+  },
+  {
+    "name": "awskms: short key accepted (zero padded)",
+    "module": "contrib/awskms",
+    "file": "contrib/awskms/provider.go",
+    "old": "if len(out.Plaintext) != keySize {",
+    "new": "if len(out.Plaintext) > keySize {"
+  },
+  {
+    "name": "engine: same Revision with other content extends the lease",
+    "module": ".",
+    "file": "managed/engine.go",
+    "old": "\tcase s.conflict || !next.equal(s.state):\n\t\treturn answerContradicts\n",
+    "new": ""
+  },
+  {
+    "name": "engine: no closed check under the lock",
+    "module": ".",
+    "file": "managed/engine.go",
+    "old": "\tif e.closed.Load() {\n\t\treturn nil, ErrClosed\n\t}\n\tif _, _, err := set.writable(e.now(), state); err != nil {",
+    "new": "\tif _, _, err := set.writable(e.now(), state); err != nil {"
+  },
+  {
+    "name": "budget: refill does not check the bound limit",
+    "module": ".",
+    "file": "managed/budget.go",
+    "old": "\tif bound := b.limit.Load(); bound != 0 && bound != limit {\n\t\treturn nil, b.owner.mismatch()\n\t}\n",
+    "new": ""
+  },
+  {
+    "name": "budget: limit never bound",
+    "module": ".",
+    "file": "managed/budget.go",
+    "old": "\t\tb.limit.Store(limit)\n",
+    "new": ""
+  },
+  {
+    "name": "managed: the store of identities is not asked",
+    "module": ".",
+    "file": "managed/engine.go",
+    "old": "\tif e.cfg.Identities != nil {\n\t\tclaim, cancel",
+    "new": "\tif false {\n\t\tclaim, cancel"
+  },
+  {
+    "name": "managed: a store of identities that fails is ignored",
+    "module": ".",
+    "file": "managed/engine.go",
+    "old": "\t\tif err != nil {\n\t\t\treturn fmt.Errorf(\"%w: the identity of the real key is not confirmed\", reseal.ErrKeyUnavailable)\n\t\t}",
+    "new": "\t\t_ = err"
+  },
+  {
+    "name": "managed: an identity is remembered before the store confirms it",
+    "module": ".",
+    "file": "managed/engine.go",
+    "old": "\t// A contradiction this Engine can see needs no question to the store.\n\tif e.cfg.Identities != nil {",
+    "new": "\t_ = e.identity.Record(keyID, print)\n\tif e.cfg.Identities != nil {"
+  },
+  {
+    "name": "managed: a panic of the store of identities is not caught",
+    "module": ".",
+    "file": "managed/engine.go",
+    "old": "\t\tif recover() != nil {\n\t\t\terr = errors.New(\"the store of identities panicked\")\n\t\t}",
+    "new": ""
+  },
+  {
+    "name": "managed: the error of the store of identities is quoted",
+    "module": ".",
+    "file": "managed/engine.go",
+    "old": "return fmt.Errorf(\"%w: the identity of the real key is not confirmed\", reseal.ErrKeyUnavailable)",
+    "new": "return fmt.Errorf(\"%w: %v\", reseal.ErrKeyUnavailable, err)"
+  },
+  {
+    "name": "postgres identities: a temporary table receives the claim",
+    "module": "contrib/postgres/integration",
+    "file": "contrib/postgres/identity.go",
+    "old": "SELECT $1, $2 WHERE \" + permanentIdentities + \" ON CONFLICT",
+    "new": "SELECT $1, $2 WHERE true OR \" + permanentIdentities + \" ON CONFLICT",
+    "run": "Identit"
+  },
+  {
+    "name": "postgres identities: a temporary table confirms the claim",
+    "module": "contrib/postgres/integration",
+    "file": "contrib/postgres/identity.go",
+    "old": "\tif !permanent.Bool {\n\t\treturn ErrNotPermanent\n\t}\n\tif recorded != 1",
+    "new": "\tif recorded != 1",
+    "run": "Identit"
+  },
+  {
+    "name": "postgres identities: a conflict is accepted",
+    "module": "contrib/postgres/integration",
+    "file": "contrib/postgres/identity.go",
+    "old": "\tif recorded != 1 {\n\t\treturn managed.ErrKeyIdentityConflict\n\t}",
+    "new": "",
+    "run": "Identit"
+  },
+  {
+    "name": "postgres identities: one key under two real key IDs",
+    "module": "contrib/postgres/integration",
+    "file": "contrib/postgres/identity_schema.sql",
+    "old": "bytea NOT NULL UNIQUE CHECK",
+    "new": "bytea NOT NULL CHECK",
+    "run": "Identit"
+  },
+  {
+    "name": "postgres identities: an identity can be updated",
+    "module": "contrib/postgres/integration",
+    "file": "contrib/postgres/identity_schema.sql",
+    "old": "BEFORE UPDATE OR DELETE ON encryption_key_identities",
+    "new": "BEFORE DELETE ON encryption_key_identities",
+    "run": "Identit"
+  },
+  {
+    "name": "postgres identities: the table can be truncated",
+    "module": "contrib/postgres/integration",
+    "file": "contrib/postgres/identity_schema.sql",
+    "old": "BEFORE TRUNCATE ON encryption_key_identities",
+    "new": "BEFORE TRUNCATE ON encryption_key_identities\n    WHEN (false)",
+    "run": "Identit"
+  },
+  {
+    "name": "postgres identities: InSchema is ignored",
+    "module": "contrib/postgres/integration",
+    "file": "contrib/postgres/identity.go",
+    "old": "return &IdentityStore{db: db, claim: o.in(claimIdentity), read: o.in(readIdentity)}, nil",
+    "new": "_ = o\n\treturn &IdentityStore{db: db, claim: claimIdentity, read: readIdentity}, nil",
+    "run": "Identit"
+  },
+  {
+    "name": "mysql identities: a temporary table is used",
+    "module": "contrib/mysql",
+    "file": "contrib/mysql/identity.go",
+    "old": "\tif err := s.opts.usable(ctx, conn, \"encryption_key_identities\"); err != nil {\n\t\treturn err\n\t}",
+    "new": "",
+    "run": "Identit"
+  },
+  {
+    "name": "mysql identities: a conflict is accepted",
+    "module": "contrib/mysql",
+    "file": "contrib/mysql/identity.go",
+    "old": "\tcase rows > 0:\n\t\treturn managed.ErrKeyIdentityConflict",
+    "new": "\tcase rows > 0:\n\t\treturn nil",
+    "run": "Identit"
+  },
+  {
+    "name": "mysql identities: one key under two real key IDs",
+    "module": "contrib/mysql",
+    "file": "contrib/mysql/identity_schema.sql",
+    "old": "    UNIQUE KEY encryption_key_identities_fingerprint (fingerprint),\n",
+    "new": "",
+    "run": "Identit"
+  },
+  {
+    "name": "mysql identities: an identity can be deleted",
+    "module": "contrib/mysql",
+    "file": "contrib/mysql/identity_schema.sql",
+    "old": "BEFORE DELETE ON encryption_key_identities FOR EACH ROW\n    SIGNAL SQLSTATE '45000'",
+    "new": "BEFORE DELETE ON encryption_key_identities FOR EACH ROW\n    SIGNAL SQLSTATE '01000'",
+    "run": "Identit"
+  },
+  {
+    "name": "mysql identities: a short fingerprint is stored",
+    "module": "contrib/mysql",
+    "file": "contrib/mysql/identity_schema.sql",
+    "old": "CHECK (LENGTH(fingerprint) = 32)",
+    "new": "CHECK (LENGTH(fingerprint) <= 32)",
+    "run": "Identit"
+  },
+  {
+    "name": "sqlite identities: a conflict is accepted",
+    "module": "contrib/sqlite/integration",
+    "file": "contrib/sqlite/identity.go",
+    "old": "\tif recorded != 1 {\n\t\treturn managed.ErrKeyIdentityConflict\n\t}",
+    "new": "\t_ = recorded",
+    "run": "Identit"
+  },
+  {
+    "name": "sqlite identities: a claim is reported before its commit",
+    "module": "contrib/sqlite/integration",
+    "file": "contrib/sqlite/identity.go",
+    "old": "\tif err := tx.Commit(); err != nil {\n\t\treturn fmt.Errorf(\"reseal/sqlite: %s: %w\", what, err)\n\t}\n\treturn nil\n}",
+    "new": "\treturn nil\n}",
+    "run": "Identit"
+  },
+  {
+    "name": "sqlite identities: uncommitted rows are read",
+    "module": "contrib/sqlite/integration",
+    "file": "contrib/sqlite/identity.go",
+    "old": "conn, err := committedConn(ctx, s.db, what)",
+    "new": "conn, err := s.db.Conn(ctx)",
+    "run": "Identit"
+  },
+  {
+    "name": "sqlite identities: a temporary table confirms the claim",
+    "module": "contrib/sqlite/integration",
+    "file": "contrib/sqlite/identity.go",
+    "old": "\"SELECT count(*) FROM main.encryption_key_identities",
+    "new": "\"SELECT count(*) FROM encryption_key_identities",
+    "run": "Identit"
+  },
+  {
+    "name": "sqlite identities: INSERT OR REPLACE replaces an identity",
+    "module": "contrib/sqlite/integration",
+    "file": "contrib/sqlite/identity_schema.sql",
+    "old": "WHERE EXISTS (SELECT 1 FROM encryption_key_identities WHERE key_id = NEW.key_id OR fingerprint = NEW.fingerprint)",
+    "new": "WHERE false",
+    "run": "Identit"
+  },
+  {
+    "name": "awskms: a key without a cache has no period",
+    "module": "contrib/awskms",
+    "file": "contrib/awskms/provider.go",
+    "old": "\t\treturn p.within(p.now(), of.until, of.untilWall)",
+    "new": "\t\treturn p.cache <= 0 || p.within(p.now(), of.until, of.untilWall)"
+  },
+  {
+    "name": "awskms: a late answer is used without a cache",
+    "module": "contrib/awskms",
+    "file": "contrib/awskms/provider.go",
+    "old": "\tif cause == nil && !p.within(p.now(), until, untilWall) {",
+    "new": "\tif cause == nil && p.cache > 0 && !p.within(p.now(), until, untilWall) {"
+  },
+  {
+    "name": "awskms: UseWithin is ignored",
+    "module": "contrib/awskms",
+    "file": "contrib/awskms/provider.go",
+    "old": "\tdefault:\n\t\tuse = cfg.UseWithin",
+    "new": "\tdefault:\n\t\tuse = DefaultUseWithin"
+  },
+  {
+    "name": "awskms: UseWithin shortens a cache period",
+    "module": "contrib/awskms",
+    "file": "contrib/awskms/provider.go",
+    "old": "\tcase cache > 0:\n\tcase cfg.UseWithin == 0:",
+    "new": "\tcase cfg.UseWithin == 0 && cache > 0:\n\tcase cfg.UseWithin == 0:"
+  },
+  {
+    "name": "postgres allocator: more slots granted than the limit leaves",
+    "module": "contrib/postgres/integration",
+    "file": "contrib/postgres/allocator.go",
+    "old": "LEAST($2::bigint, max_encryptions - allocated) AS n",
+    "new": "$2::bigint AS n"
+  },
+  {
+    "name": "postgres allocator: the row is not locked",
+    "module": "contrib/postgres/integration",
+    "file": "contrib/postgres/allocator.go",
+    "old": "    FOR UPDATE\n",
+    "new": ""
+  },
+  {
+    "name": "postgres allocator: a record that went back is used",
+    "module": "contrib/postgres/integration",
+    "file": "contrib/postgres/allocator.go",
+    "old": "\tif a.mark.check(keyID, allocated-granted) {\n\t\treturn 0, ErrRecordWentBack\n\t}",
+    "new": ""
+  },
+  {
+    "name": "postgres watermark: never raised",
+    "module": "contrib/postgres/integration",
+    "file": "contrib/postgres/watermark.go",
+    "old": "\tif allocated > w.seen[keyID] {\n\t\tw.seen[keyID] = allocated\n\t}",
+    "new": ""
+  },
+  {
+    "name": "mysql allocator: a temporary table is used",
+    "module": "contrib/mysql",
+    "file": "contrib/mysql/allocator.go",
+    "old": "\tif err := a.opts.usable(ctx, tx, \"encryption_key_usage\"); err != nil {",
+    "new": "\tif err := a.opts.usable(ctx, tx, \"encryption_key_usage\"); err != nil && false {"
+  },
+  {
+    "name": "sqlite allocator: the write lock is taken after the read",
+    "module": "contrib/sqlite/integration",
+    "file": "contrib/sqlite/allocator.go",
+    "old": "\"BEGIN IMMEDIATE\"",
+    "new": "\"BEGIN\""
+  }
+]

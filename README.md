@@ -935,6 +935,18 @@ and checks that no more slots are handed out than the allocator recorded.
 requests, time, `Purge`, `Forget`, a failing KMS and withdrawn keys, and
 checks that no key is answered or usable after its cache period.
 
+`internal/mutate` checks the tests themselves: `mutations.json` lists
+bugs that each break one promise of the library, such as a limit that is
+not compared or a check that is skipped. `.github/workflows/mutation.yml`
+seeds them one at a time, for the core and for each `contrib` module with
+its database, and fails when the tests pass with a bug in place, when the
+text of a bug is no longer in the source, or when the changed source does
+not compile:
+
+```sh
+go run ./internal/mutate -module .
+```
+
 CI fuzzes every target for 30 seconds per run. `.github/workflows/fuzz.yml`
 fuzzes them daily for 10 minutes each, keeps the corpus on the `fuzz-corpus`
 branch, and opens an issue labelled `fuzz-failure` when a target fails.
