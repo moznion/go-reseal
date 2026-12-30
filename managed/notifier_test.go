@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/moznion/go-reseal"
 	"github.com/moznion/go-reseal/managed"
 )
 
@@ -77,6 +78,7 @@ func newNotifiedEngineWithInterval(t testing.TB, store *fakeStore, n managed.Key
 	timer := newTimer()
 	slots := newCounter(map[string]int{"k1": 1000, "k2": 1000})
 	e, err := managed.NewEngineWithTimer(ctx, managed.EngineConfig{
+		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
 		Store: store, Keys: engineKeys, Consume: slots.Consume, KeyNames: []string{"pii"},
 		LeaseDuration: lease, LoadTimeout: loadTimeout, PollInterval: interval, Notifier: n,
 	}, clock.Now, timer.wait)
@@ -97,6 +99,7 @@ func TestNotifierNeedsPolling(t *testing.T) {
 	store := newStore(piiV1())
 	n := newNotifier()
 	e, err := managed.NewEngine(ctx, managed.EngineConfig{
+		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
 		Store: store, Keys: engineKeys, Consume: newCounter(nil).Consume, KeyNames: []string{"pii"},
 		LeaseDuration: lease, LoadTimeout: loadTimeout, Notifier: n,
 	})
@@ -161,13 +164,25 @@ func TestNotificationsAreCoalesced(t *testing.T) {
 	if f.store.Calls() != 2 {
 		t.Fatalf("%d store calls for 100 notifications", f.store.Calls())
 	}
-	// A later notification is answered again.
+	// A notification right after that Refresh is answered again, but
+	// only a second after it: whoever sends notifications does not make
+	// the Engine load as fast as the store answers.
 	n.notify(t)
-	if d := timer.next(t); !isNotifyDelay(d) {
-		t.Fatalf("delay of %v", d)
+	if d := timer.next(t); d != time.Second {
+		t.Fatalf("delay of %v right after a notified refresh, want 1s", d)
 	}
 	timer.tick(t)
 	if f.store.Calls() != 3 {
+		t.Fatalf("%d store calls", f.store.Calls())
+	}
+	// After that second, the short delay applies again.
+	f.clock.Advance(time.Second)
+	n.notify(t)
+	if d := timer.next(t); !isNotifyDelay(d) {
+		t.Fatalf("delay of %v a second after a notified refresh", d)
+	}
+	timer.tick(t)
+	if f.store.Calls() != 4 {
 		t.Fatalf("%d store calls", f.store.Calls())
 	}
 }
@@ -328,6 +343,7 @@ func TestPollingContinuesWithoutNotifications(t *testing.T) {
 				return ctx.Err() == nil
 			}
 			e, err := managed.NewEngineWithTimer(ctx, managed.EngineConfig{
+				NoMinRevisions: true, Unbound: reseal.AllowUnbound,
 				Store: store, Keys: engineKeys, Consume: newCounter(map[string]int{"k1": 10}).Consume, KeyNames: []string{"pii"},
 				LeaseDuration: lease, LoadTimeout: loadTimeout, PollInterval: poll, Notifier: n,
 			}, clock.Now, wait)
@@ -396,6 +412,7 @@ func TestListenIsCalledAgain(t *testing.T) {
 		return ctx.Err() == nil
 	}
 	e, err := managed.NewEngineWithTimer(ctx, managed.EngineConfig{
+		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
 		Store: store, Keys: engineKeys, Consume: newCounter(nil).Consume, KeyNames: []string{"pii"},
 		LeaseDuration: lease, LoadTimeout: loadTimeout, PollInterval: poll, Notifier: n,
 	}, clock.Now, wait)
@@ -467,6 +484,7 @@ func TestFlappingListenBacksOff(t *testing.T) {
 		return ctx.Err() == nil
 	}
 	e, err := managed.NewEngineWithTimer(ctx, managed.EngineConfig{
+		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
 		Store: newStore(piiV1()), Keys: engineKeys, Consume: newCounter(nil).Consume, KeyNames: []string{"pii"},
 		LeaseDuration: lease, LoadTimeout: loadTimeout, PollInterval: poll, Notifier: n,
 	}, newClock().Now, wait)
@@ -512,6 +530,7 @@ func TestListenBackoffIsCappedByThePollInterval(t *testing.T) {
 		return ctx.Err() == nil
 	}
 	e, err := managed.NewEngineWithTimer(ctx, managed.EngineConfig{
+		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
 		Store: newStore(piiV1()), Keys: engineKeys, Consume: newCounter(nil).Consume, KeyNames: []string{"pii"},
 		LeaseDuration: lease, LoadTimeout: 500 * time.Millisecond, PollInterval: shortPoll, Notifier: n,
 	}, newClock().Now, wait)
@@ -585,6 +604,7 @@ func TestNotificationsConcurrently(t *testing.T) {
 	n := newNotifier()
 	store := newStore(piiV1())
 	e, err := managed.NewEngine(ctx, managed.EngineConfig{
+		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
 		Store: store, Keys: engineKeys, Consume: newCounter(map[string]int{"k1": 100000, "k2": 100000}).Consume, KeyNames: []string{"pii"},
 		LeaseDuration: lease, LoadTimeout: loadTimeout, PollInterval: poll, Notifier: n,
 	})
@@ -644,6 +664,7 @@ func TestListenIsNotCalledAfterClose(t *testing.T) {
 		return true
 	}
 	e, err := managed.NewEngineWithTimer(ctx, managed.EngineConfig{
+		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
 		Store: newStore(piiV1()), Keys: engineKeys, Consume: newCounter(nil).Consume, KeyNames: []string{"pii"},
 		LeaseDuration: lease, LoadTimeout: loadTimeout, PollInterval: poll, Notifier: n,
 	}, newClock().Now, wait)

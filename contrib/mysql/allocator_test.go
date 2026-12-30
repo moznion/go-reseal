@@ -304,20 +304,20 @@ func TestDeclaredLimitMustMatchTheRecord(t *testing.T) {
 	if n, err := a.Allocate(ctx, "k", 100, 10); err != nil || n != 10 {
 		t.Fatalf("got %d, %v", n, err)
 	}
-	// Also after slots were granted, and after the administrator changed
-	// the recorded limit: the old declaration no longer matches.
+	// Also after slots were granted. The recorded limit cannot be changed
+	// to match another declaration.
 	n, err := a.Allocate(ctx, "k", 4, 10)
 	notGranted(t, "declared 4 after a grant", n, err)
-	if _, err := db.Exec("UPDATE encryption_key_usage SET max_encryptions = 50 WHERE key_id = 'k'"); err != nil {
-		t.Fatal(err)
+	for _, limit := range []int{50, 101} {
+		if _, err := db.Exec(fmt.Sprintf("UPDATE encryption_key_usage SET max_encryptions = %d WHERE key_id = 'k'", limit)); err == nil {
+			t.Fatalf("the limit was changed to %d", limit)
+		}
 	}
-	n, err = a.Allocate(ctx, "k", 100, 10)
-	notGranted(t, "old limit", n, err)
-	if n, err := a.Allocate(ctx, "k", 50, 100); err != nil || n != 40 {
-		t.Fatalf("got %d, %v, want the 40 that are left", n, err)
+	if n, err := a.Allocate(ctx, "k", 100, 100); err != nil || n != 90 {
+		t.Fatalf("got %d, %v, want the 90 that are left", n, err)
 	}
-	if allocated(t, db, "k") != 50 {
-		t.Fatalf("allocated %d, want 50", allocated(t, db, "k"))
+	if allocated(t, db, "k") != 100 {
+		t.Fatalf("allocated %d, want 100", allocated(t, db, "k"))
 	}
 }
 
@@ -523,9 +523,9 @@ func TestRandomRequestsMatchTheModel(t *testing.T) {
 				t.Fatal(err)
 			}
 		default:
-			m.limit += uint64(r.Intn(5))
-			if _, err := db.Exec("UPDATE encryption_key_usage SET max_encryptions = ? WHERE key_id = ?", m.limit, []byte(id)); err != nil {
-				t.Fatal(err)
+			// The limit of a record does not change.
+			if _, err := db.Exec("UPDATE encryption_key_usage SET max_encryptions = ? WHERE key_id = ?", m.limit+uint64(r.Intn(5))+1, []byte(id)); err == nil {
+				t.Fatalf("seed %d, step %d: the limit of %q was raised", seed, step, id)
 			}
 		}
 		for id, m := range model {
@@ -605,5 +605,39 @@ func TestReadOnlyServerGrantsNothing(t *testing.T) {
 	}
 	if n, err := a.Allocate(context.Background(), "k", 10, 5); err != nil || n != 5 {
 		t.Fatalf("got %d, %v", n, err)
+	}
+}
+
+// A server that does not write every commit through to disk records
+// nothing: a crash would lose allocations whose slots were handed out.
+func TestServerThatLosesCommitsGrantsNothing(t *testing.T) {
+	db := openDB(t)
+	a := newAllocator(t, db)
+	addKey(t, db, "k", 10)
+	for variable, lossy := range map[string]string{"innodb_flush_log_at_trx_commit": "2", "sync_binlog": "0"} {
+		var binlog bool
+		if err := db.QueryRow("SELECT @@global.log_bin").Scan(&binlog); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec("SET GLOBAL " + variable + " = " + lossy); err != nil {
+			t.Fatal(err)
+		}
+		n, err := a.Allocate(context.Background(), "k", 10, 5)
+		if _, err := db.Exec("SET GLOBAL " + variable + " = 1"); err != nil {
+			t.Fatal(err)
+		}
+		// sync_binlog decides nothing on a server without a binary log.
+		if variable == "sync_binlog" && !binlog {
+			if err != nil || n != 5 {
+				t.Fatalf("%s without a binary log: got %d, %v", variable, n, err)
+			}
+			continue
+		}
+		if n != 0 || !errors.Is(err, mysql.ErrNotDurable) {
+			t.Fatalf("%s = %s: got %d, %v, want ErrNotDurable", variable, lossy, n, err)
+		}
+		if got := allocated(t, db, "k"); got != 0 {
+			t.Fatalf("%s: recorded %d, want 0", variable, got)
+		}
 	}
 }

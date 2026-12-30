@@ -152,6 +152,7 @@ func newLeaseDriver(t *testing.T) *leaseDriver {
 	}
 	d.base = d.clock.Now()
 	e, err := managed.NewUnloadedEngine(managed.EngineConfig{
+		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
 		Store: d.store, Keys: mbtKeys{}, Consume: d.consume, KeyNames: []string{"pii"},
 		LeaseDuration: mbtLease * mbtUnit, LoadTimeout: mbtUnit,
 	}, d.clock.Now)

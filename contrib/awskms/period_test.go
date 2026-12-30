@@ -61,17 +61,40 @@ func TestAnswerWithinThePeriodIsUsed(t *testing.T) {
 	}
 }
 
-// Without a cache there is no period: every answer is used.
+// Without a cache the period is UseWithin: an answer within it is used, a
+// later one is not, and the key of neither is kept.
 func TestLateAnswerWithoutACache(t *testing.T) {
-	x := newFixture(t, func(c *awskms.Config) { c.CacheDuration = -1 }, "k1")
-	x.kms.entered, x.kms.release = make(chan struct{}), make(chan struct{})
-	done := make(chan error, 1)
-	go func() { _, err := x.p.Resolve(context.Background(), "k1"); done <- err }()
-	<-x.kms.entered
-	x.clock.add(time.Hour)
-	close(x.kms.release)
-	if err := <-done; err != nil {
-		t.Fatal(err)
+	for _, c := range []struct {
+		within, took time.Duration
+		late         bool
+	}{
+		{0, awskms.DefaultUseWithin - time.Millisecond, false},
+		{0, awskms.DefaultUseWithin, true},
+		{time.Minute, time.Minute - time.Millisecond, false},
+		{time.Minute, time.Minute, true},
+		{time.Minute, time.Hour, true},
+	} {
+		x := newFixture(t, func(cfg *awskms.Config) { cfg.CacheDuration, cfg.UseWithin = -1, c.within }, "k1")
+		x.kms.entered, x.kms.release = make(chan struct{}), make(chan struct{})
+		done := make(chan error, 1)
+		go func() { _, err := x.p.Resolve(context.Background(), "k1"); done <- err }()
+		<-x.kms.entered
+		x.clock.add(c.took)
+		close(x.kms.release)
+		if err := <-done; errors.Is(err, awskms.ErrUnavailable) != c.late || (err != nil) != c.late {
+			t.Fatalf("UseWithin %v, answer after %v: %v", c.within, c.took, err)
+		}
+		if n := x.p.HeldKeys(); n != 0 {
+			t.Fatalf("%d keys in memory without a cache", n)
+		}
+		// A late answer holds back no later request.
+		x.kms.set(func() { x.kms.entered, x.kms.release = nil, nil })
+		if _, err := x.p.Resolve(context.Background(), "k1"); err != nil {
+			t.Fatalf("UseWithin %v: the next request: %v", c.within, err)
+		}
+	}
+	if _, err := awskms.NewProvider(awskms.Config{Client: &fakeKMS{}, KMSKeyID: "k", Wrapped: func(context.Context, string) ([]byte, error) { return nil, nil }, UseWithin: -1}); !errors.Is(err, awskms.ErrInvalidArgument) {
+		t.Fatalf("a negative UseWithin: %v", err)
 	}
 }
 
@@ -108,6 +131,62 @@ func TestWaitingCallerAsksAgainAfterALateAnswer(t *testing.T) {
 	}
 }
 
+// A caller that waited for another caller's request and receives the key
+// after its period does not use it: it asks KMS itself. The period ends
+// between the reading of the clock that accepted the answer and the one of
+// the caller that waited.
+func TestWaitingCallerAsksAgainAfterThePeriod(t *testing.T) {
+	for name, tune := range map[string]func(*awskms.Config){
+		"with a cache":    func(c *awskms.Config) { c.CacheDuration = time.Minute },
+		"without a cache": func(c *awskms.Config) { c.CacheDuration, c.UseWithin = -1, time.Minute },
+	} {
+		x := newFixture(t, tune, "k1")
+		x.kms.entered, x.kms.release = make(chan struct{}), make(chan struct{})
+		ctx := context.Background()
+		first := make(chan error, 1)
+		go func() { _, err := x.p.Resolve(ctx, "k1"); first <- err }()
+		<-x.kms.entered
+		waiting := make(chan struct{}, 8)
+		type result struct {
+			usable func() bool
+			err    error
+		}
+		second := make(chan result, 1)
+		go func() {
+			key, usable, err := x.p.ResolveRevocable(waitSpy{ctx, waiting}, "k1")
+			if err == nil && key != x.key("k1") {
+				err = errors.New("another key")
+			}
+			second <- result{usable, err}
+		}()
+		<-waiting
+		// The next reading accepts the answer in time; the period ends
+		// before the one after it, which is the waiting caller's.
+		x.clock.jumpBefore(2, 2*time.Minute)
+		close(x.kms.release)
+		if err := <-first; err != nil {
+			t.Fatalf("%s: the caller of the request, whose answer was in time: %v", name, err)
+		}
+		var got result
+		select {
+		case <-x.kms.entered: // the request of the caller that waited
+			got = <-second
+		case got = <-second:
+			t.Fatalf("%s: the caller that waited made no request of its own (%v): it used a key after its period", name, got.err)
+		}
+		if got.err != nil {
+			t.Fatalf("%s: the caller that waited: %v", name, got.err)
+		}
+		if n := x.kms.calls(); n != 2 {
+			t.Fatalf("%s: %d requests, want 2: the caller that waited used a key after its period", name, n)
+		}
+		// Its key is the one of its own request, within a period of its own.
+		if !got.usable() {
+			t.Fatalf("%s: the key of the second request is not usable", name)
+		}
+	}
+}
+
 // A key whose period ended leaves the memory without another Resolve: when
 // the keys are counted, and when the scheduled sweep runs.
 func TestExpiredKeyLeavesTheMemory(t *testing.T) {
@@ -134,20 +213,70 @@ func TestExpiredKeyLeavesTheMemory(t *testing.T) {
 	if n, entries := x.p.ResidentKeys(), x.p.Entries(); n != 1 || entries != 1 {
 		t.Fatalf("after the first sweep: %d keys, %d entries, want 1 and 1", n, entries)
 	}
-	// The key that is left has the sweep scheduled again.
-	if len(sweeps) != 2 {
-		t.Fatalf("%d sweeps scheduled, want 2", len(sweeps))
+	// The key that is left has a sweep at the end of its own period, of
+	// which half is over.
+	if len(sweeps) != 2 || delays[1] != 30*time.Second {
+		t.Fatalf("scheduled sweeps: %v, want a second one after 30s", delays)
 	}
 	x.clock.add(30 * time.Second)
-	if n := x.p.HeldKeys(); n != 0 {
-		t.Fatalf("HeldKeys counts %d keys after their period", n)
-	}
+	sweeps[1]()
+	// ResidentKeys, unlike HeldKeys, erases nothing itself.
 	if n, entries := x.p.ResidentKeys(), x.p.Entries(); n != 0 || entries != 0 {
 		t.Fatalf("after the periods: %d keys, %d entries", n, entries)
 	}
-	sweeps[1]()
+	if n := x.p.HeldKeys(); n != 0 {
+		t.Fatalf("HeldKeys counts %d keys after their period", n)
+	}
 	if len(sweeps) != 2 {
 		t.Fatal("a sweep is scheduled although no key is held")
+	}
+}
+
+// The period of a key begins with its request, so the sweep comes that much
+// earlier when KMS took its time; a key whose period ends before the
+// scheduled sweep gets a sweep of its own.
+func TestSweepCountsTheWaitForKMS(t *testing.T) {
+	x := newFixture(t, func(c *awskms.Config) { c.CacheDuration = time.Minute }, "k1", "k2")
+	var delays []time.Duration
+	var sweeps []func()
+	x.p.SetAfter(func(d time.Duration, f func()) { delays, sweeps = append(delays, d), append(sweeps, f) })
+	ctx := context.Background()
+	// k1 is asked for at 0s and answered at 40s; k2 is asked for and
+	// answered at 10s.
+	gate := make(chan struct{})
+	x.kms.entered, x.kms.release = make(chan struct{}), gate
+	first := make(chan error, 1)
+	go func() {
+		_, err := x.p.Resolve(ctx, "k1")
+		first <- err
+	}()
+	<-x.kms.entered
+	x.clock.add(10 * time.Second)
+	x.kms.set(func() { x.kms.entered, x.kms.release = nil, nil })
+	if _, err := x.p.Resolve(ctx, "k2"); err != nil {
+		t.Fatal(err)
+	}
+	if len(delays) != 1 || delays[0] != time.Minute {
+		t.Fatalf("scheduled sweeps: %v, want one after 1m", delays)
+	}
+	x.clock.add(30 * time.Second)
+	close(gate)
+	if err := <-first; err != nil {
+		t.Fatal(err)
+	}
+	// The period of k1 ends at 60s, before the sweep at 70s.
+	if len(delays) != 2 || delays[1] != 20*time.Second {
+		t.Fatalf("scheduled sweeps: %v, want a second one after 20s", delays)
+	}
+	x.clock.add(20 * time.Second)
+	sweeps[1]()
+	if n := x.p.ResidentKeys(); n != 1 {
+		t.Fatalf("at the end of the first period: %d keys in memory, want 1", n)
+	}
+	x.clock.add(10 * time.Second)
+	sweeps[0]()
+	if n, entries := x.p.ResidentKeys(), x.p.Entries(); n != 0 || entries != 0 {
+		t.Fatalf("after the periods: %d keys, %d entries", n, entries)
 	}
 }
 
