@@ -3,62 +3,35 @@ package managed
 import (
 	"errors"
 	"fmt"
-	"math"
 	"time"
 
 	"github.com/moznion/go-reseal"
 	"github.com/moznion/go-reseal/internal/sealed"
 )
 
-// ErrInvalidState reports a RotationState that cannot describe a real key.
+// ErrInvalidState reports records that cannot describe a real key.
 var ErrInvalidState = errors.New("managed: invalid rotation state")
 
-// RotationPolicy says how long and how often one real key of a key set may
-// be used for encryption, and how early its replacement must be prepared.
+// RotationPolicy says how long one real key of a key set may be used for
+// encryption, and how early its replacement must be prepared.
 //
 // A policy only judges. It neither switches a generation nor stops a
 // writer: the key administrator's job calls [RotationPolicy.Evaluate],
 // prepares and publishes the next generation, and the Engines enforce the
 // deadline of each generation on every encryption whatever a policy says.
-// No part of this module counts encryptions: what a policy says about usage
-// rests on the records of the administrator alone.
 type RotationPolicy struct {
 	// MaxAge is how long a real key may be used for encryption, counted
 	// from the instant it was first enabled for writing. Required.
 	MaxAge time.Duration
-	// MaxEncryptions is how many encryptions the administrator plans for a
-	// real key, at most 2^32. 0 declares no limit, and only the age of a
-	// key decides.
-	MaxEncryptions uint64
 	// PrepareWithin is how long it takes to bring the next generation into
 	// use: creating the key, distributing it to every reader, verifying,
-	// retrying. Preparation is due when the deadline or the expected
-	// exhaustion is this close. Required, and shorter than MaxAge.
+	// retrying. Preparation is due when the deadline is this close.
+	// Required, and shorter than MaxAge.
 	PrepareWithin time.Duration
 	// TargetGenerations is how many generations of the key set should stay
 	// in production. More than that asks for migration of old values; it
 	// never holds back a new generation. Required.
 	TargetGenerations int
-}
-
-// RotationState is what the administrator's records say about the real key
-// that is the current generation of a key set.
-type RotationState struct {
-	// ActivatedAt is the instant the real key was first enabled for
-	// writing. It does not move with a restart or a roll-back.
-	ActivatedAt time.Time
-	// Allocated is the number of encryptions the administrator has recorded
-	// for the real key so far, for all writers and aliases together. A
-	// policy without a limit does not read it.
-	Allocated uint64
-	// PeakRate is the highest expected number of encryptions per second. 0
-	// leaves the usage out of the forecast.
-	PeakRate float64
-	// Generations is the number of generations of the key set in
-	// production, the current one included.
-	Generations int
-	// Now is the instant of the evaluation.
-	Now time.Time
 }
 
 // RotationAction is what a RotationDecision asks for.
@@ -67,13 +40,11 @@ type RotationAction int
 const (
 	// RotationContinue: nothing is due.
 	RotationContinue RotationAction = iota
-	// RotationPrepare: bring the next generation into use now; the current
-	// one can still be written with.
+	// RotationPrepare: the deadline is within PrepareWithin. Bring the next
+	// generation into use now; the current one can still be written with.
 	RotationPrepare
-	// RotationStop: the current generation is used up; switch at once. At
-	// the deadline (RotationAgeReached) every Engine refuses to encrypt.
-	// At the planned number of encryptions (RotationUsageReached) writers
-	// still encrypt until the generation is switched.
+	// RotationStop: the deadline has come, and every Engine refuses to
+	// encrypt with the generation. Switch at once.
 	RotationStop
 )
 
@@ -89,65 +60,15 @@ func (a RotationAction) String() string {
 	return fmt.Sprintf("RotationAction(%d)", int(a))
 }
 
-// RotationReason is one cause of a decision.
-type RotationReason int
-
-const (
-	// RotationAgeReached: the deadline of the real key has come.
-	RotationAgeReached RotationReason = iota + 1
-	// RotationUsageReached: the planned number of encryptions is reached.
-	RotationUsageReached
-	// RotationAgeNear: the deadline is within PrepareWithin.
-	RotationAgeNear
-	// RotationUsageNear: at PeakRate the planned number is reached within
-	// PrepareWithin.
-	RotationUsageNear
-)
-
-func (r RotationReason) String() string {
-	switch r {
-	case RotationAgeReached:
-		return "age reached"
-	case RotationUsageReached:
-		return "usage reached"
-	case RotationAgeNear:
-		return "age near"
-	case RotationUsageNear:
-		return "usage near"
-	}
-	return fmt.Sprintf("RotationReason(%d)", int(r))
-}
-
 // RotationDecision is the result of an evaluation.
 type RotationDecision struct {
-	// Action is the most urgent thing that is due.
+	// Action is what is due.
 	Action RotationAction
-	// Reasons are the causes of Action, in the order of the constants. A
-	// decision to continue has none.
-	Reasons []RotationReason
-	// ExpiresAt is the deadline of the real key: ActivatedAt plus MaxAge.
+	// ExpiresAt is the deadline of the real key: its activation plus MaxAge.
 	ExpiresAt time.Time
-	// RemainingSlots is how many of the planned encryptions are left. Under
-	// a policy without a limit it is the largest uint64.
-	RemainingSlots uint64
-	// ExhaustedIn is how long the remaining encryptions last at PeakRate. It is 0
-	// when none remains, whatever the rate, and the longest duration
-	// when some remain and PeakRate is 0: the time is then unknown. Under
-	// a policy without a limit it is the longest duration.
-	ExhaustedIn time.Duration
 	// MigrationDue reports more generations in production than the target:
 	// old values should be re-encrypted. It does not change Action.
 	MigrationDue bool
-}
-
-const longest = time.Duration(math.MaxInt64)
-
-// maxEncryptionsPerKey is the highest limit a policy may declare.
-const maxEncryptionsPerKey = 1 << 32
-
-// unlimited reports a policy that declares no limit of encryptions.
-func (p RotationPolicy) unlimited() bool {
-	return p.MaxEncryptions == 0
 }
 
 // Validate reports whether the policy is usable, with ErrInvalidConfig.
@@ -155,8 +76,6 @@ func (p RotationPolicy) Validate() error {
 	switch {
 	case p.MaxAge <= 0:
 		return fmt.Errorf("%w: max age must be positive", ErrInvalidConfig)
-	case p.MaxEncryptions > maxEncryptionsPerKey:
-		return fmt.Errorf("%w: max encryptions must be at most 2^32", ErrInvalidConfig)
 	case p.PrepareWithin <= 0 || p.PrepareWithin >= p.MaxAge:
 		return fmt.Errorf("%w: prepare within must be positive and shorter than max age", ErrInvalidConfig)
 	case p.TargetGenerations < 1:
@@ -165,76 +84,37 @@ func (p RotationPolicy) Validate() error {
 	return nil
 }
 
-// Evaluate judges the current real key of a key set.
+// Evaluate judges the current real key of a key set at the instant now.
 //
-// Under a policy without a limit only the deadline is judged: the usage
-// gives no reason, and Allocated and PeakRate are not read.
-//
-// The key is used up (RotationStop) from the instant of its deadline on and
-// once the planned number of encryptions is reached. Its replacement is due
-// (RotationPrepare) when the deadline is within PrepareWithin, or when the
-// remaining encryptions would be done within PrepareWithin at PeakRate. The
-// forecast only says when to start; it never replaces the deadline the
-// Engines enforce.
+// activatedAt is the instant the real key was first enabled for writing; it
+// does not move with a restart or a roll-back. generations is the number of
+// generations of the key set in production, the current one included.
 //
 // Evaluate fails with ErrInvalidConfig for an unusable policy and with
-// ErrInvalidState for a state that cannot be true: no activation instant,
-// an evaluation before the activation, more encryptions than the policy
-// allows, a rate that is negative or not a number, or no generation.
-// A state like that means the records and the policy disagree; treat the
-// key as not usable until that is resolved.
-func (p RotationPolicy) Evaluate(s RotationState) (RotationDecision, error) {
+// ErrInvalidState for records that cannot be true: a missing instant, an
+// evaluation before the activation, or no generation. Treat the key as not
+// usable until the records are corrected.
+func (p RotationPolicy) Evaluate(activatedAt, now time.Time, generations int) (RotationDecision, error) {
 	if err := p.Validate(); err != nil {
 		return RotationDecision{}, err
 	}
 	switch {
-	case s.ActivatedAt.IsZero() || s.Now.IsZero():
+	case activatedAt.IsZero() || now.IsZero():
 		return RotationDecision{}, fmt.Errorf("%w: activation and evaluation instants are required", ErrInvalidState)
-	case s.Now.Before(s.ActivatedAt):
+	case now.Before(activatedAt):
 		return RotationDecision{}, fmt.Errorf("%w: evaluated before the activation", ErrInvalidState)
-	case !p.unlimited() && s.Allocated > p.MaxEncryptions:
-		return RotationDecision{}, fmt.Errorf("%w: more encryptions than the policy allows", ErrInvalidState)
-	case !p.unlimited() && (math.IsNaN(s.PeakRate) || s.PeakRate < 0):
-		return RotationDecision{}, fmt.Errorf("%w: peak rate must be 0 or more", ErrInvalidState)
-	case s.Generations < 1:
+	case generations < 1:
 		return RotationDecision{}, fmt.Errorf("%w: at least the current generation is in production", ErrInvalidState)
 	}
-
 	d := RotationDecision{
 		// A deadline is a wall-clock instant, as in the ledger.
-		ExpiresAt:    s.ActivatedAt.Round(0).Add(p.MaxAge),
-		MigrationDue: s.Generations > p.TargetGenerations,
+		ExpiresAt:    activatedAt.Round(0).Add(p.MaxAge),
+		MigrationDue: generations > p.TargetGenerations,
 	}
-	if p.unlimited() {
-		d.RemainingSlots, d.ExhaustedIn = math.MaxUint64, longest
-	} else if d.RemainingSlots = p.MaxEncryptions - s.Allocated; d.RemainingSlots > 0 {
-		// Unknown without a rate. With one, rounded down, so that the
-		// forecast is never later than the rate says; a result beyond the
-		// longest duration stays the longest.
-		d.ExhaustedIn = longest
-		if seconds := float64(d.RemainingSlots) / s.PeakRate; s.PeakRate > 0 && seconds < longest.Seconds() {
-			d.ExhaustedIn = time.Duration(seconds * float64(time.Second))
-		}
-	}
-	left := d.ExpiresAt.Sub(s.Now.Round(0))
-
-	if left <= 0 {
-		d.Reasons = append(d.Reasons, RotationAgeReached)
-	}
-	if d.RemainingSlots == 0 {
-		d.Reasons = append(d.Reasons, RotationUsageReached)
-	}
-	if len(d.Reasons) > 0 {
+	switch left := d.ExpiresAt.Sub(now.Round(0)); {
+	case left <= 0:
 		d.Action = RotationStop
-		return d, nil
-	}
-	if left <= p.PrepareWithin {
-		d.Reasons = append(d.Reasons, RotationAgeNear)
-	}
-	if d.ExhaustedIn <= p.PrepareWithin {
-		d.Reasons = append(d.Reasons, RotationUsageNear)
-	}
-	if len(d.Reasons) > 0 {
+	case left <= p.PrepareWithin:
 		d.Action = RotationPrepare
 	}
 	return d, nil

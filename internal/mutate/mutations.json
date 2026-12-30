@@ -419,5 +419,19 @@
     "file": "engine.go",
     "old": "\t\tif err := e.identity.Check(meta.KeyID, &key); err != nil {\n\t\t\treturn nil, classified(err)\n\t\t}\n",
     "new": ""
+  },
+  {
+    "name": "rotation: writing continues at the deadline",
+    "module": ".",
+    "file": "managed/rotation.go",
+    "old": "\tcase left <= 0:\n",
+    "new": "\tcase left < 0:\n"
+  },
+  {
+    "name": "rotation: the preparation starts late",
+    "module": ".",
+    "file": "managed/rotation.go",
+    "old": "\tcase left <= p.PrepareWithin:",
+    "new": "\tcase left < p.PrepareWithin:"
   }
 ]

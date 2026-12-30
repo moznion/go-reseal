@@ -457,36 +457,24 @@ the key, distributes it and publishes the new generation through the store.
 ```go
 policy := managed.RotationPolicy{
 	MaxAge:            90 * 24 * time.Hour,
-	MaxEncryptions:    1_000_000_000,      // optional: how many the administrator plans
 	PrepareWithin:     7 * 24 * time.Hour, // what the switch takes
 	TargetGenerations: 3,
 }
-decision, err := policy.Evaluate(managed.RotationState{
-	ActivatedAt: activatedAt, // first enabled for writing; never moves
-	Allocated:   encryptions, // as the administrator counts them
-	PeakRate:    1000,        // encryptions per second, at peak
-	Generations: 4,
-	Now:         time.Now(),
-})
+// activatedAt: when the key was first enabled for writing; it never moves.
+// 4: the generations in production, the current one included.
+decision, err := policy.Evaluate(activatedAt, time.Now(), 4)
 ```
 
-- `RotationStop`: the deadline has come (`RotationAgeReached`) or the
-  planned number of encryptions is reached (`RotationUsageReached`); switch
-  at once. From the deadline on every Engine refuses to encrypt. The
-  library does not count encryptions, so writers go on after the planned
-  number until the switch reaches them.
-- `RotationPrepare`: the deadline, or the planned number at `PeakRate`, is
-  within `PrepareWithin`. At 1000 per second a key of 10^9 lasts about
-  11.6 days, far less than 90 days.
+- `RotationStop`: the deadline has come, and every Engine refuses to
+  encrypt; switch at once.
+- `RotationPrepare`: the deadline is within `PrepareWithin`; bring the next
+  generation into use now.
 - `MigrationDue` reports more generations than the target. It asks for
   re-encryption of old values and never holds back a new generation.
 - `policy.Generation` returns the ledger row of a new generation with the
   policy's deadline.
-- A policy may leave `MaxEncryptions` 0. Then only the deadline is judged:
-  `Allocated` and `PeakRate` are not read, and no decision names the usage
-  as a reason.
-- A state that cannot be true, such as a real key enabled in the
-  future, is an error: treat the key as not usable until the records are
+- Records that cannot be true, such as a real key enabled in the
+  future, are an error: treat the key as not usable until the records are
   corrected.
 
 ## Wrapped real keys in the database

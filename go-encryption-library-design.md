@@ -199,51 +199,47 @@ managed is an optional subpackage of the same Go module and shares the internal 
 
 ### 6.1 Rotation policy of a managed configuration
 
-**The expiry is strictly enforced; the number of uses and the number of generations kept in production are targets.** The number of cache entries, the generations that can be decrypted and the retention period for restoration are managed separately. Eviction from memory does not remove a decryption permission or the history of generations. The following example applies when dynamic synchronization is selected.
+**The expiry is strictly enforced; the number of generations kept in production is a target.** The number of cache entries, the generations that can be decrypted and the retention period for restoration are managed separately. Eviction from memory does not remove a decryption permission or the history of generations. The following example applies when dynamic synchronization is selected.
 
 #### When to switch keys
 
-**Policy:** An external management process monitors the age and the number of encryptions of each key set and starts a switch in time for whichever limit is reached first. An operator can also start it. target_generations is a target that determines the priority of migrations and does not block the distribution of a new key.
+**Policy:** An external management process monitors the age of the current real key of each key set and starts a switch in time for its expiry. An operator can also start it. target_generations is a target that determines the priority of migrations and does not block the distribution of a new key.
 
 ```yaml
 keys:
   pii:
     rotation:
       max_age: 90d
-      max_encryptions: 1000000000
       target_generations: 3
     synchronization:
       poll_interval: 30s
       lease_duration: 120s
 ```
 
-The synchronization defaults are 30 seconds for poll_interval and 120 seconds for lease_duration. The other numbers are operating examples. 90d is defined as 90 × 24 hours. The age, the count and the number of generations must be positive. A temporary excess of generations is no reason to stop the introduction of a safe new key. The configuration file holds only the policy; the current generation, the time the use began and the number of encryptions are persisted in the management system.
+The synchronization defaults are 30 seconds for poll_interval and 120 seconds for lease_duration. The other numbers are operating examples. 90d is defined as 90 × 24 hours. The age and the number of generations must be positive. A temporary excess of generations is no reason to stop the introduction of a safe new key. The configuration file holds only the policy; the current generation and the time the use began are persisted in the management system.
 
 | Trigger | Decision and action |
 |---|---|
 | Age | Counted from the UTC time at which the real key was first enabled for writing. A restart or a rollback does not change the starting point. New encryptions at or after the expiry are refused |
-| Number of uses | A number the administrator plans, added up over all processes and all columns that use the same real key. Neither the Core nor managed counts encryptions or refuses one because of it: the management process supplies the number. A configuration with a number above 2^32 is refused, and one without a number judges only the age |
 | Manual instruction | A planned migration brings the usual distribution and switching procedure forward. When a leak is suspected, order the revocation at once, isolate old writers if necessary (§6.5) and switch to a safe new key immediately. Old data is handled by the incident response procedure |
 
-The management process compares the shorter of the remaining time and "remaining planned encryptions ÷ expected peak encryptions per second" with the time needed for distribution, the necessary cleanup of old generations, verification and retries. It starts the preparation with a margin and monitors the expiry and the number of encryptions. A forecast only indicates when to start preparing. At 1,000 encryptions per second, for example, one billion is reached in about 11.6 days, so a 90-day cycle is too long.
+The management process compares the remaining time with the time needed for distribution, the necessary cleanup of old generations, verification and retries, and starts the preparation with a margin.
 
-RotationPolicy of managed takes as its configuration the maximum age, the maximum number of encryptions, the time needed to prepare a switch and the target number of generations. The management process asks for a decision and passes the time at which the real key was enabled for writing, the number of encryptions recorded so far, the expected maximum rate of encryption and the number of generations in production. There are three decisions, returned together with the reason, the deadline and the remaining planned encryptions.
+RotationPolicy of managed takes as its configuration the maximum age, the time needed to prepare a switch and the target number of generations. The management process asks for a decision and passes the time at which the real key was enabled for writing, the current time and the number of generations in production. There are three decisions, returned together with the deadline.
 
 | Decision | Condition |
 |---|---|
-| Stop writing | The expiry was reached, or the planned number of encryptions was reached. The management process switches to the next generation at once |
-| Prepare a switch | The time left until the expiry, or until the planned number is reached at the maximum rate, is no longer than the time needed for the preparation |
+| Stop writing | The expiry was reached. Every Engine refuses new encryptions, and the management process switches to the next generation at once |
+| Prepare a switch | The time left until the expiry is no longer than the time needed for the preparation |
 | Continue | Neither of the above |
 
-What happens after "stop writing" depends on the reason. If the expiry was reached, every Engine refuses new encryptions. If the planned number was reached, the writers continue to encrypt until the switch reaches them.
-
-When the number of generations in production exceeds the target, the policy also reports, separately from the decision, that old generations need to be migrated. A state in which the records do not fit the configuration, such as more encryptions than planned, is an error.
+When the number of generations in production exceeds the target, the policy also reports, separately from the decision, that old generations need to be migrated. Records that cannot be true, such as an evaluation before the key was enabled, are an error.
 
 #### Who decides and who carries it out
 
 | Party | Contract |
 |---|---|
-| RotationPolicy of the operational extension | Takes the configuration and the operating state and returns the decision to continue, prepare a switch or stop writing, with the reason. Offers an API for decisions and support of generation switches that external processes can call |
+| RotationPolicy of the operational extension | Takes the configuration and the operating state and returns the decision to continue, prepare a switch or stop writing. Offers an API for decisions and support of generation switches that external processes can call |
 | External key management system and management jobs | Generate new keys, confirm the distribution to all readers, switch the current generation and audit. They switch atomically on the condition of the key set and the Revision before the change, and treat duplicate requests as idempotent |
 | Synchronization and Engine | Before encryption, check the expiry, the revocation state and the Key Lease (§6.5) of the generation that the synchronized current pointer refers to. An application never advances a generation on its own |
 | Dedicated batch | Performs the migration of §6.4 asynchronously to the usual switch of the write target. Monitors the remaining count, failures and retries |
