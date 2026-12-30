@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
 	"sync"
 	"testing"
 
@@ -194,5 +195,59 @@ func TestIdentitiesInSchema(t *testing.T) {
 	claim(t, in, "k2", 1, managed.ErrKeyIdentityConflict)
 	if err := s.Claim(context.Background(), "k1", [32]byte{1}); err == nil {
 		t.Fatal("the store without a schema found the table outside the search_path")
+	}
+}
+
+// The commit of a claim waits for the disk whatever the session sets: a
+// weaker synchronous_commit is replaced for the transaction, a stronger
+// one is kept, and the session's own setting is as before afterwards.
+func TestIdentityClaimsCommitSynchronously(t *testing.T) {
+	admin, _ := openIdentities(t)
+	// The trigger notes the setting the claiming transaction runs with.
+	for _, statement := range []string{
+		"CREATE TABLE seen_identity_setting (value text NOT NULL)",
+		`CREATE FUNCTION note_identity_setting() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    INSERT INTO seen_identity_setting VALUES (current_setting('synchronous_commit'));
+    RETURN NULL;
+END
+$$`,
+		"CREATE TRIGGER note_identity_setting AFTER INSERT ON encryption_key_identities FOR EACH ROW EXECUTE FUNCTION note_identity_setting()",
+	} {
+		if _, err := admin.Exec(statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	print := byte(0)
+	for session, want := range map[string]string{"off": "on", "local": "on", "remote_write": "on", "on": "on", "remote_apply": "remote_apply"} {
+		print++
+		db := connect(t, os.Getenv("RESEAL_TEST_POSTGRES_DSN"), os.Getenv("RESEAL_TEST_SCHEMA")+"&synchronous_commit="+session)
+		db.SetMaxOpenConns(1)
+		if _, err := admin.Exec("DELETE FROM seen_identity_setting"); err != nil {
+			t.Fatal(err)
+		}
+		s, err := postgres.NewIdentityStore(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		claim(t, s, "k-"+session, print, nil)
+		var during, after string
+		if err := admin.QueryRow("SELECT value FROM seen_identity_setting").Scan(&during); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.QueryRow("SELECT current_setting('synchronous_commit')").Scan(&after); err != nil {
+			t.Fatal(err)
+		}
+		if during != want || after != session {
+			t.Fatalf("session %s: the claim ran with %s, want %s; the session has %s afterwards", session, during, want, after)
+		}
+		// Another session reads the claim at once, and a claim that is
+		// recorded already is confirmed the same way.
+		var rows int
+		if err := admin.QueryRow("SELECT count(*) FROM encryption_key_identities WHERE key_id = $1", "k-"+session).Scan(&rows); err != nil || rows != 1 {
+			t.Fatalf("session %s: another session reads %d rows, %v", session, rows, err)
+		}
+		claim(t, s, "k-"+session, print, nil)
+		claim(t, s, "k-"+session, 200, managed.ErrKeyIdentityConflict)
 	}
 }
