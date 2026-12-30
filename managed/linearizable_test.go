@@ -135,6 +135,16 @@ func (s *linStore) publish() {
 	s.revision++
 }
 
+// settle moves the store to a new Revision that allows encryption and
+// makes it answer with its current Revision from then on.
+func (s *linStore) settle() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.stale = false
+	for s.revision++; !linWritable(s.revision); s.revision++ {
+	}
+}
+
 // What the calls of TestEncryptAndRefreshAreLinearizable are given.
 type (
 	linPublish struct{}
@@ -235,8 +245,9 @@ func TestEncryptAndRefreshAreLinearizable(t *testing.T) {
 					from = 0
 				}
 				// An answer below the applied Revision confirms nothing,
-				// and Refresh says so.
-				if err := e.Refresh(ctx); err != nil && !store.stale {
+				// and Refresh says so with ErrStoreUnavailable. It has
+				// no other error, and none when the store is not behind.
+				if err := e.Refresh(ctx); err != nil && (!store.stale || !errors.Is(err, managed.ErrStoreUnavailable)) {
 					failed <- err
 				}
 				return linRefresh{from}, nil
@@ -270,6 +281,23 @@ func TestEncryptAndRefreshAreLinearizable(t *testing.T) {
 		overlaps += lincheck.Overlaps(history)
 		if ok, err := lincheck.Check(model, history); !ok || err != nil {
 			t.Fatalf("round %d: not linearizable (%v): %+v", round, err, history)
+		}
+		// The model allows every refusal, so an Engine that refuses
+		// every write from some point on would pass it. Once the store
+		// stands still on a Revision that allows encryption and answers
+		// with it, a Refresh confirms it and an Encrypt seals with its
+		// generation.
+		store.settle()
+		if err := e.Refresh(ctx); err != nil {
+			t.Fatalf("round %d: Refresh once the store stands still: %v", round, err)
+		}
+		var slot atomic.Int64
+		ct, err := e.Encrypt(context.WithValue(ctx, linSlot{}, &slot), email, []byte("value"))
+		if err != nil {
+			t.Fatalf("round %d: Encrypt once the store stands still: %v", round, err)
+		}
+		if got, want := generationOf(ct), uint32(store.current()); got != want {
+			t.Fatalf("round %d: sealed with the generation %d once the store stands still at %d", round, got, want)
 		}
 		_ = e.Close()
 	}

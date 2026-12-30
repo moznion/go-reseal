@@ -1,8 +1,10 @@
 name: Mutation testing
 
 # Seeds the bugs of internal/mutate/mutations.json one at a time and
-# requires the tests to fail on each. A mutation that survives, whose text
-# is no longer in the source, or that does not compile fails the job.
+# requires a test to fail on each. A mutation that survives, whose text is
+# no longer in the source, that does not compile, or on which go test
+# fails without a failing test fails the job. So do tests that do not pass
+# on the unchanged source.
 
 on:
   push:
@@ -71,8 +73,7 @@ jobs:
         with:
           go-version: stable
           cache-dependency-path: "**/go.sum"
-      - name: The tests pass without a mutation
-        working-directory: ${{ matrix.module }}
-        run: go test -count=1 ./...
+      # The command runs the tests of each mutation on the unchanged
+      # source first.
       - name: Seed each bug and require a failing test
         run: go run ./internal/mutate -module "${{ matrix.module }}"
