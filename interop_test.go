@@ -40,7 +40,7 @@ func TestConsumerContract(t *testing.T) {
 	keys := keysOf(map[string]byte{"k1": 1, "k2": 2})
 	budget := budgetOf(map[string]int{"k1": 100, "k2": 100})
 	cfg := func(rows ...reseal.KeyMetadata) *reseal.Engine {
-		e, err := reseal.NewStatic(reseal.StaticConfig{Metadata: rows, Keys: keys, Consume: budget.Consume})
+		e, err := reseal.NewStatic(reseal.StaticConfig{Unbound: reseal.AllowUnbound, Metadata: rows, Keys: keys, Consume: budget.Consume})
 		noErr(t, err)
 		return e
 	}
