@@ -93,7 +93,3 @@ publishing anything (`.github/scripts/release-rehearsal.sh`): it pins a copy
 of the modules, puts each into a module proxy on disk as the archive the
 public proxy would serve, and builds and vets each one, with its tests, from
 that archive alone.
-
-## Review status
-
-The library has not been reviewed by independent cryptographers.
