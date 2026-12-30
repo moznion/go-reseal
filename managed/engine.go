@@ -97,13 +97,24 @@ type EngineConfig struct {
 	// a process that starts after the store was restored to an older state
 	// would accept that state. To prevent it, keep the Revision that
 	// Status reports in a place the restore does not set back, and pass it
-	// here at the next start. Optional; a key set without an entry accepts
-	// every Revision from 1 on.
+	// here at the next start. Required for every key set of KeyNames, with
+	// 1 for a key set that has never been read, unless NoMinRevisions is
+	// set.
 	MinRevisions map[string]uint64
 	// Notifier, when set, makes the background polling refresh soon after
 	// the state of a key set changed instead of at its next turn. It
 	// requires a PollInterval. Optional.
 	Notifier KeyNotifier
+	// NoMinRevisions states that the Engine accepts every Revision from 1
+	// on at its start, so that a store that was restored to an older state
+	// is not noticed by a process that starts afterwards. MinRevisions
+	// must then be empty.
+	NoMinRevisions bool
+	// Unbound says what the Engine does with a Scope that
+	// reseal.Scope.BoundTo did not build. The zero value,
+	// reseal.RefuseUnbound, refuses it: every value is then bound to its
+	// record.
+	Unbound reseal.UnboundScopes
 	// Identities, when set, is asked before a real key ID seals for the
 	// first time in this Engine; see [KeyIdentityStore]. One call is
 	// bounded by LoadTimeout. Optional.
@@ -305,6 +316,10 @@ func prepareEngine(cfg EngineConfig, now func() time.Time, wait func(context.Con
 		return nil, fmt.Errorf("%w: load timeout must be positive and shorter than the lease duration", ErrInvalidConfig)
 	case cfg.PollInterval < 0 || cfg.PollInterval >= cfg.LeaseDuration:
 		return nil, fmt.Errorf("%w: poll interval must be shorter than the lease duration and not negative", ErrInvalidConfig)
+	case cfg.NoMinRevisions && len(cfg.MinRevisions) > 0:
+		return nil, fmt.Errorf("%w: min revisions are given together with no min revisions", ErrInvalidConfig)
+	case !cfg.Unbound.Valid():
+		return nil, fmt.Errorf("%w: unknown policy for unbound scopes", ErrInvalidConfig)
 	case cfg.Notifier != nil && cfg.PollInterval == 0:
 		return nil, fmt.Errorf("%w: a notifier requires a poll interval", ErrInvalidConfig)
 	}
@@ -317,7 +332,15 @@ func prepareEngine(cfg EngineConfig, now func() time.Time, wait func(context.Con
 		if _, dup := e.sets[name]; dup {
 			return nil, fmt.Errorf("%w: key names[%d] is a duplicate", ErrInvalidConfig, i)
 		}
-		e.sets[name] = &keySet{name: name, floor: cfg.MinRevisions[name]}
+		floor, anchored := cfg.MinRevisions[name]
+		switch {
+		case cfg.NoMinRevisions:
+		case !anchored:
+			return nil, fmt.Errorf("%w: min revisions has no entry for key names[%d]: pass the Revision of Status from the last run, or 1 for a key set that was never read", ErrInvalidConfig, i)
+		case floor == 0:
+			return nil, fmt.Errorf("%w: the min revision of key names[%d] is 0: Revisions begin at 1", ErrInvalidConfig, i)
+		}
+		e.sets[name] = &keySet{name: name, floor: floor}
 	}
 	for name := range cfg.MinRevisions {
 		if _, ok := e.sets[name]; !ok {
@@ -1033,7 +1056,7 @@ func (e *Engine) Status(keyName string) (KeySetStatus, bool) {
 // reseal.ErrInvalidScope when the ID or KeyName is malformed or the Engine
 // does not serve the key set, and with ErrClosed after Close.
 func (e *Engine) For(scope reseal.Scope) (*Cipher, error) {
-	if _, err := e.lookup(scope); err != nil {
+	if _, err := e.lookup(scope, false); err != nil {
 		return nil, err
 	}
 	return &Cipher{engine: e, scope: scope}, nil
@@ -1050,7 +1073,7 @@ func (e *Engine) For(scope reseal.Scope) (*Cipher, error) {
 //
 // Errors: those of reseal.Engine.Encrypt, and ErrLeaseExpired.
 func (e *Engine) Encrypt(ctx context.Context, scope reseal.Scope, plaintext []byte) ([]byte, error) {
-	set, err := e.lookup(scope)
+	set, err := e.lookup(scope, true)
 	if err != nil {
 		return nil, err
 	}
@@ -1069,7 +1092,7 @@ func (e *Engine) Encrypt(ctx context.Context, scope reseal.Scope, plaintext []by
 //
 // Errors: those of reseal.Engine.Decrypt, and ErrLeaseExpired.
 func (e *Engine) Decrypt(ctx context.Context, scope reseal.Scope, ciphertext []byte) ([]byte, error) {
-	set, err := e.lookup(scope)
+	set, err := e.lookup(scope, false)
 	if err != nil {
 		return nil, err
 	}
@@ -1085,7 +1108,7 @@ func (e *Engine) Decrypt(ctx context.Context, scope reseal.Scope, ciphertext []b
 //
 // Errors: those of reseal.Engine.NeedsRotation, and ErrLeaseExpired.
 func (e *Engine) NeedsRotation(ctx context.Context, scope reseal.Scope, ciphertext []byte) (bool, error) {
-	set, err := e.lookup(scope)
+	set, err := e.lookup(scope, false)
 	if err != nil {
 		return false, err
 	}
@@ -1116,7 +1139,7 @@ func (e *Engine) NeedsRotation(ctx context.Context, scope reseal.Scope, cipherte
 //
 // Errors: those of Decrypt and Encrypt.
 func (e *Engine) Reencrypt(ctx context.Context, scope reseal.Scope, ciphertext []byte) ([]byte, error) {
-	set, err := e.lookup(scope)
+	set, err := e.lookup(scope, true)
 	if err != nil {
 		return nil, err
 	}
@@ -1131,12 +1154,17 @@ func (e *Engine) Reencrypt(ctx context.Context, scope reseal.Scope, ciphertext [
 	return e.seal(ctx, scope, set, plaintext)
 }
 
-func (e *Engine) lookup(scope reseal.Scope) (*keySet, error) {
+// lookup returns the key set of scope; sealing says whether the operation
+// encrypts.
+func (e *Engine) lookup(scope reseal.Scope, sealing bool) (*keySet, error) {
 	if e.closed.Load() {
 		return nil, ErrClosed
 	}
 	if !sealed.ValidName(scope.ID) {
 		return nil, fmt.Errorf("%w: ID must be 1 to %d bytes of valid UTF-8", reseal.ErrInvalidScope, sealed.MaxNameSize)
+	}
+	if !e.cfg.Unbound.Allows(scope, sealing) {
+		return nil, fmt.Errorf("%w: the scope is not bound to a record: build it with BoundTo", reseal.ErrInvalidScope)
 	}
 	if !sealed.ValidName(scope.KeyName) {
 		return nil, fmt.Errorf("%w: key name must be 1 to %d bytes of valid UTF-8", reseal.ErrInvalidScope, sealed.MaxNameSize)

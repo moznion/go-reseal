@@ -54,7 +54,12 @@ if err != nil {
 	return err
 }
 
-email, err := engine.For(reseal.Scope{ID: "account.email.v1", KeyName: "pii"})
+// The Scope names the purpose and is bound to the record of the value.
+scope, err := reseal.Scope{ID: "account.email.v1", KeyName: "pii"}.BoundTo(tenantID, userID)
+if err != nil {
+	return err
+}
+email, err := engine.For(scope)
 if err != nil {
 	return err
 }
@@ -68,10 +73,13 @@ if err != nil {
 }
 ```
 
-Register each `Scope` in trusted application code and never take it from input
+Register each purpose in trusted application code and never take it from input
 data. `ID` is independent of table and column names, so renaming the storage
 location keeps values readable. To change `ID` or `KeyName`, decrypt with the
 old `Scope` and encrypt with the new one.
+
+An Engine refuses a `Scope` that `BoundTo` did not build, with
+`ErrInvalidScope`; see "Binding a value to its record".
 
 A key set without a `CanEncrypt` row is read-only: `Decrypt` works, `Encrypt`
 and `Reencrypt` fail with `ErrKeyUnavailable`. A fully read-only configuration
@@ -392,12 +400,31 @@ engine, err := managed.NewEngine(ctx, managed.EngineConfig{
 	LeaseDuration: 120 * time.Second,
 	LoadTimeout:   5 * time.Second,
 	PollInterval:  30 * time.Second,
+	// The Revision each key set had reached in the last run, or 1 for a
+	// key set that was never read; see "Revisions across restarts".
+	MinRevisions: map[string]uint64{"pii": lastRevision},
 })
 if err != nil {
 	return err
 }
 defer engine.Close()
 ```
+
+### Revisions across restarts
+
+An Engine remembers the Revisions it has seen only while it runs. A process
+that starts after the store was restored to an older state would accept
+that state, with the generations and permissions of that time.
+`NewEngine` therefore requires in `MinRevisions`, for every key set of
+`KeyNames`, the lowest Revision the Engine accepts:
+
+- Keep the Revision that `Status` reports in a place a restore of the store
+  does not set back, and pass it at the next start. A store below it is
+  refused: `NewEngine` fails with `ErrStoreUnavailable`.
+- Pass 1 for a key set that no process has read yet.
+- `NoMinRevisions: true` accepts every Revision at the start and gives the
+  check up. `NewEngine` fails with `ErrInvalidConfig` when a key set has no
+  entry and `NoMinRevisions` is not set, and when both are given.
 
 - The store returns, per key set, a `Revision` and the rows of the ledger.
   The administrator increases the `Revision` with every change, including
@@ -799,7 +826,7 @@ Classify errors with `errors.Is`:
 | Error | Meaning |
 |---|---|
 | `ErrInvalidConfig` | `NewStatic` rejected the configuration. |
-| `ErrInvalidScope` | Malformed `ID` or `KeyName`, or a `KeyName` not in the ledger. |
+| `ErrInvalidScope` | Malformed `ID` or `KeyName`, a `KeyName` not in the ledger, or a `Scope` that is not bound to a record where the Engine requires it. |
 | `ErrInvalidFormat` | Unknown format version or scheme, generation 0, or a scheme other than the one of the generation. |
 | `ErrInvalidLength` | Plaintext above 1 MiB, or an impossible ciphertext length. |
 | `ErrKeyUnavailable` | Read-only key set, unknown generation, decryption not allowed, or the `KeyProvider` failed. |
@@ -835,8 +862,8 @@ application or key store.
 
 With a `Scope.ID` that names only the purpose, whoever can write the
 storage can copy the stored value of one record to another record of the
-same purpose, and it decrypts there. To prevent that, bind the `Scope` to
-the record with `BoundTo`:
+same purpose, and it decrypts there. An Engine therefore accepts only a
+`Scope` that is bound to its record with `BoundTo`:
 
 ```go
 purpose := reseal.Scope{ID: "account.email.v1", KeyName: "pii"}
@@ -852,9 +879,31 @@ different records. Use identifiers that never change; the resulting ID is
 at most 65535 bytes. The parts are authenticated, not stored: the reader
 supplies them again.
 
+A part may be empty when another one is not. `BoundTo` fails with
+`ErrInvalidScope` when every part is empty: an identifier that was never
+set would otherwise bind every such record of the purpose alike. It
+cannot tell any other wrong identifier from a right one, so check the
+identifiers of a record before they reach `BoundTo`.
+
 An older stored value of the same record still decrypts. To detect a
 roll-back, add a part that the storage cannot set back, such as a counter
 of the record that is kept elsewhere.
+
+`StaticConfig.Unbound` and `EngineConfig.Unbound` say what an Engine does
+with a `Scope` that `BoundTo` did not build:
+
+| Policy | `Decrypt`, `NeedsRotation` | `Encrypt`, `Reencrypt` |
+|---|---|---|
+| `RefuseUnbound` (the zero value) | `ErrInvalidScope` | `ErrInvalidScope` |
+| `DecryptUnbound` | allowed | `ErrInvalidScope` |
+| `AllowUnbound` | allowed | allowed |
+
+- `DecryptUnbound` serves while values that were stored without a binding
+  are read under their old `Scope` and encrypted again under the `Scope` of
+  their record.
+- `AllowUnbound` serves for values that belong to no record, and for
+  callers that put the record into the `ID` themselves.
+- A refused call takes no usage slot and asks for no key.
 
 ### Permissions and retirement
 
@@ -952,6 +1001,20 @@ and checks that no more slots are handed out than the allocator recorded.
 `FuzzProviderStates` in `contrib/awskms` drives a Provider through
 requests, time, `Purge`, `Forget`, a failing KMS and withdrawn keys, and
 checks that no key is answered or usable after its cache period.
+
+`internal/mutate` checks the tests themselves: `mutations.json` lists
+bugs that each break one promise of the library, such as a limit that is
+not compared or a check that is skipped. `.github/workflows/mutation.yml`
+seeds them one at a time, for the core and for each `contrib` module with
+its database. A bug counts as found when a test fails on it. The run
+fails when the tests pass with a bug in place, when the text of a bug is
+no longer in the source, when the changed source does not compile, when
+`go test` fails without a failing test, or when the tests a bug selects
+do not pass on the unchanged source:
+
+```sh
+go run ./internal/mutate -module .
+```
 
 CI fuzzes every target for 30 seconds per run. `.github/workflows/fuzz.yml`
 fuzzes them daily for 10 minutes each, keeps the corpus on the `fuzz-corpus`

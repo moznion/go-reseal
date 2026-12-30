@@ -201,6 +201,7 @@ func FuzzEngineStates(f *testing.F) {
 			store.answered = nil
 			var err error
 			e, err = managed.NewEngineWithClock(ctx, managed.EngineConfig{
+				NoMinRevisions: true, Unbound: reseal.AllowUnbound,
 				Store: store, Keys: fuzzKeys, Consume: slots.Consume, KeyNames: names,
 				LeaseDuration: lease, LoadTimeout: loadTimeout,
 			}, clock.Now)
