@@ -276,8 +276,15 @@
     "name": "managed: a store of identities that fails is ignored",
     "module": ".",
     "file": "managed/engine.go",
-    "old": "\t\tif err != nil {\n\t\t\treturn fmt.Errorf(\"%w: the identity of the real key is not confirmed\", reseal.ErrKeyUnavailable)\n\t\t}",
-    "new": "\t\t_ = err"
+    "old": "\t\tif err != nil || late {\n\t\t\treturn fmt.Errorf(\"%w: the identity of the real key is not confirmed\", reseal.ErrKeyUnavailable)\n\t\t}",
+    "new": "\t\t_, _ = err, late"
+  },
+  {
+    "name": "managed: a confirmation of an identity after LoadTimeout is used",
+    "module": ".",
+    "file": "managed/engine.go",
+    "old": "\t\tif err != nil || late {",
+    "new": "\t\tif err != nil || (late && false) {"
   },
   {
     "name": "managed: an identity is remembered before the store confirms it",
@@ -463,6 +470,20 @@
     "file": "contrib/awskms/provider.go",
     "old": "\tcase cache > 0:\n\tcase cfg.UseWithin == 0:",
     "new": "\tcase cfg.UseWithin == 0 && cache > 0:\n\tcase cfg.UseWithin == 0:"
+  },
+  {
+    "name": "awskms: every sweep waits a whole cache period",
+    "module": "contrib/awskms",
+    "file": "contrib/awskms/provider.go",
+    "old": "\twait = max(wait, 0)\n",
+    "new": "\twait = p.cache\n"
+  },
+  {
+    "name": "awskms: a period that ends before the scheduled sweep gets no sweep",
+    "module": "contrib/awskms",
+    "file": "contrib/awskms/provider.go",
+    "old": "\tif !p.sweepAt.IsZero() && !at.Before(p.sweepAt) {",
+    "new": "\tif !p.sweepAt.IsZero() {"
   },
   {
     "name": "postgres allocator: more slots granted than the limit leaves",
