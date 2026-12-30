@@ -35,6 +35,7 @@ func TestRealKeysKeepTheirIdentity(t *testing.T) {
 	store := newStore(piiV1())
 	slots := newCounter(map[string]int{"k1": 10, "k2": 10})
 	e, err := managed.NewEngineWithClock(ctx, managed.EngineConfig{
+		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
 		Store: store, Keys: keys, Consume: slots.Consume, KeyNames: []string{"pii"},
 		LeaseDuration: lease, LoadTimeout: loadTimeout,
 	}, newClock().Now)

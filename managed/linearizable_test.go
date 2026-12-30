@@ -210,6 +210,7 @@ func TestEncryptAndRefreshAreLinearizable(t *testing.T) {
 		clock := newClock()
 		var r lincheck.Recorder
 		e, err := managed.NewEngineWithClock(ctx, managed.EngineConfig{
+			NoMinRevisions: true, Unbound: reseal.AllowUnbound,
 			Store: store, Keys: mbtKeys{}, KeyNames: []string{"pii"},
 			Consume: func(ctx context.Context, _ reseal.UsageRequest) error {
 				linPause()
