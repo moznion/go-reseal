@@ -247,7 +247,6 @@ func TestForget(t *testing.T) {
 	if _, err := x.p.Resolve(ctx, "k9"); !errors.Is(err, awskms.ErrUnavailable) {
 		t.Fatal(err)
 	}
-	before = x.kms.calls()
 	reads := x.reads()
 	x.p.Forget("k9")
 	if _, err := x.p.Resolve(ctx, "k9"); !errors.Is(err, awskms.ErrUnavailable) || x.reads() != reads+1 {
