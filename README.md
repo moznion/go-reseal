@@ -54,7 +54,12 @@ if err != nil {
 	return err
 }
 
-email, err := engine.For(reseal.Scope{ID: "account.email.v1", KeyName: "pii"})
+// The Scope names the purpose and is bound to the record of the value.
+scope, err := reseal.Scope{ID: "account.email.v1", KeyName: "pii"}.BoundTo(tenantID, userID)
+if err != nil {
+	return err
+}
+email, err := engine.For(scope)
 if err != nil {
 	return err
 }
@@ -68,10 +73,13 @@ if err != nil {
 }
 ```
 
-Register each `Scope` in trusted application code and never take it from input
+Register each purpose in trusted application code and never take it from input
 data. `ID` is independent of table and column names, so renaming the storage
 location keeps values readable. To change `ID` or `KeyName`, decrypt with the
 old `Scope` and encrypt with the new one.
+
+An Engine refuses a `Scope` that `BoundTo` did not build, with
+`ErrInvalidScope`; see "Binding a value to its record".
 
 A key set without a `CanEncrypt` row is read-only: `Decrypt` works, `Encrypt`
 and `Reencrypt` fail with `ErrKeyUnavailable`. A fully read-only configuration
@@ -392,12 +400,31 @@ engine, err := managed.NewEngine(ctx, managed.EngineConfig{
 	LeaseDuration: 120 * time.Second,
 	LoadTimeout:   5 * time.Second,
 	PollInterval:  30 * time.Second,
+	// The Revision each key set had reached in the last run, or 1 for a
+	// key set that was never read; see "Revisions across restarts".
+	MinRevisions: map[string]uint64{"pii": lastRevision},
 })
 if err != nil {
 	return err
 }
 defer engine.Close()
 ```
+
+### Revisions across restarts
+
+An Engine remembers the Revisions it has seen only while it runs. A process
+that starts after the store was restored to an older state would accept
+that state, with the generations and permissions of that time.
+`NewEngine` therefore requires in `MinRevisions`, for every key set of
+`KeyNames`, the lowest Revision the Engine accepts:
+
+- Keep the Revision that `Status` reports in a place a restore of the store
+  does not set back, and pass it at the next start. A store below it is
+  refused: `NewEngine` fails with `ErrStoreUnavailable`.
+- Pass 1 for a key set that no process has read yet.
+- `NoMinRevisions: true` accepts every Revision at the start and gives the
+  check up. `NewEngine` fails with `ErrInvalidConfig` when a key set has no
+  entry and `NoMinRevisions` is not set, and when both are given.
 
 - The store returns, per key set, a `Revision` and the rows of the ledger.
   The administrator increases the `Revision` with every change, including
@@ -576,7 +603,10 @@ keys, err := awskms.NewProvider(awskms.Config{
 
 - KMS is called once per real key and cache period (`CacheDuration`, 5
   minutes by default), not once per value. Callers that need the same key
-  at the same time share one request.
+  at the same time share one request. With the cache off (a negative
+  `CacheDuration`) every call asks KMS, and a key is used within
+  `UseWithin` (10 seconds by default) of its request: an encryption that
+  waits longer for its usage slot asks KMS again before it seals.
 - A wrapped key is bound to its real key ID and to the KMS key: KMS refuses
   one that is presented for another real key ID. The binding is the
   encryption context `reseal:key_id`, which appears in CloudTrail; pairs of
@@ -587,7 +617,10 @@ keys, err := awskms.NewProvider(awskms.Config{
   after it is not used. An encryption that waits for its usage slot beyond
   the period is not sealed with the key from before the wait: the Engine
   asks the Provider immediately before the seal and starts over with a new
-  request to KMS. A Provider without a cache has no period.
+  request to KMS. For a Provider without a cache the period is
+  `UseWithin`, 10 seconds by default: it refuses an answer of KMS that
+  took longer, and an encryption that waited longer asks KMS again before
+  it seals.
 - A key leaves the Provider's memory when its cache period ends, also when
   nobody asks for it again. `MaxKeys` limits how many keys are held,
   `Forget` erases the key of a retired real key, and `Purge` all of
@@ -718,6 +751,56 @@ wrapped, err = store.Load(ctx, "pii-key-001")            // every process: the n
 - When a replacement does not unwrap, the earlier wrapped key is still in
   the table: insert it again as the next `wrapping` of its real key.
 
+## Identities of real keys
+
+The usage limit is counted per real key ID. A key that is handed out under
+two real key IDs has two counts and seals more values than either allows.
+An Engine notices that for the keys it sealed with itself. A
+`managed.KeyIdentityStore` in `EngineConfig.Identities` records the pairs
+for every process that shares it:
+
+```go
+identities, err := postgres.NewIdentityStore(db) // the table of postgres.IdentitySchema
+engine, err := managed.NewEngine(ctx, managed.EngineConfig{
+	// ...
+	Identities: identities,
+})
+```
+
+`contrib/postgres`, `contrib/mysql` and `contrib/sqlite` each provide an
+`IdentityStore` with its schema.
+
+- Before a real key ID seals for the first time in an Engine, the Engine
+  claims the pair of the ID and the key's fingerprint in the store. The
+  store records a pair once and never changes or deletes it. A claim that
+  contradicts the record, a store that fails and a store that does not
+  answer within `LoadTimeout` all end the call with `ErrKeyUnavailable`,
+  before a usage slot is taken. Decrypting does not ask the store.
+- An Engine remembers a pair the store confirmed and does not ask again,
+  so the stores of `contrib/postgres` and `contrib/mysql` confirm a pair
+  only after its commit, in a transaction of their own, on a server that
+  writes the commit through to disk. The PostgreSQL store makes its commit
+  wait for the disk whatever `synchronous_commit` the session sets and
+  refuses a server with `fsync` off; the MySQL store refuses a server on
+  which `innodb_flush_log_at_trx_commit` or `sync_binlog` is not 1, and
+  works with or without autocommit. Both refuse a replica. The SQLite
+  store sets `PRAGMA synchronous` to `EXTRA` and `PRAGMA fullfsync` on
+  its connection and refuses a file that keeps no journal on disk.
+- A failover to a server that was behind, or a restore, can still lose
+  pairs, and the next process that starts records them again with the key
+  it holds then. Before writers resume after either, compare the table
+  with the one the old primary had, or stop sealing with the real keys in
+  use.
+- The store holds fingerprints, never keys: HMAC-SHA-256 with the real key
+  as the HMAC key over a fixed label. Whoever reads the store learns which
+  real key IDs share a key, and can test a guess of a key against its
+  fingerprint. That does not help against a key of 32 random bytes; it
+  does against a key that was made from a password or another guessable
+  value. Give only the components that hold keys access to the table.
+- The check finds a key that reaches Engines under two IDs. It does not
+  find a key that is also used outside go-reseal, and it covers only the
+  processes that are configured with the same store.
+
 ## Stored format v1
 
 | Bytes | Content |
@@ -743,7 +826,7 @@ Classify errors with `errors.Is`:
 | Error | Meaning |
 |---|---|
 | `ErrInvalidConfig` | `NewStatic` rejected the configuration. |
-| `ErrInvalidScope` | Malformed `ID` or `KeyName`, or a `KeyName` not in the ledger. |
+| `ErrInvalidScope` | Malformed `ID` or `KeyName`, a `KeyName` not in the ledger, or a `Scope` that is not bound to a record where the Engine requires it. |
 | `ErrInvalidFormat` | Unknown format version or scheme, generation 0, or a scheme other than the one of the generation. |
 | `ErrInvalidLength` | Plaintext above 1 MiB, or an impossible ciphertext length. |
 | `ErrKeyUnavailable` | Read-only key set, unknown generation, decryption not allowed, or the `KeyProvider` failed. |
@@ -779,8 +862,8 @@ application or key store.
 
 With a `Scope.ID` that names only the purpose, whoever can write the
 storage can copy the stored value of one record to another record of the
-same purpose, and it decrypts there. To prevent that, bind the `Scope` to
-the record with `BoundTo`:
+same purpose, and it decrypts there. An Engine therefore accepts only a
+`Scope` that is bound to its record with `BoundTo`:
 
 ```go
 purpose := reseal.Scope{ID: "account.email.v1", KeyName: "pii"}
@@ -796,9 +879,31 @@ different records. Use identifiers that never change; the resulting ID is
 at most 65535 bytes. The parts are authenticated, not stored: the reader
 supplies them again.
 
+A part may be empty when another one is not. `BoundTo` fails with
+`ErrInvalidScope` when every part is empty: an identifier that was never
+set would otherwise bind every such record of the purpose alike. It
+cannot tell any other wrong identifier from a right one, so check the
+identifiers of a record before they reach `BoundTo`.
+
 An older stored value of the same record still decrypts. To detect a
 roll-back, add a part that the storage cannot set back, such as a counter
 of the record that is kept elsewhere.
+
+`StaticConfig.Unbound` and `EngineConfig.Unbound` say what an Engine does
+with a `Scope` that `BoundTo` did not build:
+
+| Policy | `Decrypt`, `NeedsRotation` | `Encrypt`, `Reencrypt` |
+|---|---|---|
+| `RefuseUnbound` (the zero value) | `ErrInvalidScope` | `ErrInvalidScope` |
+| `DecryptUnbound` | allowed | `ErrInvalidScope` |
+| `AllowUnbound` | allowed | allowed |
+
+- `DecryptUnbound` serves while values that were stored without a binding
+  are read under their old `Scope` and encrypted again under the `Scope` of
+  their record.
+- `AllowUnbound` serves for values that belong to no record, and for
+  callers that put the record into the `ID` themselves.
+- A refused call takes no usage slot and asks for no key.
 
 ### Permissions and retirement
 
@@ -858,8 +963,10 @@ store the application must survive.
   source. An Engine refuses to seal with a key that it sealed with under
   another `KeyID`, and with another key than a `KeyID` sealed with
   before (`ErrKeyUnavailable`). It compares fingerprints that it keeps in
-  memory only, so the check covers one Engine for as long as it lives, not
-  other processes or earlier runs.
+  memory, so the check alone covers one Engine for as long as it lives.
+  With `EngineConfig.Identities` a `managed.Engine` extends it to every
+  process that shares the store, and to earlier runs: see "Identities of
+  real keys" below.
 - `KeyProvider` returns the same key for the same ID and is safe for
   concurrent use, as is `Consume`. Nothing is encrypted under a key of 32
   zero bytes, which a provider returns when it reports no error for a key
@@ -894,6 +1001,20 @@ and checks that no more slots are handed out than the allocator recorded.
 `FuzzProviderStates` in `contrib/awskms` drives a Provider through
 requests, time, `Purge`, `Forget`, a failing KMS and withdrawn keys, and
 checks that no key is answered or usable after its cache period.
+
+`internal/mutate` checks the tests themselves: `mutations.json` lists
+bugs that each break one promise of the library, such as a limit that is
+not compared or a check that is skipped. `.github/workflows/mutation.yml`
+seeds them one at a time, for the core and for each `contrib` module with
+its database. A bug counts as found when a test fails on it. The run
+fails when the tests pass with a bug in place, when the text of a bug is
+no longer in the source, when the changed source does not compile, when
+`go test` fails without a failing test, or when the tests a bug selects
+do not pass on the unchanged source:
+
+```sh
+go run ./internal/mutate -module .
+```
 
 CI fuzzes every target for 30 seconds per run. `.github/workflows/fuzz.yml`
 fuzzes them daily for 10 minutes each, keeps the corpus on the `fuzz-corpus`

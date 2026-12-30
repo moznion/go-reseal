@@ -80,6 +80,21 @@ gh attestation verify go-reseal-v1.2.3.tar.gz --repo moznion/go-reseal \
 The `go` command does not use these files. It verifies a module it
 downloads against the Go checksum database.
 
+The modules of the repository are developed with `replace` directives, so
+that the core and a module that uses it are tested together. A module with
+such a directive cannot be required by another one, so the modules are
+released together at one version, from a commit on `main` that
+`.github/scripts/pin-modules.sh` prepared: it requires the modules of the
+repository at that version and has no `replace` directive for them. The
+core is tagged first, since the other modules download it. The `Release`
+workflow refuses a tag on any other kind of commit.
+
+The `Supply chain` workflow rehearses this for every change without
+publishing anything (`.github/scripts/release-rehearsal.sh`): it pins a copy
+of the modules, puts each into a module proxy on disk as the archive the
+public proxy would serve, and builds and vets each one, with its tests, from
+that archive alone.
+
 ## Review status
 
 The library has not been reviewed by independent cryptographers.

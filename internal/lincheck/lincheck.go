@@ -53,6 +53,18 @@ func (r *Recorder) Do(call func() (input, output any)) {
 	r.mu.Unlock()
 }
 
+// Now returns the next instant of the Recorder's clock: for a call whose
+// effect is known to lie after an event inside it, which Add then records
+// with that instant as its start.
+func (r *Recorder) Now() int64 { return r.clock.Add(1) }
+
+// Add records a call with instants that Now returned.
+func (r *Recorder) Add(op Op) {
+	r.mu.Lock()
+	r.ops = append(r.ops, op)
+	r.mu.Unlock()
+}
+
 // History returns the calls recorded so far.
 func (r *Recorder) History() []Op {
 	r.mu.Lock()

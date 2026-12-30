@@ -27,9 +27,7 @@ const identityLabel = "reseal/v1 real key identity"
 // key would each have a count of their own, and the key would seal more
 // values than either count allows.
 //
-// It keeps a fingerprint, not the key: HMAC-SHA-256 with the real key as
-// the HMAC key over a fixed label. The fingerprint never leaves the
-// registry.
+// It keeps a fingerprint, not the key: see [Fingerprint].
 type KeyRegistry struct {
 	mu     sync.RWMutex
 	prints map[string][sha256.Size]byte // real key ID to fingerprint
@@ -40,17 +38,33 @@ type KeyRegistry struct {
 // contradicts what it recorded before, with an error of the class
 // KeyUnavailable. A refused pair is not recorded.
 func (r *KeyRegistry) Check(keyID string, key *[KeySize]byte) error {
-	print := fingerprint(key)
+	print := Fingerprint(key)
+	if known, err := r.Known(keyID, print); known || err != nil {
+		return err
+	}
+	return r.Record(keyID, print)
+}
 
+// Known reports whether keyID is recorded with the fingerprint. It fails,
+// with an error of the class KeyUnavailable, when keyID is recorded with
+// another one.
+func (r *KeyRegistry) Known(keyID string, print [sha256.Size]byte) (bool, error) {
 	r.mu.RLock()
 	known, ok := r.prints[keyID]
 	r.mu.RUnlock()
-	if ok {
-		if subtle.ConstantTimeCompare(known[:], print[:]) != 1 {
-			return errorf(KeyUnavailable, keyReplaced)
-		}
-		return nil
+	if !ok {
+		return false, nil
 	}
+	if subtle.ConstantTimeCompare(known[:], print[:]) != 1 {
+		return false, errorf(KeyUnavailable, keyReplaced)
+	}
+	return true, nil
+}
+
+// Record records that keyID has the fingerprint, or reports that this
+// contradicts what is recorded, with an error of the class KeyUnavailable.
+// A refused pair is not recorded.
+func (r *KeyRegistry) Record(keyID string, print [sha256.Size]byte) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if known, ok := r.prints[keyID]; ok {
@@ -70,9 +84,12 @@ func (r *KeyRegistry) Check(keyID string, key *[KeySize]byte) error {
 	return nil
 }
 
-// fingerprint is HMAC-SHA-256 with the real key as the HMAC key over
-// identityLabel.
-func fingerprint(key *[KeySize]byte) [sha256.Size]byte {
+// Fingerprint is HMAC-SHA-256 with the real key as the HMAC key over a
+// fixed label. Two keys have the same fingerprint only when they are the
+// same key. Whoever reads a fingerprint learns which real key IDs share a
+// key, and can test a guess of the key against it; for a key of 256 random
+// bits there is nothing to guess.
+func Fingerprint(key *[KeySize]byte) [sha256.Size]byte {
 	mac := hmac.New(sha256.New, key[:])
 	mac.Write([]byte(identityLabel))
 	var print [sha256.Size]byte

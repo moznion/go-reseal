@@ -20,7 +20,7 @@ func xaes(name, keyID string, version uint32) reseal.KeyMetadata {
 func TestScheme2SealsWithoutUsageSlots(t *testing.T) {
 	ctx := context.Background()
 	keys := keysOf(map[string]byte{"x1": 1})
-	e, err := reseal.NewStaticWithClock(reseal.StaticConfig{Metadata: []reseal.KeyMetadata{xaes("pii", "x1", 1)}, Keys: keys}, newClock().Now)
+	e, err := reseal.NewStaticWithClock(reseal.StaticConfig{Unbound: reseal.AllowUnbound, Metadata: []reseal.KeyMetadata{xaes("pii", "x1", 1)}, Keys: keys}, newClock().Now)
 	noErr(t, err)
 	for _, plaintext := range [][]byte{nil, []byte("alice"), bytes.Repeat([]byte{7}, 1<<20)} {
 		ct, err := e.Encrypt(ctx, emailScope, plaintext)
@@ -133,7 +133,7 @@ func TestSchemeValidation(t *testing.T) {
 		"one key, two schemes, the unnamed one later":     {[]reseal.KeyMetadata{sameKeyOtherScheme, rw("pii", "k", 1)}, consume, "scheme differs"},
 		"scheme 0x02 above 2^32":                          {[]reseal.KeyMetadata{tooMany}, consume, "exceeds 2^32"},
 	} {
-		_, err := reseal.NewStatic(reseal.StaticConfig{Metadata: tc.rows, Keys: keys, Consume: tc.consume})
+		_, err := reseal.NewStatic(reseal.StaticConfig{Unbound: reseal.AllowUnbound, Metadata: tc.rows, Keys: keys, Consume: tc.consume})
 		switch {
 		case tc.problem == "" && err != nil:
 			t.Errorf("%s: %v", name, err)
