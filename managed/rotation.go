@@ -98,6 +98,9 @@ func (p RotationPolicy) Evaluate(activatedAt, now time.Time, generations int) (R
 	if err := p.Validate(); err != nil {
 		return RotationDecision{}, err
 	}
+	// Activation, deadline and evaluation are wall-clock instants, as in the
+	// ledger: a monotonic clock reading decides nothing here.
+	activatedAt, now = activatedAt.Round(0), now.Round(0)
 	switch {
 	case activatedAt.IsZero() || now.IsZero():
 		return RotationDecision{}, fmt.Errorf("%w: activation and evaluation instants are required", ErrInvalidState)
@@ -107,11 +110,10 @@ func (p RotationPolicy) Evaluate(activatedAt, now time.Time, generations int) (R
 		return RotationDecision{}, fmt.Errorf("%w: at least the current generation is in production", ErrInvalidState)
 	}
 	d := RotationDecision{
-		// A deadline is a wall-clock instant, as in the ledger.
-		ExpiresAt:    activatedAt.Round(0).Add(p.MaxAge),
+		ExpiresAt:    activatedAt.Add(p.MaxAge),
 		MigrationDue: generations > p.TargetGenerations,
 	}
-	switch left := d.ExpiresAt.Sub(now.Round(0)); {
+	switch left := d.ExpiresAt.Sub(now); {
 	case left <= 0:
 		d.Action = RotationStop
 	case left <= p.PrepareWithin:
