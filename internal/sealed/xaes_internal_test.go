@@ -12,6 +12,9 @@ import (
 // with an empty plaintext that tink-go v2.9.0 took from Tink C++
 // (test_vector_3 in aead/xaesgcm/aead_test.go). The other vectors of tink-go
 // use a salt of 8 bytes, which the specification does not have.
+//
+// tink-go: Copyright 2024 Google LLC, Apache License 2.0.
+// C2SP XAES-256-GCM (https://c2sp.org/XAES-256-GCM): CC BY 4.0.
 func TestXAESMatchesTheFixedVectors(t *testing.T) {
 	const specNonce = "4142434445464748494a4b4c4d4e4f505152535455565758" // "ABCDEFGHIJKLMNOPQRSTUVWX"
 	for name, tc := range map[string]struct {
