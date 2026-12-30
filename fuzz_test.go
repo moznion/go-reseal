@@ -12,17 +12,28 @@ import (
 	"github.com/moznion/go-reseal"
 )
 
+// referenceSchemes are the schemes of the generations of FuzzDecoder.
+var referenceSchemes = map[uint32]byte{1: 1, 2: 2}
+
 // referenceOpen decodes format v1 for emailScope without using the package.
+// Generation 1 is of scheme 0x01 and generation 2 of scheme 0x02.
 func referenceOpen(data []byte, keys map[uint32][32]byte) ([]byte, bool) {
-	if len(data) < 34 || len(data) > 1<<20+34 || data[0] != 1 || data[1] != 1 {
+	if len(data) < 6 || data[0] != 1 {
 		return nil, false
 	}
-	key, ok := keys[binary.BigEndian.Uint32(data[2:6])]
-	if !ok {
+	generation := binary.BigEndian.Uint32(data[2:6])
+	key, ok := keys[generation]
+	if !ok || data[1] != referenceSchemes[generation] {
 		return nil, false
 	}
 	aad := []byte("reseal/v1\x00\x10account.email.v1\x00\x03pii")
 	aad = append(aad, data[:6]...)
+	if data[1] == 2 {
+		return referenceOpenXAES(data, key, aad)
+	}
+	if len(data) < 34 || len(data) > 1<<20+34 {
+		return nil, false
+	}
 	block, err := aes.NewCipher(key[:])
 	if err != nil {
 		return nil, false
@@ -32,6 +43,47 @@ func referenceOpen(data []byte, keys map[uint32][32]byte) ([]byte, bool) {
 		return nil, false
 	}
 	pt, err := gcm.Open(nil, data[6:18], data[18:], aad)
+	return pt, err == nil
+}
+
+// referenceOpenXAES decodes a value of scheme 0x02 with the block cipher and
+// plain AES-GCM: the key of the value is CMAC of two one-block messages.
+func referenceOpenXAES(data []byte, key [32]byte, aad []byte) ([]byte, bool) {
+	if len(data) < 46 || len(data) > 1<<20+46 {
+		return nil, false
+	}
+	outer, err := aes.NewCipher(key[:])
+	if err != nil {
+		return nil, false
+	}
+	// The subkey of CMAC: AES(0) doubled in GF(2^128).
+	var l, k1 [16]byte
+	outer.Encrypt(l[:], l[:])
+	carry := byte(0)
+	for i := 15; i >= 0; i-- {
+		k1[i] = l[i]<<1 | carry
+		carry = l[i] >> 7
+	}
+	if carry == 1 {
+		k1[15] ^= 0x87
+	}
+	var derived [32]byte
+	for half := 0; half < 2; half++ {
+		m := append([]byte{0, byte(half + 1), 'X', 0}, data[6:18]...)
+		for i := range m {
+			m[i] ^= k1[i]
+		}
+		outer.Encrypt(derived[16*half:16*half+16], m)
+	}
+	block, err := aes.NewCipher(derived[:])
+	if err != nil {
+		return nil, false
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, false
+	}
+	pt, err := gcm.Open(nil, data[18:30], data[30:], aad)
 	return pt, err == nil
 }
 
@@ -46,7 +98,11 @@ func FuzzDecoder(f *testing.F) {
 	// Generation 1 has the key of the specification's test vector, 32 zero
 	// bytes. Nothing new is sealed under that key, so the vector is the
 	// seed of generation 1.
-	e := mustEngine(f, clock, keys, budget, ro("pii", "k1", 1), rw("pii", "k2", 2))
+	// Generation 2 is of scheme 0x02, with a limit, so that every seal
+	// still takes one slot.
+	current := rw("pii", "k2", 2)
+	current.Scheme = reseal.SchemeXAES256GCM
+	e := mustEngine(f, clock, keys, budget, ro("pii", "k1", 1), current)
 
 	seeds := [][]byte{unhex(f, specCiphertextHex)}
 	for _, pt := range [][]byte{nil, []byte("a"), bytes.Repeat([]byte{0xFF}, 100)} {
@@ -64,6 +120,9 @@ func FuzzDecoder(f *testing.F) {
 	f.Add([]byte{1, 1, 0, 0, 0, 3})
 	f.Add(bytes.Repeat([]byte{1}, 34))
 	f.Add(append([]byte{1, 2, 0, 0, 0, 1}, make([]byte, 28)...))
+	f.Add(append([]byte{1, 2, 0, 0, 0, 1}, make([]byte, 40)...))
+	f.Add(append([]byte{1, 1, 0, 0, 0, 2}, make([]byte, 40)...))
+	f.Add(append([]byte{1, 3, 0, 0, 0, 2}, make([]byte, 40)...))
 
 	readClasses := []error{reseal.ErrInvalidLength, reseal.ErrInvalidFormat, reseal.ErrKeyUnavailable, reseal.ErrAuthenticationFailed}
 	oneOf := func(t *testing.T, err error, classes []error) error {
@@ -106,6 +165,11 @@ func FuzzDecoder(f *testing.F) {
 		case perr != nil:
 			if nerr == nil || classOf(t, nerr) != classOf(t, perr) || need {
 				t.Fatalf("NeedsRotation: %v, parse: %v", nerr, perr)
+			}
+		case (generation == 1 || generation == 2) && data[1] != referenceSchemes[generation]:
+			// A known scheme, but not the one of the generation.
+			if nerr == nil || classOf(t, nerr) != reseal.ErrInvalidFormat || need {
+				t.Fatalf("NeedsRotation = %v, %v for the scheme of another generation", need, nerr)
 			}
 		case generation == 1 || generation == 2:
 			if nerr != nil || need != (generation == 1) {

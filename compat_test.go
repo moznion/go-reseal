@@ -56,7 +56,7 @@ func TestHeaderAndAADFixedVectors(t *testing.T) {
 
 func TestDecryptDesignDocumentVector(t *testing.T) {
 	keys := keysOf(map[string]byte{"zero": 0})
-	e, err := reseal.NewStatic(reseal.StaticConfig{Metadata: []reseal.KeyMetadata{ro("pii", "zero", 1)}, Keys: keys})
+	e, err := reseal.NewStatic(reseal.StaticConfig{Unbound: reseal.AllowUnbound, Metadata: []reseal.KeyMetadata{ro("pii", "zero", 1)}, Keys: keys})
 	noErr(t, err)
 	pt, err := e.Decrypt(context.Background(), emailScope, unhex(t, specCiphertextHex))
 	noErr(t, err)
@@ -101,6 +101,7 @@ func TestDecryptIndependentVectors(t *testing.T) {
 			t.Errorf("header generation %d, want %d", got, v.Generation)
 		}
 		e, err := reseal.NewStatic(reseal.StaticConfig{
+			Unbound:  reseal.AllowUnbound,
 			Metadata: []reseal.KeyMetadata{ro(v.KeyName, "vector-key", v.Generation)},
 			Keys:     key,
 		})
@@ -119,6 +120,39 @@ func TestDecryptIndependentVectors(t *testing.T) {
 	for _, g := range []uint32{256, 0x01020304, 0xFFFFFFFF} {
 		if !seen[g] {
 			t.Errorf("no vector for generation %d", g)
+		}
+	}
+}
+
+// Values of scheme 0x02 that another implementation of XAES-256-GCM sealed
+// with fixed nonces.
+func TestDecryptIndependentVectorsOfScheme2(t *testing.T) {
+	raw, err := os.ReadFile("testdata/v1_scheme02_vectors.json")
+	noErr(t, err)
+	var vectors []vector
+	noErr(t, json.Unmarshal(raw, &vectors))
+	if len(vectors) < 5 {
+		t.Fatalf("got %d vectors, want at least 5", len(vectors))
+	}
+	for _, v := range vectors {
+		var key oneKey
+		copy(key[:], unhex(t, v.KeyHex))
+		scope := reseal.Scope{ID: v.ID, KeyName: v.KeyName}
+		ct := unhex(t, v.CiphertextHex)
+		if ct[0] != 1 || ct[1] != 2 || generationOf(ct) != v.Generation {
+			t.Errorf("generation %d: header %x", v.Generation, ct[:6])
+		}
+		if got := hex.EncodeToString(reseal.BuildAAD(scope, ct[:6])); got != v.AADHex {
+			t.Errorf("generation %d: AAD %s, want %s", v.Generation, got, v.AADHex)
+		}
+		row := ro(v.KeyName, "vector-key", v.Generation)
+		row.Scheme = reseal.SchemeXAES256GCM
+		e, err := reseal.NewStatic(reseal.StaticConfig{Unbound: reseal.AllowUnbound, Metadata: []reseal.KeyMetadata{row}, Keys: key})
+		noErr(t, err)
+		pt, err := e.Decrypt(context.Background(), scope, ct)
+		noErr(t, err)
+		if !bytes.Equal(pt, unhex(t, v.PlaintextHex)) {
+			t.Errorf("generation %d: plaintext %x, want %s", v.Generation, pt, v.PlaintextHex)
 		}
 	}
 }
