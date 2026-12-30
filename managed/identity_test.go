@@ -33,10 +33,9 @@ func (k *mapKeys) set(keyID string, key [32]byte) {
 func TestRealKeysKeepTheirIdentity(t *testing.T) {
 	keys := &mapKeys{keys: map[string][32]byte{"k1": {1}, "k2": {1}}}
 	store := newStore(piiV1())
-	slots := newCounter(map[string]int{"k1": 10, "k2": 10})
 	e, err := managed.NewEngineWithClock(ctx, managed.EngineConfig{
 		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
-		Store: store, Keys: keys, Consume: slots.Consume, KeyNames: []string{"pii"},
+		Store: store, Keys: keys, KeyNames: []string{"pii"},
 		LeaseDuration: lease, LoadTimeout: loadTimeout,
 	}, newClock().Now)
 	if err != nil {
@@ -52,9 +51,6 @@ func TestRealKeysKeepTheirIdentity(t *testing.T) {
 	wantIs(t, err, reseal.ErrKeyUnavailable)
 	_, err = e.Reencrypt(ctx, email, v1)
 	wantIs(t, err, reseal.ErrKeyUnavailable)
-	if slots.Used("k2") != 0 {
-		t.Fatalf("%d slots of the refused real key ID", slots.Used("k2"))
-	}
 	mustDecrypt(t, e, email, v1, "alice")
 
 	// With a key of its own it seals; with another key afterwards it does

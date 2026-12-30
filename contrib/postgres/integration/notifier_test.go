@@ -25,21 +25,16 @@ func TestNotifierOnPostgres(t *testing.T) {
 	expires := time.Now().Add(time.Hour)
 	for _, q := range []string{
 		postgres.NotifySchema,
-		"INSERT INTO encryption_key_usage (key_id, max_encryptions) VALUES ('k1', 10), ('k2', 10), ('k3', 10)",
 		"INSERT INTO encryption_key_sets (key_name) VALUES ('pii')",
 	} {
 		if _, err := db.Exec(q); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, err := db.Exec("INSERT INTO encryption_key_versions (key_name, version, key_id, can_encrypt, expires_at, max_encryptions) VALUES ('pii', 1, 'k1', true, $1, 10), ('pii', 2, 'k2', false, $1, 10), ('pii', 3, 'k3', false, $1, 10)", expires); err != nil {
+	if _, err := db.Exec("INSERT INTO encryption_key_versions (key_name, version, key_id, can_encrypt, expires_at) VALUES ('pii', 1, 'k1', true, $1), ('pii', 2, 'k2', false, $1), ('pii', 3, 'k3', false, $1)", expires); err != nil {
 		t.Fatal(err)
 	}
 	store, err := postgres.NewKeyStore(db)
-	if err != nil {
-		t.Fatal(err)
-	}
-	a, err := postgres.NewAllocator(db)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,7 +52,7 @@ func TestNotifierOnPostgres(t *testing.T) {
 	}
 	e, err := managed.NewEngine(ctx, managed.EngineConfig{
 		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
-		Store: store, Keys: keys{"k1": {1}, "k2": {2}, "k3": {3}}, Consume: newBudget(t, a, 2).Consume,
+		Store: store, Keys: keys{"k1": {1}, "k2": {2}, "k3": {3}},
 		KeyNames: []string{"pii"}, LeaseDuration: time.Hour, LoadTimeout: 10 * time.Second,
 		PollInterval: 30 * time.Minute, Notifier: notifier,
 	})

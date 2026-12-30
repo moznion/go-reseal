@@ -44,17 +44,13 @@ CREATE TABLE encryption_key_sets (
 CREATE TABLE encryption_key_versions (
     key_name VARBINARY(255) NOT NULL,
     version BIGINT NOT NULL,
-    -- The real key. Use the key_id of encryption_key_usage.
+    -- The ID of the real key, as the writers' KeyProvider knows it.
     key_id VARBINARY(255) NOT NULL,
     can_encrypt TINYINT NOT NULL DEFAULT 0,
     can_decrypt TINYINT NOT NULL DEFAULT 1,
     -- From this instant on, in UTC, the generation is not used for
     -- encryption.
     expires_at DATETIME(6) NULL,
-    -- The limit of the real key, equal to max_encryptions of its row in
-    -- encryption_key_usage. NULL: no limit; its
-    -- encryptions take no usage slot.
-    max_encryptions BIGINT NULL,
     -- The key set this generation is the current one of. Unique: at most one
     -- generation of a key set is the current one.
     current_of VARBINARY(255) AS (IF(can_encrypt = 1, key_name, NULL)) VIRTUAL,
@@ -65,7 +61,6 @@ CREATE TABLE encryption_key_versions (
     CONSTRAINT encryption_key_versions_version CHECK (version BETWEEN 1 AND 4294967295),
     CONSTRAINT encryption_key_versions_key_id CHECK (key_id <> ''),
     CONSTRAINT encryption_key_versions_flags CHECK (can_encrypt IN (0, 1) AND can_decrypt IN (0, 1)),
-    CONSTRAINT encryption_key_versions_limit CHECK (max_encryptions BETWEEN 1 AND 4294967296),
     CONSTRAINT encryption_key_versions_writable CHECK (can_encrypt = 0 OR (can_decrypt = 1 AND expires_at IS NOT NULL))
 ) ENGINE=InnoDB
 -- statement
@@ -103,7 +98,7 @@ BEGIN
     -- The revision follows the rows that were written: an update that
     -- changed nothing leaves it as it is.
     IF NOT (NEW.can_encrypt <=> OLD.can_encrypt AND NEW.can_decrypt <=> OLD.can_decrypt
-            AND NEW.expires_at <=> OLD.expires_at AND NEW.max_encryptions <=> OLD.max_encryptions) THEN
+            AND NEW.expires_at <=> OLD.expires_at) THEN
         UPDATE encryption_key_sets SET revision = revision + 1 WHERE key_name = NEW.key_name;
     END IF;
 END

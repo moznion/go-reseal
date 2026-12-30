@@ -212,7 +212,7 @@ type identityState struct{}
 func (identityState) Load(context.Context, []string) ([]managed.KeySetState, error) {
 	return []managed.KeySetState{{KeyName: "pii", Revision: 1, Versions: []reseal.KeyMetadata{{
 		KeyName: "pii", KeyID: "k1", Version: 1, CanEncrypt: true, CanDecrypt: true,
-		ExpiresAt: time.Now().Add(time.Hour), MaxEncryptions: 100,
+		ExpiresAt: time.Now().Add(time.Hour),
 	}}}}, nil
 }
 
@@ -220,16 +220,14 @@ type identityKeys struct{}
 
 func (identityKeys) Resolve(context.Context, string) ([32]byte, error) { return [32]byte{1}, nil }
 
-// An Engine on a store whose commit fails seals nothing, takes no usage
-// slot and remembers nothing: it asks the store again with the next call,
+// An Engine on a store whose commit fails seals nothing and remembers
+// nothing: it asks the store again with the next call,
 // and seals once the commit succeeds.
 func TestEngineDoesNotSealOnAClaimThatIsNotCommitted(t *testing.T) {
 	ctx := context.Background()
 	d := &identityDriver{commitErr: errors.New("connection reset during commit")}
-	slots := 0
 	e, err := managed.NewEngine(ctx, managed.EngineConfig{
 		Store: identityState{}, Keys: identityKeys{}, KeyNames: []string{"pii"},
-		Consume:       func(context.Context, reseal.UsageRequest) error { slots++; return nil },
 		LeaseDuration: time.Minute, LoadTimeout: 10 * time.Second,
 		MinRevisions: map[string]uint64{"pii": 1},
 		Identities:   fakeIdentities(t, d),
@@ -248,8 +246,8 @@ func TestEngineDoesNotSealOnAClaimThatIsNotCommitted(t *testing.T) {
 			t.Fatalf("attempt %d: got %x, %v, want ErrKeyUnavailable", attempt, out, err)
 		}
 		// Each call asked the database again: nothing was remembered.
-		if slots != 0 || d.commits != attempt || len(d.rows) != 0 {
-			t.Fatalf("attempt %d: %d slots, %d commits, %d rows", attempt, slots, d.commits, len(d.rows))
+		if d.commits != attempt || len(d.rows) != 0 {
+			t.Fatalf("attempt %d: %d commits, %d rows", attempt, d.commits, len(d.rows))
 		}
 	}
 	d.mu.Lock()
@@ -261,7 +259,7 @@ func TestEngineDoesNotSealOnAClaimThatIsNotCommitted(t *testing.T) {
 		}
 	}
 	// The committed claim is remembered: the second call did not ask.
-	if slots != 2 || d.commits != 3 || len(d.rows) != 1 {
-		t.Fatalf("%d slots, %d commits, %d rows", slots, d.commits, len(d.rows))
+	if d.commits != 3 || len(d.rows) != 1 {
+		t.Fatalf("%d commits, %d rows", d.commits, len(d.rows))
 	}
 }

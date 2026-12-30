@@ -62,24 +62,24 @@ func newPollingEngine(t testing.TB, store *fakeStore) (fixture, *fakeTimer) {
 	t.Helper()
 	clock := newClock()
 	timer := newTimer()
-	slots := newCounter(map[string]int{"k1": 1000, "k2": 1000})
+	keys := watch(engineKeys)
 	e, err := managed.NewEngineWithTimer(ctx, managed.EngineConfig{
 		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
-		Store: store, Keys: engineKeys, Consume: slots.Consume, KeyNames: []string{"pii"},
+		Store: store, Keys: keys, KeyNames: []string{"pii"},
 		LeaseDuration: lease, LoadTimeout: loadTimeout, PollInterval: poll,
 	}, clock.Now, timer.wait)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = e.Close() })
-	return fixture{e: e, store: store, clock: clock, slots: slots}, timer
+	return fixture{e: e, store: store, clock: clock, keys: keys}, timer
 }
 
 func TestPollIntervalValidation(t *testing.T) {
 	for name, interval := range map[string]time.Duration{"negative": -1, "equal to the lease": lease, "above the lease": lease + 1} {
 		e, err := managed.NewEngine(ctx, managed.EngineConfig{
 			NoMinRevisions: true, Unbound: reseal.AllowUnbound,
-			Store: newStore(piiV1()), Keys: engineKeys, Consume: newCounter(nil).Consume, KeyNames: []string{"pii"},
+			Store: newStore(piiV1()), Keys: engineKeys, KeyNames: []string{"pii"},
 			LeaseDuration: lease, LoadTimeout: loadTimeout, PollInterval: interval,
 		})
 		if !errors.Is(err, managed.ErrInvalidConfig) || e != nil {
@@ -110,7 +110,7 @@ func TestPollingJitter(t *testing.T) {
 }
 
 // A switch reaches the Engine with the next poll: no Refresh by the caller,
-// no encryption and no usage refill is needed. Each poll extends the lease.
+// and no encryption is needed. Each poll extends the lease.
 func TestPollingAppliesASwitch(t *testing.T) {
 	f, timer := newPollingEngine(t, newStore(piiV1()))
 	timer.next(t)
@@ -124,8 +124,8 @@ func TestPollingAppliesASwitch(t *testing.T) {
 	if got.Revision != 2 || got.CurrentVersion != 2 || !got.LeaseUntil.Equal(f.clock.Now().Add(lease)) {
 		t.Fatalf("%+v after the poll", got)
 	}
-	if f.slots.Used("k1")+f.slots.Used("k2") != 0 {
-		t.Fatal("polling consumed a slot")
+	if f.keys.Calls("k1")+f.keys.Calls("k2") != 0 {
+		t.Fatal("polling resolved a key")
 	}
 	if generationOf(mustEncrypt(t, f.e, email, "v")) != 2 {
 		t.Fatal("did not switch")
@@ -183,7 +183,7 @@ func TestNoPollingByDefault(t *testing.T) {
 	store := newStore(piiV1())
 	e, err := managed.NewEngineWithTimer(ctx, managed.EngineConfig{
 		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
-		Store: store, Keys: engineKeys, Consume: newCounter(nil).Consume, KeyNames: []string{"pii"},
+		Store: store, Keys: engineKeys, KeyNames: []string{"pii"},
 		LeaseDuration: lease, LoadTimeout: loadTimeout,
 	}, time.Now, timer.wait)
 	if err != nil {
@@ -230,7 +230,7 @@ func TestCloseStopsEverything(t *testing.T) {
 	case <-time.After(20 * time.Millisecond):
 	}
 
-	used := f.slots.Used("k1")
+	used := f.keys.Calls("k1")
 	_, err = f.e.Encrypt(ctx, email, nil)
 	wantIs(t, err, managed.ErrClosed)
 	_, err = f.e.Decrypt(ctx, email, ct)
@@ -244,8 +244,8 @@ func TestCloseStopsEverything(t *testing.T) {
 	_, err = f.e.For(email)
 	wantIs(t, err, managed.ErrClosed)
 	wantIs(t, f.e.Refresh(ctx), managed.ErrClosed)
-	if f.store.Calls() != calls || f.slots.Used("k1") != used {
-		t.Fatal("a closed Engine reached the store or consumed a slot")
+	if f.store.Calls() != calls || f.keys.Calls("k1") != used {
+		t.Fatal("a closed Engine reached the store or the key provider")
 	}
 }
 
@@ -287,27 +287,13 @@ func TestCloseWaitsForALoadInFlight(t *testing.T) {
 	}
 }
 
-// A call that waits for its slot while the Engine is closed does not seal.
-func TestCloseWhileWaitingForASlot(t *testing.T) {
-	f, timer := newPollingEngine(t, newStore(piiV1()))
-	timer.next(t)
-	var once sync.Once
-	f.slots.mu.Lock()
-	f.slots.before = func(reseal.UsageRequest) { once.Do(func() { _ = f.e.Close() }) }
-	f.slots.mu.Unlock()
-	ct, err := f.e.Encrypt(ctx, email, []byte("v"))
-	if !errors.Is(err, managed.ErrClosed) || ct != nil {
-		t.Fatalf("%x, %v", ct, err)
-	}
-}
-
 // With the real timer: the poller calls the store on its own and stops on
 // Close.
 func TestPollingWithTheRealTimer(t *testing.T) {
 	store := newStore(piiV1())
 	e, err := managed.NewEngine(ctx, managed.EngineConfig{
 		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
-		Store: store, Keys: engineKeys, Consume: newCounter(map[string]int{"k2": 10}).Consume, KeyNames: []string{"pii"},
+		Store: store, Keys: engineKeys, KeyNames: []string{"pii"},
 		LeaseDuration: time.Hour, LoadTimeout: time.Minute, PollInterval: 2 * time.Millisecond,
 	})
 	if err != nil {
@@ -337,24 +323,21 @@ func TestPollingWithTheRealTimer(t *testing.T) {
 	}
 }
 
-// Close while a call waits for its key: the call fails with ErrClosed,
-// returns nothing and takes no slot, whether the key provider then answers
-// or fails.
+// Close while a call waits for its key: the call fails with ErrClosed and
+// returns nothing, whether the key provider then answers or fails.
 func TestCloseWhileResolvingTheKey(t *testing.T) {
 	for name, fail := range map[string]error{"the provider answers": nil, "the provider fails": errors.New("test: down")} {
 		store := newStore(piiV1())
-		slots := newCounter(map[string]int{"k1": 10})
 		provider := &blockingKeys{keys: engineKeys}
 		e, err := managed.NewEngine(ctx, managed.EngineConfig{
 			NoMinRevisions: true, Unbound: reseal.AllowUnbound,
-			Store: store, Keys: provider, Consume: slots.Consume, KeyNames: []string{"pii"},
+			Store: store, Keys: provider, KeyNames: []string{"pii"},
 			LeaseDuration: lease, LoadTimeout: loadTimeout,
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
 		ct := mustEncrypt(t, e, email, "secret")
-		used := slots.Used("k1")
 		closeDuring := func() {
 			provider.during = func(string) {
 				provider.fail = fail
@@ -377,7 +360,7 @@ func TestCloseWhileResolvingTheKey(t *testing.T) {
 			provider.during, provider.fail = nil, nil
 			e, err = managed.NewEngine(ctx, managed.EngineConfig{
 				NoMinRevisions: true, Unbound: reseal.AllowUnbound,
-				Store: store, Keys: provider, Consume: slots.Consume, KeyNames: []string{"pii"},
+				Store: store, Keys: provider, KeyNames: []string{"pii"},
 				LeaseDuration: lease, LoadTimeout: loadTimeout,
 			})
 			if err != nil {
@@ -396,22 +379,7 @@ func TestCloseWhileResolvingTheKey(t *testing.T) {
 				t.Fatalf("%s: %s: %x, %v", name, op, b, err)
 			}
 		}
-		if slots.Used("k1") != used {
-			t.Fatalf("%s: %d slots taken by calls that were closed while they resolved the key", name, slots.Used("k1")-used)
-		}
 	}
-}
-
-// Close while Consume refuses: ErrClosed, not the refusal.
-func TestCloseWhileConsumeFails(t *testing.T) {
-	f, timer := newPollingEngine(t, newStore(piiV1()))
-	timer.next(t)
-	f.slots.mu.Lock()
-	f.slots.left["k1"] = 0
-	f.slots.before = func(reseal.UsageRequest) { _ = f.e.Close() }
-	f.slots.mu.Unlock()
-	_, err := f.e.Encrypt(ctx, email, nil)
-	wantIs(t, err, managed.ErrClosed)
 }
 
 // The poller follows the lease that ends first, not only its interval: with
@@ -496,7 +464,7 @@ func TestPollingFollowsAShortLease(t *testing.T) {
 			clock, timer := newClock(), newTimer()
 			e, err := managed.NewEngineWithTimer(ctx, managed.EngineConfig{
 				NoMinRevisions: true, Unbound: reseal.AllowUnbound,
-				Store: newStore(pii, audit), Keys: engineKeys, Consume: newCounter(nil).Consume, KeyNames: []string{"pii", "audit"},
+				Store: newStore(pii, audit), Keys: engineKeys, KeyNames: []string{"pii", "audit"},
 				LeaseDuration: lease, LoadTimeout: loadTimeout, PollInterval: poll,
 			}, clock.Now, timer.wait)
 			if err != nil {
@@ -517,7 +485,7 @@ func TestPollingFollowsAShortLease(t *testing.T) {
 		store.during = func() { clock.Advance(4 * time.Second) }
 		e, err := managed.NewEngineWithTimer(ctx, managed.EngineConfig{
 			NoMinRevisions: true, Unbound: reseal.AllowUnbound,
-			Store: store, Keys: engineKeys, Consume: newCounter(map[string]int{"k1": 100}).Consume, KeyNames: []string{"pii"},
+			Store: store, Keys: engineKeys, KeyNames: []string{"pii"},
 			LeaseDuration: lease, LoadTimeout: loadTimeout, PollInterval: poll,
 		}, clock.Now, timer.wait)
 		if err != nil {
@@ -559,7 +527,7 @@ func TestPollingFollowsAShortLease(t *testing.T) {
 		clock, timer := newClock(), newTimer()
 		e, err := managed.NewEngineWithTimer(ctx, managed.EngineConfig{
 			NoMinRevisions: true, Unbound: reseal.AllowUnbound,
-			Store: store, Keys: engineKeys, Consume: newCounter(nil).Consume, KeyNames: []string{"pii", "audit"},
+			Store: store, Keys: engineKeys, KeyNames: []string{"pii", "audit"},
 			LeaseDuration: lease, LoadTimeout: loadTimeout, PollInterval: poll,
 		}, clock.Now, timer.wait)
 		if err != nil {
@@ -636,7 +604,7 @@ func TestCallerRefreshReschedulesThePoller(t *testing.T) {
 		clock, timer := newClock(), newTimer()
 		e, err := managed.NewEngineWithTimer(ctx, managed.EngineConfig{
 			NoMinRevisions: true, Unbound: reseal.AllowUnbound,
-			Store: store, Keys: engineKeys, Consume: newCounter(nil).Consume, KeyNames: []string{"pii", "audit"},
+			Store: store, Keys: engineKeys, KeyNames: []string{"pii", "audit"},
 			LeaseDuration: lease, LoadTimeout: loadTimeout, PollInterval: poll,
 		}, clock.Now, timer.wait)
 		if err != nil {

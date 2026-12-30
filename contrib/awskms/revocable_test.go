@@ -108,79 +108,89 @@ func TestRevocableKeyWithoutACache(t *testing.T) {
 	}
 }
 
-// Without a cache, an encryption that waits for its usage slot beyond
-// UseWithin is not sealed with the key from before the wait.
+// heldUp is the Provider for an Engine that is held up after it resolved a
+// key and before it seals: after runs then, with the number of keys
+// resolved so far.
+type heldUp struct {
+	*awskms.Provider
+	after    func(resolved int)
+	resolved int
+}
+
+func (h *heldUp) ResolveRevocable(ctx context.Context, keyID string) ([32]byte, func() bool, error) {
+	key, usable, err := h.Provider.ResolveRevocable(ctx, keyID)
+	h.resolved++
+	h.after(h.resolved)
+	return key, usable, err
+}
+
+// Without a cache, an encryption that is held up beyond UseWithin is not
+// sealed with the key from before.
 func TestEngineDoesNotSealAfterUseWithin(t *testing.T) {
 	scope := reseal.Scope{ID: "purpose", KeyName: "pii"}
 	for name, disabled := range map[string]bool{"KMS key disabled": true, "KMS key enabled": false} {
 		x := newFixture(t, func(c *awskms.Config) { c.CacheDuration = -1 }, "k1")
-		slots := 0
 		e, err := reseal.NewStatic(reseal.StaticConfig{
 			Unbound:  reseal.AllowUnbound,
-			Metadata: []reseal.KeyMetadata{{KeyName: "pii", Version: 1, KeyID: "k1", CanEncrypt: true, CanDecrypt: true, MaxEncryptions: 20, ExpiresAt: time.Now().Add(time.Hour)}},
-			Keys:     x.p,
-			Consume: func(context.Context, reseal.UsageRequest) error {
-				if slots++; slots == 1 {
+			Metadata: []reseal.KeyMetadata{{KeyName: "pii", Version: 1, KeyID: "k1", CanEncrypt: true, CanDecrypt: true, ExpiresAt: time.Now().Add(time.Hour)}},
+			Keys: &heldUp{Provider: x.p, after: func(resolved int) {
+				if resolved == 1 {
 					if disabled {
 						x.kms.set(func() { x.kms.fail = errors.New("DisabledException") })
 					}
 					x.clock.add(awskms.DefaultUseWithin)
 				}
-				return nil
-			},
+			}},
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
 		out, err := e.Encrypt(context.Background(), scope, []byte("test"))
 		if disabled {
-			if !errors.Is(err, reseal.ErrKeyUnavailable) || out != nil || slots != 1 {
-				t.Fatalf("%s: %v, %d slots", name, err, slots)
+			if !errors.Is(err, reseal.ErrKeyUnavailable) || out != nil {
+				t.Fatalf("%s: %v", name, err)
 			}
 			continue
 		}
-		if err != nil || slots != 2 || x.kms.calls() != 2 {
-			t.Fatalf("%s: %v, %d slots, %d requests", name, err, slots, x.kms.calls())
+		if err != nil || x.kms.calls() != 2 {
+			t.Fatalf("%s: %v, %d requests", name, err, x.kms.calls())
 		}
 	}
 }
 
-// An encryption that waits for its usage slot beyond the cache period is
-// not sealed with the key from before the wait: the Engine asks KMS again,
-// and fails when KMS no longer allows the key.
+// An encryption that is held up beyond the cache period is not sealed with
+// the key from before: the Engine asks KMS again, and fails when KMS no
+// longer allows the key.
 func TestEngineDoesNotSealAfterTheCachePeriod(t *testing.T) {
 	scope := reseal.Scope{ID: "purpose", KeyName: "pii"}
 	for name, disabled := range map[string]bool{"KMS key disabled": true, "KMS key enabled": false} {
 		x := newFixture(t, func(c *awskms.Config) { c.CacheDuration = time.Minute }, "k1")
-		slots := 0
 		e, err := reseal.NewStatic(reseal.StaticConfig{
 			Unbound:  reseal.AllowUnbound,
-			Metadata: []reseal.KeyMetadata{{KeyName: "pii", Version: 1, KeyID: "k1", CanEncrypt: true, CanDecrypt: true, MaxEncryptions: 20, ExpiresAt: time.Now().Add(time.Hour)}},
-			Keys:     x.p,
-			Consume: func(context.Context, reseal.UsageRequest) error {
-				if slots++; slots == 1 {
+			Metadata: []reseal.KeyMetadata{{KeyName: "pii", Version: 1, KeyID: "k1", CanEncrypt: true, CanDecrypt: true, ExpiresAt: time.Now().Add(time.Hour)}},
+			Keys: &heldUp{Provider: x.p, after: func(resolved int) {
+				if resolved == 1 {
 					if disabled {
 						x.kms.set(func() { x.kms.fail = errors.New("DisabledException") })
 					}
 					x.clock.add(2 * time.Minute)
 				}
-				return nil
-			},
+			}},
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
 		out, err := e.Encrypt(context.Background(), scope, []byte("test"))
 		if disabled {
-			if !errors.Is(err, reseal.ErrKeyUnavailable) || out != nil || slots != 1 {
-				t.Fatalf("%s: %v, %d slots", name, err, slots)
+			if !errors.Is(err, reseal.ErrKeyUnavailable) || out != nil {
+				t.Fatalf("%s: %v", name, err)
 			}
 			continue
 		}
 		// KMS still allows the key: the second attempt seals with the
 		// key of a new request.
-		if err != nil || slots != 2 || x.kms.calls() != 2 {
-			t.Fatalf("%s: %v, %d slots, %d requests", name, err, slots, x.kms.calls())
+		if err != nil || x.kms.calls() != 2 {
+			t.Fatalf("%s: %v, %d requests", name, err, x.kms.calls())
 		}
 		if pt, err := e.Decrypt(context.Background(), scope, out); err != nil || string(pt) != "test" {
 			t.Fatalf("%s: %q, %v", name, pt, err)

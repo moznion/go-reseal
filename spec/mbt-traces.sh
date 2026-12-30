@@ -5,10 +5,9 @@
 # usage: spec/mbt-traces.sh <model> <directory> [number of traces] [seed]
 #        spec/mbt-traces.sh --pack <model> <directory> <file.json.gz>
 #
-# <model> is lease (spec/lease.qnt, for managed.Engine), budget
-# (spec/budget.qnt, for managed.UsageBudget), or joined or joined2
-# (spec/managed.qnt with one and with two key sets, for Engines with their
-# UsageBudgets).
+# <model> is lease (spec/lease.qnt, for one managed.Engine), or joined or
+# joined2 (spec/managed.qnt with one and with two key sets, for several
+# Engines).
 #
 # The first form writes <directory>/<model>_<n>.itf.json; replay them with
 #   RESEAL_MBT_DIR=<directory> go test -run 'FollowsThe.*Model' ./managed/
@@ -42,10 +41,9 @@ spec=$model
 steps=30
 case "$model" in
   lease) main=leaseMVP ;;
+  # walk takes the steps that are always possible less often than step.
   joined) spec=managed main=managedLarge step=walk steps=60 ;;
   joined2) spec=managed main=managedTwoSetsLarge step=walk steps=60 ;;
-  # walk takes the steps that are always possible less often than step.
-  budget) main=budgetMVP step=walk ;;
   *) echo "unknown model: $model" >&2; exit 2 ;;
 esac
 mkdir -p "$dir"

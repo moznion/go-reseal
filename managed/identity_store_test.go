@@ -75,7 +75,7 @@ func (s *identities) claimed() []string {
 
 // identityEngine is an Engine of its own on a shared store of identities,
 // with the key set at generation 1 (real key ID k1) or 2 (k2).
-func identityEngine(t *testing.T, ids managed.KeyIdentityStore, keys *mapKeys, generation uint64, timeout ...time.Duration) (*managed.Engine, *counter) {
+func identityEngine(t *testing.T, ids managed.KeyIdentityStore, keys *mapKeys, generation uint64, timeout ...time.Duration) *managed.Engine {
 	t.Helper()
 	bound := loadTimeout
 	if len(timeout) == 1 {
@@ -85,17 +85,16 @@ func identityEngine(t *testing.T, ids managed.KeyIdentityStore, keys *mapKeys, g
 	if generation == 2 {
 		state = piiV2(2)
 	}
-	slots := newCounter(map[string]int{"k1": 100, "k2": 100})
 	e, err := managed.NewEngineWithClock(ctx, managed.EngineConfig{
 		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
-		Store: newStore(state), Keys: keys, Consume: slots.Consume, KeyNames: []string{"pii"},
+		Store: newStore(state), Keys: keys, KeyNames: []string{"pii"},
 		LeaseDuration: lease, LoadTimeout: bound, Identities: ids,
 	}, newClock().Now)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = e.Close() })
-	return e, slots
+	return e
 }
 
 // Two processes share a store of identities. The second does not seal
@@ -104,27 +103,24 @@ func identityEngine(t *testing.T, ids managed.KeyIdentityStore, keys *mapKeys, g
 // see that alone.
 func TestIdentitiesAreSharedBetweenProcesses(t *testing.T) {
 	ids := newIdentities()
-	first, _ := identityEngine(t, ids, &mapKeys{keys: map[string][32]byte{"k1": {1}}}, 1)
+	first := identityEngine(t, ids, &mapKeys{keys: map[string][32]byte{"k1": {1}}}, 1)
 	v := mustEncrypt(t, first, email, "alice")
 
 	// Another process is given the same key as k2.
-	shared, slots := identityEngine(t, ids, &mapKeys{keys: map[string][32]byte{"k1": {1}, "k2": {1}}}, 2)
+	shared := identityEngine(t, ids, &mapKeys{keys: map[string][32]byte{"k1": {1}, "k2": {1}}}, 2)
 	_, err := shared.Encrypt(ctx, email, []byte("v"))
 	wantIs(t, err, reseal.ErrKeyUnavailable)
-	if slots.Used("k2") != 0 {
-		t.Fatalf("%d slots of the refused real key ID", slots.Used("k2"))
-	}
 	// What was sealed stays readable: the store is asked for sealing only.
 	mustDecrypt(t, shared, email, v, "alice")
 
 	// Another process is given another key as k1.
-	replaced, _ := identityEngine(t, ids, &mapKeys{keys: map[string][32]byte{"k1": {9}}}, 1)
+	replaced := identityEngine(t, ids, &mapKeys{keys: map[string][32]byte{"k1": {9}}}, 1)
 	_, err = replaced.Encrypt(ctx, email, []byte("v"))
 	wantIs(t, err, reseal.ErrKeyUnavailable)
 
 	// A process with the same pair seals, also after a restart.
 	for range 2 {
-		same, _ := identityEngine(t, ids, &mapKeys{keys: map[string][32]byte{"k1": {1}}}, 1)
+		same := identityEngine(t, ids, &mapKeys{keys: map[string][32]byte{"k1": {1}}}, 1)
 		mustDecrypt(t, same, email, mustEncrypt(t, same, email, "bob"), "bob")
 	}
 	// The first one is not disturbed.
@@ -134,9 +130,9 @@ func TestIdentitiesAreSharedBetweenProcesses(t *testing.T) {
 // Without a store each of the two processes seals: the case the store is
 // for.
 func TestWithoutAStoreProcessesDoNotSeeEachOther(t *testing.T) {
-	first, _ := identityEngine(t, nil, &mapKeys{keys: map[string][32]byte{"k1": {1}}}, 1)
+	first := identityEngine(t, nil, &mapKeys{keys: map[string][32]byte{"k1": {1}}}, 1)
 	mustEncrypt(t, first, email, "alice")
-	second, _ := identityEngine(t, nil, &mapKeys{keys: map[string][32]byte{"k1": {1}, "k2": {1}}}, 2)
+	second := identityEngine(t, nil, &mapKeys{keys: map[string][32]byte{"k1": {1}, "k2": {1}}}, 2)
 	mustEncrypt(t, second, email, "bob")
 }
 
@@ -145,7 +141,7 @@ func TestWithoutAStoreProcessesDoNotSeeEachOther(t *testing.T) {
 func TestTheStoreIsAskedOncePerRealKey(t *testing.T) {
 	ids := newIdentities()
 	keys := &mapKeys{keys: map[string][32]byte{"k1": {1}, "k2": {2}}}
-	e, _ := identityEngine(t, ids, keys, 1)
+	e := identityEngine(t, ids, keys, 1)
 	var values [][]byte
 	for range 5 {
 		values = append(values, mustEncrypt(t, e, email, "alice"))
@@ -156,7 +152,7 @@ func TestTheStoreIsAskedOncePerRealKey(t *testing.T) {
 	if got := ids.claimed(); len(got) != 1 || got[0] != "k1" {
 		t.Fatalf("asked for %v, want k1 once", got)
 	}
-	reader, _ := identityEngine(t, ids, keys, 2)
+	reader := identityEngine(t, ids, keys, 2)
 	mustDecrypt(t, reader, email, values[0], "alice")
 	if got := ids.claimed(); len(got) != 1 {
 		t.Fatalf("a Decrypt asked the store: %v", got)
@@ -183,7 +179,7 @@ func TestAStoreThatDoesNotConfirm(t *testing.T) {
 		ids := newIdentities()
 		ids.set(broken)
 		// One question is bounded by LoadTimeout.
-		e, slots := identityEngine(t, ids, &mapKeys{keys: map[string][32]byte{"k1": {1}}}, 1, 30*time.Millisecond)
+		e := identityEngine(t, ids, &mapKeys{keys: map[string][32]byte{"k1": {1}}}, 1, 30*time.Millisecond)
 		for range 2 {
 			out, err := e.Encrypt(ctx, email, []byte("v"))
 			if !errors.Is(err, reseal.ErrKeyUnavailable) || out != nil {
@@ -197,9 +193,6 @@ func TestAStoreThatDoesNotConfirm(t *testing.T) {
 		if got := ids.claimed(); len(got) != 2 {
 			t.Fatalf("%s: asked %d times, want 2", name, len(got))
 		}
-		if slots.Used("k1") != 0 {
-			t.Fatalf("%s: %d slots used", name, slots.Used("k1"))
-		}
 		// When the store answers again, the Engine seals.
 		ids.set(func(s *identities) { s.fail, s.panics, s.wait, s.late = nil, false, false, false })
 		mustEncrypt(t, e, email, "alice")
@@ -211,7 +204,7 @@ func TestAStoreThatDoesNotConfirm(t *testing.T) {
 func TestClaimEndsWithTheCallersContext(t *testing.T) {
 	ids := newIdentities()
 	ids.set(func(s *identities) { s.wait = true })
-	e, _ := identityEngine(t, ids, &mapKeys{keys: map[string][32]byte{"k1": {1}}}, 1)
+	e := identityEngine(t, ids, &mapKeys{keys: map[string][32]byte{"k1": {1}}}, 1)
 	cctx, cancel := context.WithCancel(ctx)
 	cancel()
 	_, err := e.Encrypt(cctx, email, []byte("v"))
@@ -223,7 +216,7 @@ func TestClaimEndsWithTheCallersContext(t *testing.T) {
 func TestALocalContradictionDoesNotReachTheStore(t *testing.T) {
 	ids := newIdentities()
 	keys := &mapKeys{keys: map[string][32]byte{"k1": {1}}}
-	e, _ := identityEngine(t, ids, keys, 1)
+	e := identityEngine(t, ids, keys, 1)
 	mustEncrypt(t, e, email, "alice")
 	keys.set("k1", [32]byte{7})
 	_, err := e.Encrypt(ctx, email, []byte("v"))

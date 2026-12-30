@@ -91,7 +91,7 @@ type fakeRows struct {
 }
 
 func (r *fakeRows) Columns() []string {
-	return []string{"recovery", "key_name", "revision", "lease_seconds", "version", "key_id", "can_encrypt", "can_decrypt", "expires_at", "max_encryptions"}
+	return []string{"recovery", "key_name", "revision", "lease_seconds", "version", "key_id", "can_encrypt", "can_decrypt", "expires_at"}
 }
 func (r *fakeRows) Close() error { return nil }
 func (r *fakeRows) Next(dest []driver.Value) error {
@@ -106,17 +106,17 @@ func (r *fakeRows) Next(dest []driver.Value) error {
 	return nil
 }
 
-func row(recovery bool, name string, revision int64, lease any, version any, keyID any, enc, dec any, expires any, limit any) []driver.Value {
-	return []driver.Value{recovery, name, revision, lease, version, keyID, enc, dec, expires, limit}
+func row(recovery bool, name string, revision int64, lease any, version any, keyID any, enc, dec any, expires any) []driver.Value {
+	return []driver.Value{recovery, name, revision, lease, version, keyID, enc, dec, expires}
 }
 
 func good(name string, version int64) []driver.Value {
-	return row(false, name, 7, nil, version, fmt.Sprintf("k%d", version), false, true, nil, int64(10))
+	return row(false, name, 7, nil, version, fmt.Sprintf("k%d", version), false, true, nil)
 }
 
 // An answer from a database in recovery confirms nothing.
 func TestStandbyIsRefused(t *testing.T) {
-	fake := &fakeDB{rows: [][]driver.Value{good("a", 1), row(true, "pii", 7, nil, int64(1), "k1", true, true, expiry, int64(10))}}
+	fake := &fakeDB{rows: [][]driver.Value{good("a", 1), row(true, "pii", 7, nil, int64(1), "k1", true, true, expiry)}}
 	states, err := newKeyStore(t, sql.OpenDB(fake)).Load(context.Background(), []string{"a", "pii"})
 	if !errors.Is(err, postgres.ErrNotPrimary) || states != nil {
 		t.Fatalf("%v, %v", states, err)
@@ -138,17 +138,15 @@ func TestNamesAreSentAsJSON(t *testing.T) {
 // the others are returned.
 func TestOutOfRangeRowsAreLeftOut(t *testing.T) {
 	for name, bad := range map[string][]driver.Value{
-		"revision 0":        row(false, "bad", 0, nil, int64(1), "k1", false, true, nil, int64(10)),
-		"negative revision": row(false, "bad", -1, nil, int64(1), "k1", false, true, nil, int64(10)),
-		"lease 0":           row(false, "bad", 7, int64(0), int64(1), "k1", false, true, nil, int64(10)),
-		"lease too long":    row(false, "bad", 7, int64(9223372037), int64(1), "k1", false, true, nil, int64(10)),
-		"generation 0":      row(false, "bad", 7, nil, int64(0), "k1", false, true, nil, int64(10)),
-		"generation 2^32":   row(false, "bad", 7, nil, int64(1)<<32, "k1", false, true, nil, int64(10)),
-		"no real key":       row(false, "bad", 7, nil, int64(1), nil, false, true, nil, int64(10)),
-		"no permission":     row(false, "bad", 7, nil, int64(1), "k1", nil, true, nil, int64(10)),
-		"no read flag":      row(false, "bad", 7, nil, int64(1), "k1", false, nil, nil, int64(10)),
-		"limit 0":           row(false, "bad", 7, nil, int64(1), "k1", false, true, nil, int64(0)),
-		"limit above 2^32":  row(false, "bad", 7, nil, int64(1), "k1", false, true, nil, int64(1)<<32+1),
+		"revision 0":        row(false, "bad", 0, nil, int64(1), "k1", false, true, nil),
+		"negative revision": row(false, "bad", -1, nil, int64(1), "k1", false, true, nil),
+		"lease 0":           row(false, "bad", 7, int64(0), int64(1), "k1", false, true, nil),
+		"lease too long":    row(false, "bad", 7, int64(9223372037), int64(1), "k1", false, true, nil),
+		"generation 0":      row(false, "bad", 7, nil, int64(0), "k1", false, true, nil),
+		"generation 2^32":   row(false, "bad", 7, nil, int64(1)<<32, "k1", false, true, nil),
+		"no real key":       row(false, "bad", 7, nil, int64(1), nil, false, true, nil),
+		"no permission":     row(false, "bad", 7, nil, int64(1), "k1", nil, true, nil),
+		"no read flag":      row(false, "bad", 7, nil, int64(1), "k1", false, nil, nil),
 	} {
 		// The bad row is the second of three of its key set, between two
 		// other key sets.
@@ -167,9 +165,9 @@ func TestOutOfRangeRowsAreLeftOut(t *testing.T) {
 		}
 	}
 	// The limits themselves are accepted.
-	fake := &fakeDB{rows: [][]driver.Value{row(false, "ok", 1, int64(9223372036), int64(4294967295), "k", true, true, expiry, int64(1)<<32)}}
+	fake := &fakeDB{rows: [][]driver.Value{row(false, "ok", 1, int64(9223372036), int64(4294967295), "k", true, true, expiry)}}
 	states, err := newKeyStore(t, sql.OpenDB(fake)).Load(context.Background(), []string{"ok"})
-	if err != nil || len(states) != 1 || states[0].Lease != 9223372036*time.Second || states[0].Versions[0].Version != 4294967295 || states[0].Versions[0].MaxEncryptions != 1<<32 {
+	if err != nil || len(states) != 1 || states[0].Lease != 9223372036*time.Second || states[0].Versions[0].Version != 4294967295 {
 		t.Fatalf("%+v, %v", states, err)
 	}
 }
@@ -181,7 +179,7 @@ func TestDriverErrors(t *testing.T) {
 	for name, fake := range map[string]*fakeDB{
 		"query":    {err: cause},
 		"rows":     {rows: [][]driver.Value{good("a", 1)}, rowsErr: cause},
-		"bad type": {rows: [][]driver.Value{row(false, "a", 7, nil, "not a number", "k1", false, true, nil, int64(10))}},
+		"bad type": {rows: [][]driver.Value{row(false, "a", 7, nil, "not a number", "k1", false, true, nil)}},
 	} {
 		states, err := newKeyStore(t, sql.OpenDB(fake)).Load(context.Background(), []string{"a"})
 		if err == nil || states != nil || !strings.HasPrefix(err.Error(), "reseal/postgres: load key sets: ") {
@@ -190,17 +188,5 @@ func TestDriverErrors(t *testing.T) {
 		if name != "bad type" && !errors.Is(err, cause) {
 			t.Errorf("%s: the cause is lost: %v", name, err)
 		}
-	}
-}
-
-// A current generation may declare no limit.
-func TestCurrentGenerationWithoutALimit(t *testing.T) {
-	fake := &fakeDB{rows: [][]driver.Value{row(false, "x", 1, nil, int64(1), "k", true, true, expiry, nil)}}
-	states, err := newKeyStore(t, sql.OpenDB(fake)).Load(context.Background(), []string{"x"})
-	if err != nil || len(states) != 1 || len(states[0].Versions) != 1 {
-		t.Fatalf("%+v, %v", states, err)
-	}
-	if v := states[0].Versions[0]; v.MaxEncryptions != 0 || !v.CanEncrypt {
-		t.Errorf("%+v", v)
 	}
 }

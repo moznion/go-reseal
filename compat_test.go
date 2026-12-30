@@ -46,7 +46,7 @@ func TestHeaderAndAADFixedVectors(t *testing.T) {
 		}
 		// A freshly sealed value carries exactly this header.
 		keys := keysOf(map[string]byte{"k": 7})
-		e := mustEngine(t, newClock(), keys, budgetOf(map[string]int{"k": 1}), rw("pii", "k", c.generation))
+		e := mustEngine(t, newClock(), keys, rw("pii", "k", c.generation))
 		ct, err := e.Encrypt(context.Background(), emailScope, []byte("x"))
 		noErr(t, err)
 		if got := hex.EncodeToString(ct[:5]); got != c.header {

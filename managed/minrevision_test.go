@@ -14,7 +14,7 @@ func TestMinRevisions(t *testing.T) {
 	start := func(store *fakeStore, min map[string]uint64) (*managed.Engine, error) {
 		return managed.NewEngineWithClock(ctx, managed.EngineConfig{
 			Unbound: reseal.AllowUnbound,
-			Store:   store, Keys: engineKeys, Consume: newCounter(map[string]int{"k1": 10, "k2": 10}).Consume,
+			Store:   store, Keys: engineKeys,
 			KeyNames: []string{"pii"}, MinRevisions: min,
 			LeaseDuration: lease, LoadTimeout: loadTimeout,
 		}, newClock().Now)
@@ -50,7 +50,7 @@ func TestMinRevisions(t *testing.T) {
 	unanchored := func(min map[string]uint64) (*managed.Engine, error) {
 		return managed.NewEngineWithClock(ctx, managed.EngineConfig{
 			Unbound: reseal.AllowUnbound, NoMinRevisions: true, MinRevisions: min,
-			Store: store, Keys: engineKeys, Consume: newCounter(map[string]int{"k2": 10}).Consume,
+			Store: store, Keys: engineKeys,
 			KeyNames: []string{"pii"}, LeaseDuration: lease, LoadTimeout: loadTimeout,
 		}, newClock().Now)
 	}

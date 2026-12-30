@@ -15,29 +15,25 @@ import (
 	"github.com/moznion/go-reseal/managed"
 )
 
-// Model-based test of Engines with their UsageBudgets against the joined
-// model, spec/managed.qnt.
+// Model-based test of several Engines against the joined model,
+// spec/managed.qnt.
 //
-// Every process of the model is an Engine with a UsageBudget of its own, on
-// a store and an allocator the test answers from the model. The writer of
-// a process is one Encrypt, which the test holds where the model's writer
-// can be interrupted: before it takes its slot, and between the slot and
+// Every process of the model is an Engine on a store and a provider of real
+// keys the test answers from the model. The writer of a process is one
+// Encrypt, which the test holds where the model's writer can be
+// interrupted: before the provider gives out its key, and between that and
 // the seal. After every step the test compares the applied Revisions, the
-// leases, the slots in memory, the writers and the requests with the
-// model, and where the model's process may not begin to write, it checks
-// that Encrypt refuses.
+// leases and the writers with the model, and where the model's process may
+// not begin to write, it checks that Encrypt refuses.
 //
 // The traces are of the sizes managedLarge (one key set) and
 // managedTwoSetsLarge (two key sets that share the real keys). Real keys
-// with a period, a wall clock that is set back and a record that is set
-// back are properties of a key provider, a host and a database, and are
-// not replayed here.
+// with a period and a wall clock that is set back are properties of a key
+// provider and a host, and are not replayed here.
 
 const (
-	// The constants of managedLarge and managedTwoSetsLarge.
+	// LEASE of managedLarge and managedTwoSetsLarge.
 	joinedLease = 2
-	joinedLimit = 3
-	joinedBlock = 2
 )
 
 // itfValue turns a value of a trace into an int64, a bool, a string, or a
@@ -117,8 +113,7 @@ type joinedModel struct {
 var joinedVars = map[string]bool{
 	"now": true, "storeRevision": true, "writable": true, "keyOf": true,
 	"applied": true, "leaseUntil": true, "refreshing": true,
-	"writer": true, "wset": true, "checked": true, "slotKey": true,
-	"remaining": true, "request": true, "requestKey": true, "grant": true, "taken": true,
+	"writer": true, "wset": true, "checked": true, "heldKey": true,
 }
 
 func decodeJoined(state map[string]json.RawMessage) (joinedModel, error) {
@@ -234,105 +229,74 @@ func joinedState(m joinedModel, s, revision int64) managed.KeySetState {
 	for v := int64(1); v <= 2; v++ {
 		row := reseal.KeyMetadata{KeyName: joinedSet(s), KeyID: joinedKey(v), Version: uint32(v), CanDecrypt: true}
 		if v == m.num("keyOf", s, revision) && m.flag("writable", s, revision) {
-			row.CanEncrypt, row.ExpiresAt, row.MaxEncryptions = true, farFuture, joinedLimit
+			row.CanEncrypt, row.ExpiresAt = true, farFuture
 		}
 		rows = append(rows, row)
 	}
 	return managed.KeySetState{KeyName: joinedSet(s), Revision: uint64(revision), Versions: rows}
 }
 
-type joinedAsk struct {
-	key         string
-	limit, size uint64
-}
+// joinedWriter marks the context of a writer's Encrypt: only its key is
+// held.
+type joinedWriter struct{}
 
-// joinedAllocator answers a request when the test says so.
-type joinedAllocator struct {
-	asked chan joinedAsk
-	reply chan mbtGrant
-}
-
-func (a *joinedAllocator) Allocate(ctx context.Context, keyID string, maxEncryptions, size uint64) (uint64, error) {
-	select {
-	case a.asked <- joinedAsk{keyID, maxEncryptions, size}:
-	case <-ctx.Done():
-		return 0, ctx.Err()
-	}
-	select {
-	case g := <-a.reply:
-		return g.slots, g.err
-	case <-ctx.Done():
-		return 0, ctx.Err()
-	}
-}
-
-// joinedProc is one process of the model: an Engine, its UsageBudget, and
-// at most one writer.
+// joinedProc is one process of the model: an Engine and at most one writer.
 type joinedProc struct {
 	d     *joinedDriver
 	store *mbtStore
-	alloc *joinedAllocator
 	e     *managed.Engine
-	b     *managed.UsageBudget
 
 	refreshing chan error // the Refresh in flight, or nil
-	ask        *joinedAsk // the request in flight, or nil
 
-	// The writer: an Encrypt, held in Consume.
-	phase   string // "idle", "wantSlot" or "ready"
+	// The writer: an Encrypt, held in Resolve.
+	phase   string // "idle", "wantKey" or "ready"
 	set     int64
 	sealing chan mbtSealed
 	cancel  context.CancelFunc
-	waiting chan reseal.UsageRequest // an Encrypt asks for a slot
-	release chan error               // nil: take the slot from the budget; otherwise fail with it
-	took    chan error               // the budget answered
-	proceed chan struct{}            // the Encrypt goes on to its seal
+	waiting chan string   // an Encrypt asks for this real key
+	release chan error    // nil: give the key out; otherwise fail with it
+	proceed chan struct{} // the Encrypt goes on to its seal
 }
 
-// consume is the Consume of the Engine. The writer waits in it twice: for
-// the model's take, and for what the model does with the slot.
-func (p *joinedProc) consume(ctx context.Context, req reseal.UsageRequest) error {
+// Resolve is the provider of the real keys of the process. The writer waits
+// in it twice: for the model's resolve, and for what the model does next.
+func (p *joinedProc) Resolve(ctx context.Context, keyID string) ([32]byte, error) {
+	if ctx.Value(joinedWriter{}) == nil {
+		return mbtKeys{}.Resolve(ctx, keyID)
+	}
 	select {
-	case p.waiting <- req:
+	case p.waiting <- keyID:
 	case <-ctx.Done():
-		return ctx.Err()
+		return [32]byte{}, ctx.Err()
 	}
 	select {
 	case err := <-p.release:
 		if err != nil {
-			return err
+			return [32]byte{}, err
 		}
 	case <-ctx.Done():
-		return ctx.Err()
-	}
-	err := p.b.Consume(ctx, req)
-	select {
-	case p.took <- err:
-	case <-ctx.Done():
-		return ctx.Err()
+		return [32]byte{}, ctx.Err()
 	}
 	select {
 	case <-p.proceed:
-		return err
+		return mbtKeys{}.Resolve(ctx, keyID)
 	case <-ctx.Done():
-		return ctx.Err()
+		return [32]byte{}, ctx.Err()
 	}
 }
 
 // joinedDriver makes the processes follow one trace.
 type joinedDriver struct {
-	t      *testing.T
-	base   time.Time
-	clock  *fakeClock // the time of the model
-	budget *fakeClock // the time of the UsageBudgets: the model has no back-off
-	sets   []int64
-	procs  map[int64]*joinedProc
-	taken  map[int64]int64
+	t     *testing.T
+	base  time.Time
+	clock *fakeClock // the time of the model
+	sets  []int64
+	procs map[int64]*joinedProc
 }
 
 func newJoinedDriver(t *testing.T, first joinedModel) *joinedDriver {
 	t.Helper()
-	d := &joinedDriver{t: t, clock: newClock(), budget: newClock(), sets: first.ids("storeRevision"), procs: map[int64]*joinedProc{}, taken: map[int64]int64{}}
+	d := &joinedDriver{t: t, clock: newClock(), sets: first.ids("storeRevision"), procs: map[int64]*joinedProc{}}
 	d.base = d.clock.Now()
 	for _, id := range first.ids("writer") {
 		p := &joinedProc{d: d}
@@ -347,29 +311,21 @@ func newJoinedDriver(t *testing.T, first joinedModel) *joinedDriver {
 func (p *joinedProc) boot() {
 	t := p.d.t
 	p.store = &mbtStore{entered: make(chan struct{}), reply: make(chan mbtReply)}
-	p.alloc = &joinedAllocator{asked: make(chan joinedAsk), reply: make(chan mbtGrant)}
-	p.waiting, p.release = make(chan reseal.UsageRequest), make(chan error)
-	p.took, p.proceed = make(chan error), make(chan struct{})
-	p.phase, p.set, p.refreshing, p.ask = "idle", 0, nil, nil
-	b, err := managed.NewUsageBudgetWithClock(managed.UsageBudgetConfig{
-		Allocator: p.alloc, BlockSize: joinedBlock, AllocateTimeout: time.Minute,
-	}, p.d.budget.Now)
-	if err != nil {
-		t.Fatal(err)
-	}
+	p.waiting, p.release, p.proceed = make(chan string), make(chan error), make(chan struct{})
+	p.phase, p.set, p.refreshing = "idle", 0, nil
 	names := make([]string, len(p.d.sets))
 	for i, s := range p.d.sets {
 		names[i] = joinedSet(s)
 	}
 	e, err := managed.NewUnloadedEngine(managed.EngineConfig{
 		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
-		Store: p.store, Keys: mbtKeys{}, Consume: p.consume, KeyNames: names,
+		Store: p.store, Keys: p, KeyNames: names,
 		LeaseDuration: joinedLease * mbtUnit, LoadTimeout: mbtUnit,
 	}, p.d.clock.Now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	p.b, p.e = b, e
+	p.e = e
 }
 
 // end ends the life of the process and what it left in flight.
@@ -383,7 +339,6 @@ func (p *joinedProc) end() {
 	if p.refreshing != nil {
 		_ = p.refreshed()
 	}
-	_ = p.b.Close()
 }
 
 // refreshed waits for the Refresh in flight and returns its result.
@@ -406,23 +361,23 @@ func (d *joinedDriver) at(model int64) time.Time {
 	return d.base.Add(time.Duration(model) * mbtUnit)
 }
 
-// held waits for the writer's Encrypt to ask for a slot of the real key
-// the model's writer wants.
+// held waits for the writer's Encrypt to ask for the real key the model's
+// writer wants.
 func (p *joinedProc) held(m joinedModel, id int64, timeout <-chan time.Time) error {
 	want := joinedKey(m.num("keyOf", p.set, m.num("checked", id)))
 	select {
-	case req := <-p.waiting:
-		if req.KeyID != want || req.MaxEncryptions != joinedLimit {
-			return fmt.Errorf("Encrypt asks for a slot of %+v, the model's writer wants %s", req, want)
+	case got := <-p.waiting:
+		if got != want {
+			return fmt.Errorf("Encrypt asks for the real key %s, the model's writer wants %s", got, want)
 		}
-		p.phase = "wantSlot"
+		p.phase = "wantKey"
 		return nil
 	case got := <-p.sealing:
 		p.cancel()
 		p.cancel, p.sealing, p.phase = nil, nil, "idle"
-		return fmt.Errorf("Encrypt returned %v where the model's writer waits for a slot", got.err)
+		return fmt.Errorf("Encrypt returned %v where the model's writer waits for its key", got.err)
 	case <-timeout:
-		return errors.New("Encrypt did not ask for a slot")
+		return errors.New("Encrypt did not ask for a key")
 	}
 }
 
@@ -440,20 +395,6 @@ func (p *joinedProc) finish(timeout <-chan time.Time) (mbtSealed, error) {
 	}
 }
 
-// settle ends the request in flight with what the allocator says.
-func (p *joinedProc) settle(g mbtGrant) error {
-	if p.ask == nil {
-		return errors.New("the model answers a request the UsageBudget did not make")
-	}
-	p.alloc.reply <- g
-	p.b.WaitIdle(p.ask.key)
-	p.ask = nil
-	if g.err != nil {
-		p.d.budget.Advance(2 * managed.BackoffLimit)
-	}
-	return nil
-}
-
 // step makes the processes take the step that led the model from pre to
 // post.
 func (d *joinedDriver) step(pre, post joinedModel) error {
@@ -461,9 +402,9 @@ func (d *joinedDriver) step(pre, post joinedModel) error {
 	id := post.pick("p")
 	p := d.procs[id]
 	switch post.action {
-	case "init", "administer", "record":
-		// Nothing happens in a process: the store and the allocator answer
-		// from the model when they are asked.
+	case "init", "administer":
+		// Nothing happens in a process: the store answers from the model
+		// when it is asked.
 	case "tick":
 		d.clock.Advance(mbtUnit)
 	case "start":
@@ -494,7 +435,7 @@ func (d *joinedDriver) step(pre, post joinedModel) error {
 			return fmt.Errorf("Refresh returned %v after a failed Load", err)
 		}
 	case "begin":
-		ctx, cancel := context.WithCancel(context.Background())
+		ctx, cancel := context.WithCancel(context.WithValue(context.Background(), joinedWriter{}, true))
 		done := make(chan mbtSealed, 1)
 		p.cancel, p.sealing, p.set = cancel, done, post.num("wset", id)
 		scope := joinedScope(p.set)
@@ -505,23 +446,14 @@ func (d *joinedDriver) step(pre, post joinedModel) error {
 		if err := p.held(post, id, timeout); err != nil {
 			return err
 		}
-	case "take":
+	case "resolve":
 		p.release <- nil
-		select {
-		case err := <-p.took:
-			if err != nil {
-				return fmt.Errorf("the UsageBudget answered %v where the model takes a slot", err)
-			}
-		case <-timeout:
-			return errors.New("the UsageBudget did not answer")
-		}
 		p.phase = "ready"
-		d.taken[post.num("slotKey", id)]++
 	case "startOver":
-		// The Engine notices that its state was replaced when Consume
-		// returns: without a slot, or with the one that is then spent.
-		if p.phase == "wantSlot" {
-			p.release <- errors.New("no slot yet")
+		// The Engine notices that its state was replaced when Resolve
+		// returns: without a key, or with one it may not use any more.
+		if p.phase == "wantKey" {
+			p.release <- errors.New("no key yet")
 		} else {
 			p.proceed <- struct{}{}
 		}
@@ -529,7 +461,7 @@ func (d *joinedDriver) step(pre, post joinedModel) error {
 			return err
 		}
 	case "giveUp":
-		// A writer that holds its slot is refused by the Engine itself
+		// A writer that holds its key is refused by the Engine itself
 		// where the state may not be used. Where the model's writer could
 		// start over and gives up instead, the caller's context ends.
 		refused := p.phase == "ready" && !pre.usable(id, p.set)
@@ -565,32 +497,6 @@ func (d *joinedDriver) step(pre, post joinedModel) error {
 		if pt, err := p.e.Decrypt(context.Background(), joinedScope(s), got.ciphertext); err != nil || !bytes.Equal(pt, []byte("value")) {
 			return fmt.Errorf("the sealed value does not open: %v", err)
 		}
-	case "send":
-		key := joinedKey(post.num("requestKey", id))
-		if err := p.b.Start(reseal.UsageRequest{KeyID: key, MaxEncryptions: joinedLimit}); err != nil {
-			return fmt.Errorf("no request could start: %v", err)
-		}
-		select {
-		case ask := <-p.alloc.asked:
-			if ask.key != key || ask.limit != joinedLimit || ask.size != joinedBlock {
-				return fmt.Errorf("the request asks %+v, the model's for a block of %s", ask, key)
-			}
-			p.ask = &ask
-		case <-timeout:
-			return errors.New("no request reached the allocator")
-		}
-	case "refuse":
-		if err := p.settle(mbtGrant{err: errors.New("refused")}); err != nil {
-			return err
-		}
-	case "lose":
-		if err := p.settle(mbtGrant{err: errors.New("the answer was lost")}); err != nil {
-			return err
-		}
-	case "deliver":
-		if err := p.settle(mbtGrant{slots: uint64(pre.num("grant", id))}); err != nil {
-			return err
-		}
 	case "crash":
 		p.end()
 		p.boot()
@@ -613,22 +519,14 @@ func (d *joinedDriver) compare(m joinedModel) error {
 				return fmt.Errorf("process %d, key set %d: the Engine holds %+v, the model %+v", id, s, got, want)
 			}
 		}
-		for key := int64(1); key <= 2; key++ {
-			if got, want := p.b.Remaining(joinedKey(key)), m.num("remaining", id, key); got != uint64(want) {
-				return fmt.Errorf("process %d: %d slots of the real key %d in memory, the model has %d", id, got, key, want)
-			}
-		}
 		if got, want := p.phase, m.text("writer", id); got != want {
 			return fmt.Errorf("process %d: the writer is %q, the model's %q", id, got, want)
 		}
 		if (p.refreshing != nil) != m.flag("refreshing", id) {
 			return fmt.Errorf("process %d: refresh in flight: %v, the model: %v", id, p.refreshing != nil, m.flag("refreshing", id))
 		}
-		if (p.ask != nil) != (m.text("request", id) != "none") {
-			return fmt.Errorf("process %d: request in flight: %v, the model's is %q", id, p.ask != nil, m.text("request", id))
-		}
 		// Where the model's process may not begin to write, Encrypt
-		// refuses before it asks for a slot.
+		// refuses before it asks for a key.
 		if p.phase != "idle" {
 			continue
 		}
@@ -636,7 +534,7 @@ func (d *joinedDriver) compare(m joinedModel) error {
 			if m.usable(id, s) {
 				continue
 			}
-			ctx, cancel := context.WithCancel(context.Background())
+			ctx, cancel := context.WithCancel(context.WithValue(context.Background(), joinedWriter{}, true))
 			done := make(chan error, 1)
 			go func() {
 				_, err := p.e.Encrypt(ctx, joinedScope(s), []byte("probe"))
@@ -655,11 +553,6 @@ func (d *joinedDriver) compare(m joinedModel) error {
 			}
 		}
 	}
-	for key := int64(1); key <= 2; key++ {
-		if got, want := d.taken[key], m.num("taken", key); got != want {
-			return fmt.Errorf("%d slots of the real key %d taken, the model has %d", got, key, want)
-		}
-	}
 	return nil
 }
 
@@ -667,7 +560,7 @@ func TestEnginesFollowTheJoinedModel(t *testing.T) {
 	for _, model := range []string{"joined", "joined2"} {
 		traces := loadTraces(t, model)
 		actions := map[string]int{}
-		secondKey, secondSet, startOverWithSlot, partial := 0, 0, 0, 0
+		secondKey, secondSet, startOverWithKey, partial := 0, 0, 0, 0
 		for i, trace := range traces {
 			var d *joinedDriver
 			var pre joinedModel
@@ -690,7 +583,7 @@ func TestEnginesFollowTheJoinedModel(t *testing.T) {
 					}
 				case "startOver":
 					if pre.text("writer", post.pick("p")) == "ready" {
-						startOverWithSlot++
+						startOverWithKey++
 					}
 				case "answer":
 					read, _ := post.picks["read"].(map[string]any)
@@ -708,11 +601,11 @@ func TestEnginesFollowTheJoinedModel(t *testing.T) {
 			}
 			d.stop()
 		}
-		t.Logf("%s: %d traces, steps by action: %v, seals with the second real key: %d, in the second key set: %d, start-overs with a slot: %d, answers without a key set: %d",
-			model, len(traces), actions, secondKey, secondSet, startOverWithSlot, partial)
+		t.Logf("%s: %d traces, steps by action: %v, seals with the second real key: %d, in the second key set: %d, start-overs with a key: %d, answers without a key set: %d",
+			model, len(traces), actions, secondKey, secondSet, startOverWithKey, partial)
 		// The traces must exercise every action: a test that replays
 		// nothing of them shows nothing.
-		for _, action := range []string{"tick", "administer", "start", "answer", "fails", "begin", "take", "startOver", "giveUp", "seal", "send", "record", "refuse", "deliver", "lose", "crash"} {
+		for _, action := range []string{"tick", "administer", "start", "answer", "fails", "begin", "resolve", "startOver", "giveUp", "seal", "crash"} {
 			if actions[action] == 0 {
 				t.Errorf("%s: no trace takes the action %s", model, action)
 			}

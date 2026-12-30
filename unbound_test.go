@@ -59,7 +59,7 @@ func TestUnboundScopes(t *testing.T) {
 		t.Helper()
 		e, err := reseal.NewStatic(reseal.StaticConfig{
 			Metadata: []reseal.KeyMetadata{rw("pii", "k1", 1)}, Keys: keysOf(map[string]byte{"k1": 1}),
-			Consume: budgetOf(map[string]int{"k1": 100}).Consume, Unbound: policy,
+			Unbound: policy,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -120,20 +120,23 @@ func TestUnboundScopes(t *testing.T) {
 			}
 		}
 	}
-	// A refused Encrypt takes no usage slot.
-	slots := budgetOf(map[string]int{"k1": 1})
-	e, err := reseal.NewStatic(reseal.StaticConfig{Metadata: []reseal.KeyMetadata{rw("pii", "k1", 1)}, Keys: keysOf(map[string]byte{"k1": 1}), Consume: slots.Consume})
+	// A refused Encrypt resolves no key.
+	keys := keysOf(map[string]byte{"k1": 1})
+	e, err := reseal.NewStatic(reseal.StaticConfig{Metadata: []reseal.KeyMetadata{rw("pii", "k1", 1)}, Keys: keys})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := e.Encrypt(ctx, purpose, []byte("v")); !errors.Is(err, reseal.ErrInvalidScope) {
 		t.Fatal(err)
 	}
+	if keys.TotalCalls() != 0 {
+		t.Fatal("the refused call reached the key provider")
+	}
 	if _, err := e.Encrypt(ctx, record, []byte("v")); err != nil {
-		t.Fatalf("the refused call took the slot: %v", err)
+		t.Fatal(err)
 	}
 	for _, policy := range []reseal.UnboundScopes{-1, 3} {
-		if _, err := reseal.NewStatic(reseal.StaticConfig{Metadata: []reseal.KeyMetadata{rw("pii", "k1", 1)}, Keys: keysOf(map[string]byte{"k1": 1}), Consume: slots.Consume, Unbound: policy}); !errors.Is(err, reseal.ErrInvalidConfig) {
+		if _, err := reseal.NewStatic(reseal.StaticConfig{Metadata: []reseal.KeyMetadata{rw("pii", "k1", 1)}, Keys: keysOf(map[string]byte{"k1": 1}), Unbound: policy}); !errors.Is(err, reseal.ErrInvalidConfig) {
 			t.Errorf("policy %d: %v", policy, err)
 		}
 	}

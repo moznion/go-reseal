@@ -199,7 +199,7 @@ func TestRotationTimesAreInstants(t *testing.T) {
 
 func TestRotationGeneration(t *testing.T) {
 	meta, err := policy.Generation("pii", "k7", 7, activated)
-	want := reseal.KeyMetadata{KeyName: "pii", KeyID: "k7", Version: 7, CanEncrypt: true, CanDecrypt: true, ExpiresAt: activated.Add(90 * day), MaxEncryptions: 1_000_000_000}
+	want := reseal.KeyMetadata{KeyName: "pii", KeyID: "k7", Version: 7, CanEncrypt: true, CanDecrypt: true, ExpiresAt: activated.Add(90 * day)}
 	if err != nil || meta != want {
 		t.Fatalf("%+v, %v", meta, err)
 	}
@@ -207,7 +207,6 @@ func TestRotationGeneration(t *testing.T) {
 	if _, err := reseal.NewStatic(reseal.StaticConfig{
 		Unbound:  reseal.AllowUnbound,
 		Metadata: []reseal.KeyMetadata{meta}, Keys: engineKeys,
-		Consume: newCounter(nil).Consume,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -349,67 +348,37 @@ func TestRotationIsMonotonic(t *testing.T) {
 	}
 }
 
-// RotationStop means two different things for a writer. Once every slot was
-// handed out the allocator grants no more, but the writer spends the block
-// it holds. From the deadline on the Engine refuses although slots are left.
+// From the deadline on, when the policy judges RotationStop, the Engine
+// refuses to encrypt and still decrypts.
 func TestRotationStopAndTheEngine(t *testing.T) {
-	build := func(limit uint64) (*managed.Engine, *fakeAllocator, *fakeClock, managed.RotationPolicy) {
-		p := managed.RotationPolicy{MaxAge: 90 * day, MaxEncryptions: limit, PrepareWithin: 7 * day, TargetGenerations: 3}
-		current, err := p.Generation("pii", "k1", 1, activated)
-		if err != nil {
-			t.Fatal(err)
-		}
-		a := newAllocator(map[string]uint64{"k1": limit})
-		b, clock := newBudget(t, a, 10, 0)
-		e, err := managed.NewEngineWithClock(ctx, managed.EngineConfig{
-			NoMinRevisions: true, Unbound: reseal.AllowUnbound,
-			Store: newStore(state("pii", 1, current)), Keys: engineKeys, Consume: b.Consume, KeyNames: []string{"pii"},
-			LeaseDuration: lease, LoadTimeout: loadTimeout,
-		}, clock.Now)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return e, a, clock, p
+	current, err := policy.Generation("pii", "k1", 1, activated)
+	if err != nil {
+		t.Fatal(err)
 	}
-
-	// Limit 10, block 10: the first encryption hands out every slot.
-	e, a, clock, p := build(10)
-	mustEncrypt(t, e, email, "1")
-	d := evaluate(t, p, managed.RotationState{ActivatedAt: activated, Now: clock.Now(), Allocated: a.Allocated("k1"), Generations: 1})
-	if d.Action != managed.RotationStop || !reflect.DeepEqual(d.Reasons, []managed.RotationReason{managed.RotationUsageReached}) || d.RemainingSlots != 0 || d.ExhaustedIn != 0 {
-		t.Fatalf("%+v", d)
+	clock := newClock()
+	e, err := managed.NewEngineWithClock(ctx, managed.EngineConfig{
+		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
+		Store: newStore(state("pii", 1, current)), Keys: engineKeys, KeyNames: []string{"pii"},
+		LeaseDuration: lease, LoadTimeout: loadTimeout,
+	}, clock.Now)
+	if err != nil {
+		t.Fatal(err)
 	}
-	for i := 2; i <= 10; i++ {
-		mustEncrypt(t, e, email, "reserved")
-	}
-	if _, err := e.Encrypt(ctx, email, []byte("11")); !errors.Is(err, reseal.ErrUsageDenied) {
-		t.Fatalf("encryption 11: %v", err)
-	}
-	if a.Allocated("k1") != 10 {
-		t.Fatalf("allocated %d", a.Allocated("k1"))
-	}
-
-	// Limit 100: at the deadline nine reserved slots are left and unusable.
-	e, a, clock, p = build(100)
 	ct := mustEncrypt(t, e, email, "before")
 	clock.Advance(activated.Add(90 * day).Sub(clock.Now()))
 	refresh(t, e)
-	d = evaluate(t, p, managed.RotationState{ActivatedAt: activated, Now: clock.Now(), Allocated: a.Allocated("k1"), Generations: 1})
-	if d.Action != managed.RotationStop || !reflect.DeepEqual(d.Reasons, []managed.RotationReason{managed.RotationAgeReached}) || d.RemainingSlots != 90 {
+	d := evaluate(t, policy, managed.RotationState{ActivatedAt: activated, Now: clock.Now(), Generations: 1})
+	if d.Action != managed.RotationStop || !reflect.DeepEqual(d.Reasons, []managed.RotationReason{managed.RotationAgeReached}) {
 		t.Fatalf("%+v", d)
 	}
 	if _, err := e.Encrypt(ctx, email, []byte("after")); !errors.Is(err, reseal.ErrEncryptionExpired) {
 		t.Fatalf("after the deadline: %v", err)
 	}
 	mustDecrypt(t, e, email, ct, "before")
-	if a.Allocated("k1") != 10 {
-		t.Fatalf("allocated %d", a.Allocated("k1"))
-	}
 }
 
 // A policy may declare no limit. Then only the deadline is
-// judged, whatever the records of the usage say, and its generation is a
-// row that needs no Consume.
+// judged, whatever the records of the usage say.
 func TestRotationWithoutALimit(t *testing.T) {
 	p := managed.RotationPolicy{MaxAge: 90 * day, PrepareWithin: 7 * day, TargetGenerations: 3}
 	if err := p.Validate(); err != nil {
@@ -465,8 +434,5 @@ func TestRotationWithoutALimit(t *testing.T) {
 	}
 	if _, err := p.Evaluate(managed.RotationState{ActivatedAt: activated, Now: activated, Allocated: 101, Generations: 1}); !errors.Is(err, managed.ErrInvalidState) {
 		t.Fatalf("over the limit: %v", err)
-	}
-	if meta, err := p.Generation("pii", "x7", 7, activated); err != nil || meta.MaxEncryptions != 100 {
-		t.Fatalf("%+v, %v", meta, err)
 	}
 }

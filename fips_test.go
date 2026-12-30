@@ -31,7 +31,6 @@ func TestFIPSOnlyModeIsAnError(t *testing.T) {
 		Unbound:  reseal.AllowUnbound,
 		Metadata: []reseal.KeyMetadata{row},
 		Keys:     keysOf(map[string]byte{"k": 1}),
-		Consume:  func(context.Context, reseal.UsageRequest) error { return nil },
 	})
 	noErr(t, err)
 	out, err := e.Encrypt(ctx, emailScope, []byte("alice"))

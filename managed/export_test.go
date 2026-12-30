@@ -3,35 +3,9 @@ package managed
 import (
 	"context"
 	"time"
-
-	"github.com/moznion/go-reseal"
 )
 
 // Test-only access to unexported pieces. Not part of the public API.
-
-const BackoffLimit = backoffLimit
-
-// NewUsageBudgetWithClock builds a UsageBudget that reads time from now.
-func NewUsageBudgetWithClock(cfg UsageBudgetConfig, now func() time.Time) (*UsageBudget, error) {
-	return newUsageBudget(cfg, now)
-}
-
-// WaitIdle returns once no request for keyID is in flight.
-func (u *UsageBudget) WaitIdle(keyID string) {
-	b := u.lookup(keyID)
-	if b == nil {
-		return
-	}
-	for {
-		b.mu.Lock()
-		inflight := b.inflight
-		b.mu.Unlock()
-		if inflight == nil {
-			return
-		}
-		<-inflight
-	}
-}
 
 // NewEngineWithClock builds an Engine that reads time from now.
 func NewEngineWithClock(ctx context.Context, cfg EngineConfig, now func() time.Time) (*Engine, error) {
@@ -74,46 +48,4 @@ func (e *Engine) Local(keyName string) LocalState {
 		st.Applied = set.state.revision
 	}
 	return st
-}
-
-// Prefetch starts a background request for the next block of req.KeyID when
-// its slots are low, as a Consume that has taken a slot does.
-func (u *UsageBudget) Prefetch(req reseal.UsageRequest) error {
-	b, err := u.budget(req.KeyID)
-	if err != nil {
-		return err
-	}
-	_, err = b.refill(min(u.cfg.BlockSize, req.MaxEncryptions), req.MaxEncryptions, true)
-	return err
-}
-
-// Start starts a request for a block of req.KeyID, as a Consume that finds
-// no slot in memory does, without waiting for it.
-func (u *UsageBudget) Start(req reseal.UsageRequest) error {
-	b, err := u.budget(req.KeyID)
-	if err != nil {
-		return err
-	}
-	_, err = b.refill(min(u.cfg.BlockSize, req.MaxEncryptions), req.MaxEncryptions, false)
-	return err
-}
-
-// InFlight reports whether a request for keyID is in flight.
-func (u *UsageBudget) InFlight(keyID string) bool {
-	b := u.lookup(keyID)
-	if b == nil {
-		return false
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.inflight != nil
-}
-
-// Bound returns the limit keyID is bound to, or 0 before its first grant.
-func (u *UsageBudget) Bound(keyID string) uint64 {
-	b := u.lookup(keyID)
-	if b == nil {
-		return 0
-	}
-	return b.limit.Load()
 }

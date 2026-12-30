@@ -76,17 +76,17 @@ func newNotifiedEngineWithInterval(t testing.TB, store *fakeStore, n managed.Key
 	t.Helper()
 	clock := newClock()
 	timer := newTimer()
-	slots := newCounter(map[string]int{"k1": 1000, "k2": 1000})
+	keys := watch(engineKeys)
 	e, err := managed.NewEngineWithTimer(ctx, managed.EngineConfig{
 		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
-		Store: store, Keys: engineKeys, Consume: slots.Consume, KeyNames: []string{"pii"},
+		Store: store, Keys: keys, KeyNames: []string{"pii"},
 		LeaseDuration: lease, LoadTimeout: loadTimeout, PollInterval: interval, Notifier: n,
 	}, clock.Now, timer.wait)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = e.Close() })
-	return fixture{e: e, store: store, clock: clock, slots: slots}, timer
+	return fixture{e: e, store: store, clock: clock, keys: keys}, timer
 }
 
 func isNotifyDelay(d time.Duration) bool {
@@ -100,7 +100,7 @@ func TestNotifierNeedsPolling(t *testing.T) {
 	n := newNotifier()
 	e, err := managed.NewEngine(ctx, managed.EngineConfig{
 		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
-		Store: store, Keys: engineKeys, Consume: newCounter(nil).Consume, KeyNames: []string{"pii"},
+		Store: store, Keys: engineKeys, KeyNames: []string{"pii"},
 		LeaseDuration: lease, LoadTimeout: loadTimeout, Notifier: n,
 	})
 	if !errors.Is(err, managed.ErrInvalidConfig) || e != nil {
@@ -227,8 +227,8 @@ func TestNotificationGrantsNothing(t *testing.T) {
 	// The lease has run out although notifications kept arriving.
 	_, err := f.e.Encrypt(ctx, email, []byte("v"))
 	wantIs(t, err, managed.ErrLeaseExpired)
-	if f.slots.Used("k1") != 0 {
-		t.Fatal("a slot was consumed")
+	if f.keys.Calls("k1") != 0 {
+		t.Fatal("a key was resolved")
 	}
 }
 
@@ -344,7 +344,7 @@ func TestPollingContinuesWithoutNotifications(t *testing.T) {
 			}
 			e, err := managed.NewEngineWithTimer(ctx, managed.EngineConfig{
 				NoMinRevisions: true, Unbound: reseal.AllowUnbound,
-				Store: store, Keys: engineKeys, Consume: newCounter(map[string]int{"k1": 10}).Consume, KeyNames: []string{"pii"},
+				Store: store, Keys: engineKeys, KeyNames: []string{"pii"},
 				LeaseDuration: lease, LoadTimeout: loadTimeout, PollInterval: poll, Notifier: n,
 			}, clock.Now, wait)
 			if err != nil {
@@ -413,7 +413,7 @@ func TestListenIsCalledAgain(t *testing.T) {
 	}
 	e, err := managed.NewEngineWithTimer(ctx, managed.EngineConfig{
 		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
-		Store: store, Keys: engineKeys, Consume: newCounter(nil).Consume, KeyNames: []string{"pii"},
+		Store: store, Keys: engineKeys, KeyNames: []string{"pii"},
 		LeaseDuration: lease, LoadTimeout: loadTimeout, PollInterval: poll, Notifier: n,
 	}, clock.Now, wait)
 	if err != nil {
@@ -485,7 +485,7 @@ func TestFlappingListenBacksOff(t *testing.T) {
 	}
 	e, err := managed.NewEngineWithTimer(ctx, managed.EngineConfig{
 		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
-		Store: newStore(piiV1()), Keys: engineKeys, Consume: newCounter(nil).Consume, KeyNames: []string{"pii"},
+		Store: newStore(piiV1()), Keys: engineKeys, KeyNames: []string{"pii"},
 		LeaseDuration: lease, LoadTimeout: loadTimeout, PollInterval: poll, Notifier: n,
 	}, newClock().Now, wait)
 	if err != nil {
@@ -531,7 +531,7 @@ func TestListenBackoffIsCappedByThePollInterval(t *testing.T) {
 	}
 	e, err := managed.NewEngineWithTimer(ctx, managed.EngineConfig{
 		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
-		Store: newStore(piiV1()), Keys: engineKeys, Consume: newCounter(nil).Consume, KeyNames: []string{"pii"},
+		Store: newStore(piiV1()), Keys: engineKeys, KeyNames: []string{"pii"},
 		LeaseDuration: lease, LoadTimeout: 500 * time.Millisecond, PollInterval: shortPoll, Notifier: n,
 	}, newClock().Now, wait)
 	if err != nil {
@@ -605,7 +605,7 @@ func TestNotificationsConcurrently(t *testing.T) {
 	store := newStore(piiV1())
 	e, err := managed.NewEngine(ctx, managed.EngineConfig{
 		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
-		Store: store, Keys: engineKeys, Consume: newCounter(map[string]int{"k1": 100000, "k2": 100000}).Consume, KeyNames: []string{"pii"},
+		Store: store, Keys: engineKeys, KeyNames: []string{"pii"},
 		LeaseDuration: lease, LoadTimeout: loadTimeout, PollInterval: poll, Notifier: n,
 	})
 	if err != nil {
@@ -665,7 +665,7 @@ func TestListenIsNotCalledAfterClose(t *testing.T) {
 	}
 	e, err := managed.NewEngineWithTimer(ctx, managed.EngineConfig{
 		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
-		Store: newStore(piiV1()), Keys: engineKeys, Consume: newCounter(nil).Consume, KeyNames: []string{"pii"},
+		Store: newStore(piiV1()), Keys: engineKeys, KeyNames: []string{"pii"},
 		LeaseDuration: lease, LoadTimeout: loadTimeout, PollInterval: poll, Notifier: n,
 	}, newClock().Now, wait)
 	if err != nil {

@@ -126,8 +126,7 @@ jobs:
           go test -count=1 -race ./...
           go mod tidy
           git diff --exit-code -- go.mod go.sum
-      # The integration module runs the allocator and the key set store on
-      # PostgreSQL, alone and under a managed.Engine of this checkout.
+      # The integration module runs the stores on PostgreSQL, alone and under a managed.Engine of this checkout.
       - name: Tests against PostgreSQL and with the reseal module of this checkout
         working-directory: contrib/postgres/integration
         run: |
@@ -136,28 +135,6 @@ jobs:
           go test -count=1 -race ./...
           go mod tidy
           git diff --exit-code -- go.mod go.sum
-      # The target reads its input as a list of steps for two processes on
-      # one usage table of the service above, and checks every answer and
-      # the record.
-      - name: Allocator state fuzz (30s)
-        working-directory: contrib/postgres/integration
-        run: go test -run '^$' -fuzz '^FuzzAllocatorStates$' -fuzztime 30s .
-      # The last step that uses the server: it is killed without a shutdown
-      # while slots are allocated, and started again, three times. No slot
-      # that was handed out may be missing from the record afterwards.
-      - name: Kill the server while slots are allocated
-        working-directory: contrib/postgres/integration
-        env:
-          RESEAL_TEST_POSTGRES_CRASH: docker kill --signal=KILL ${{ job.services.postgres.id }}
-          RESEAL_TEST_POSTGRES_START: docker start ${{ job.services.postgres.id }}
-        run: go test -count=1 -run '^TestGrantsSurviveACrashOfTheServer$' -v .
-      - name: Upload any crashing inputs
-        if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: fuzz-crashers-postgres
-          path: contrib/postgres/integration/testdata/fuzz/
-          if-no-files-found: ignore
 
   mysql:
     name: contrib/mysql
@@ -205,8 +182,8 @@ jobs:
         run: |
           go mod tidy
           git diff --exit-code -- go.mod go.sum
-      # The integration module runs reseal Engines on the MySQL allocator of
-      # this checkout.
+      # The integration module runs a managed.Engine on the MySQL key set
+      # store of this checkout.
       - name: Integration with the reseal module of this checkout
         working-directory: contrib/mysql/integration
         run: |
@@ -216,26 +193,6 @@ jobs:
           go test -count=1 -race ./...
           go mod tidy
           git diff --exit-code -- go.mod go.sum
-      # The target reads its input as a list of steps for two processes on
-      # one usage table of the service above, and checks every answer and
-      # the record.
-      - name: Allocator state fuzz (30s)
-        run: go test -run '^$' -fuzz '^FuzzAllocatorStates$' -fuzztime 30s .
-      # The last step that uses the server: it is killed without a shutdown
-      # while slots are allocated, and started again, three times. No slot
-      # that was handed out may be missing from the record afterwards.
-      - name: Kill the server while slots are allocated
-        env:
-          RESEAL_TEST_MYSQL_CRASH: docker kill --signal=KILL ${{ job.services.mysql.id }}
-          RESEAL_TEST_MYSQL_START: docker start ${{ job.services.mysql.id }}
-        run: go test -count=1 -run '^TestGrantsSurviveACrashOfTheServer$' -v .
-      - name: Upload any crashing inputs
-        if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: fuzz-crashers-mysql
-          path: contrib/mysql/testdata/fuzz/
-          if-no-files-found: ignore
 
   sqlite:
     name: contrib/sqlite
@@ -267,8 +224,8 @@ jobs:
         run: |
           go mod tidy
           git diff --exit-code -- go.mod
-      # The integration module runs the allocator on a real SQLite, alone
-      # and under reseal Engines of this checkout.
+      # The integration module runs the stores on a real SQLite, alone and
+      # under a managed.Engine of this checkout.
       - name: Tests against SQLite and with the reseal module of this checkout
         working-directory: contrib/sqlite/integration
         run: |
@@ -276,20 +233,6 @@ jobs:
           go test -count=1 -race ./...
           go mod tidy
           git diff --exit-code -- go.mod go.sum
-      # The target reads its input as a list of steps for two processes on
-      # one usage file, and checks every answer and the record. Every
-      # grant is a commit to disk, so the runs are few compared to the
-      # other fuzz targets.
-      - name: Allocator state fuzz (30s)
-        working-directory: contrib/sqlite/integration
-        run: go test -run '^$' -fuzz '^FuzzAllocatorStates$' -fuzztime 30s .
-      - name: Upload any crashing inputs
-        if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: fuzz-crashers-sqlite
-          path: contrib/sqlite/integration/testdata/fuzz/
-          if-no-files-found: ignore
 
   awskms:
     name: contrib/awskms
@@ -357,8 +300,6 @@ jobs:
       # check after each what must hold in every state.
       - name: Engine state fuzz (30s)
         run: go test -run '^$' -fuzz '^FuzzEngineStates$' -fuzztime 30s ./managed
-      - name: Usage budget state fuzz (30s)
-        run: go test -run '^$' -fuzz '^FuzzBudgetStates$' -fuzztime 30s ./managed
       - name: KMS provider state fuzz (30s)
         working-directory: contrib/awskms
         run: go test -run '^$' -fuzz '^FuzzProviderStates$' -fuzztime 30s .
@@ -409,25 +350,14 @@ jobs:
       # preinstalled on the runner.
       - name: Verify
         run: $QUINT verify spec/seal.qnt --main=sealMVP --invariant=safety --max-steps=20
-      # The deliberately broken model must violate noLateSeal, and only that:
-      # its budget invariant still holds. The script fails when the checker
-      # finds no violation and when it stops for any other reason.
-      - name: The model without the re-check keeps the budget invariant
-        run: $QUINT run spec/seal.qnt --main=sealWithoutRecheck --invariant=budgetHolds --max-steps=40 --max-samples=20000
-      - name: The model without the re-check seals after the deadline
+      # The model without the re-check must violate noLateSeal. neverSeals is
+      # no property of the system; its violation shows that the model seals.
+      # The script fails when the checker finds no violation and when it
+      # stops for any other reason.
+      - name: The model seals, and after the deadline without the re-check
         run: |
-          spec/expect-violation.sh sealWithoutRecheck noLateSeal 'lateSeals: [1-9]'
-      # A real key without a limit: no Consume and no slot.
-      # sealsWithinAllotment is no property of the system; its violation
-      # shows that the model seals more values than the allotment holds.
-      - name: Simulate the model without a limit
-        run: $QUINT run spec/seal.qnt --main=sealUnlimited --invariant=safety --max-steps=40 --max-samples=20000
-      - name: Verify the model without a limit
-        run: $QUINT verify spec/seal.qnt --main=sealUnlimited --invariant=safety --max-steps=20
-      - name: The model without a limit seals without slots, and late without the re-check
-        run: |
-          spec/expect-violation.sh sealUnlimited sealsWithinAllotment 'seals: [3-9]'
-          spec/expect-violation.sh sealUnlimitedWithoutRecheck noLateSeal 'lateSeals: [1-9]'
+          spec/expect-violation.sh sealMVP neverSeals '_?seals(:| =) 1'
+          spec/expect-violation.sh sealWithoutRecheck noLateSeal 'lateSeals(:| =) 1'
       # spec/keyperiod.qnt models the time for which a key of a
       # reseal.RevocableKeyProvider is used. TLC explores every reachable
       # state. noSealAfterWithdrawal is no property of the system; its
@@ -445,21 +375,6 @@ jobs:
         run: |
           spec/expect-violation.sh keyperiodMVP noSealAfterWithdrawal '_seals = 1'
           spec/expect-violation.sh keyperiodWithoutRecheck noSealAfterThePeriod '_lateSeals = 1'
-      # spec/budget.qnt models managed.UsageBudget and its allocator.
-      - name: Typecheck the budget model
-        run: $QUINT typecheck spec/budget.qnt
-      - name: Simulate the budget model
-        run: $QUINT run spec/budget.qnt --main=budgetMVP --invariant=safety --max-steps=40 --max-samples=20000
-      - name: Verify the budget model
-        run: $QUINT verify spec/budget.qnt --main=budgetMVP --invariant=safety --max-steps=15
-      - name: The budget model with duplicate answers keeps the limit
-        run: $QUINT run spec/budget.qnt --main=budgetWithDuplicate --invariant=withinLimit --max-steps=40 --max-samples=20000
-      - name: The budget model with duplicate answers exceeds the record
-        env:
-          SPEC: spec/budget.qnt
-          MAX_STEPS: "15"
-        run: |
-          spec/expect-violation.sh budgetWithDuplicate withinRecord 'remaining: [1-9]'
       # spec/lease.qnt models the managed Engine: refresh, lease and writer.
       - name: Typecheck the lease model
         run: $QUINT typecheck spec/lease.qnt
@@ -477,8 +392,7 @@ jobs:
           spec/expect-violation.sh leaseAppliesOlder revisionNeverGoesBack 'wentBack: true'
           spec/expect-violation.sh leaseForgetsRefusal contradictionsStop 'sealedInConflict: true'
       # Model-based tests: the Engine replays runs of the lease model and
-      # the UsageBudget runs of the budget model, and each must hold the
-      # model's state after every step. The repository carries a fixed set
+      # must hold the model's state after every step. The repository carries a fixed set
       # of traces for go test; these are new ones on every run.
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -486,26 +400,19 @@ jobs:
       - name: Write traces of the models
         run: |
           spec/mbt-traces.sh lease "$RUNNER_TEMP/mbt" 2000
-          spec/mbt-traces.sh budget "$RUNNER_TEMP/mbt" 2000
           spec/mbt-traces.sh joined "$RUNNER_TEMP/mbt" 500
           spec/mbt-traces.sh joined2 "$RUNNER_TEMP/mbt" 500
       - name: The code follows the traces of the models
         env:
           RESEAL_MBT_DIR: ${{ runner.temp }}/mbt
         run: go test -race -count=1 -run 'FollowsThe.*Model' -v ./managed/
-      # Engines with their UsageBudgets, two processes, against the joined
-      # model with one and with two key sets. Without the race detector:
+      # Two Engines, as in two processes, against the joined model with one
+      # and with two key sets. Without the race detector:
       # the traces are large, and go test -race replays the packed ones.
       - name: The code follows the traces of the joined model
         env:
           RESEAL_MBT_DIR: ${{ runner.temp }}/mbt
         run: go test -count=1 -run 'FollowTheJoinedModel' -v ./managed/
-      - name: The budget model without limit binding lets another limit spend slots
-        env:
-          SPEC: spec/budget.qnt
-          MAX_STEPS: "15"
-        run: |
-          spec/expect-violation.sh budgetWithoutBinding limitsAgree 'misuse: true'
 
   model-joined:
     name: Quint model (joined)
@@ -530,8 +437,8 @@ jobs:
       # The steps below and spec/expect-violation.sh run Quint as $QUINT.
       - name: Set the Quint command
         run: echo "QUINT=npx --yes @informalsystems/quint@${QUINT_VERSION}" >> "$GITHUB_ENV"
-      # spec/managed.qnt joins the Engine and the UsageBudget for two
-      # processes and two real keys. TLC explores every reachable state of
+      # spec/managed.qnt models the Engines of two processes with two real
+      # keys. TLC explores every reachable state of
       # the small size; the simulation covers a larger one.
       - name: Typecheck the joined model
         run: $QUINT typecheck spec/managed.qnt
@@ -545,25 +452,8 @@ jobs:
           BACKEND: tlc
         run: |
           spec/expect-violation.sh managedWithoutRecheck sealsUseTheAppliedState 'sealed(Stale|Revoked|Late) = TRUE'
-          spec/expect-violation.sh managedKeepsSlot sealsHaveSlots 'sealedWithOtherSlot = TRUE'
+          spec/expect-violation.sh managedKeepsKey sealsUseTheKeyOfTheState 'sealedWithOtherKey = TRUE'
           spec/expect-violation.sh managedLeaseFromAnswer sealsUseTheAppliedState 'sealedLate = TRUE'
-      # The same model with a real key without a limit beside
-      # one with slots. neverSealsWithTheSecondKey is no property of the
-      # system; its violation shows that the model seals with the real key
-      # without a limit.
-      - name: Simulate the joined model with a real key without a limit
-        run: $QUINT run spec/managed.qnt --main=managedMixedLarge --invariant=safety --max-steps=40 --max-samples=200000
-      - name: Verify the joined model with a real key without a limit
-        run: $QUINT verify spec/managed.qnt --main=managedMixed --invariant=safety --backend=tlc
-      - name: The joined model with a real key without a limit reaches its seals and its broken variants violate their properties
-        env:
-          SPEC: spec/managed.qnt
-          BACKEND: tlc
-        run: |
-          spec/expect-violation.sh managedMixed neverSealsWithTheSecondKey 'sealedSecond = TRUE'
-          spec/expect-violation.sh managedMixedWithoutRecheck sealsUseTheAppliedState 'sealed(Stale|Revoked|Late) = TRUE'
-          spec/expect-violation.sh managedMixedKeepsSlot sealsHaveSlots 'sealedWithOtherSlot = TRUE'
-          spec/expect-violation.sh managedLostUpdate withinRecord 'managed_allocated = '
           spec/expect-violation.sh managedMVP neverSealsWithTheSecondKey 'sealedSecond = TRUE'
 
   model-joined-extended:
@@ -591,8 +481,8 @@ jobs:
         run: echo "QUINT=npx --yes @informalsystems/quint@${QUINT_VERSION}" >> "$GITHUB_ENV"
       # The same model with what the environment may do beyond that, one
       # assumption at a time: two key sets that share the real keys, real
-      # keys with a period that can be withdrawn, a wall clock that is set
-      # back, and a record of the allocator that is set back. TLC explores
+      # keys with a period that can be withdrawn, and a wall clock that is
+      # set back. TLC explores
       # every reachable state of each; the simulations cover larger sizes
       # and all of it at once.
       - name: Verify the joined model with two key sets
@@ -601,27 +491,17 @@ jobs:
         run: $QUINT verify spec/managed.qnt --main=managedKeyPeriod --invariant=safety --backend=tlc
       - name: Verify the joined model with a wall clock that is set back
         run: $QUINT verify spec/managed.qnt --main=managedClock --invariant=safety --backend=tlc
-      - name: Verify the joined model with a record that is set back
-        run: $QUINT verify spec/managed.qnt --main=managedRestore --invariant=safety --backend=tlc
       - name: Simulate the joined model with two key sets and two processes
         run: $QUINT run spec/managed.qnt --main=managedTwoSetsLarge --invariant=safety --max-steps=40 --max-samples=200000
       - name: Simulate the joined model with everything at once
         run: $QUINT run spec/managed.qnt --main=managedEverything --invariant=safety --max-steps=40 --max-samples=200000
-      # neverSealsInTheSecondSet and neverFindsTheRecordSetBack are no
-      # properties of the system. The three variants of the record that is
-      # set back show what the watermark is for and what it does not cover:
-      # a process that starts again, and the slots of another process.
+      # neverSealsInTheSecondSet is no property of the system; its violation
+      # shows that the model seals in the second key set.
       - name: The extended joined model reaches its cases, and its variants violate their properties
         env:
           SPEC: spec/managed.qnt
           BACKEND: tlc
         run: |
           spec/expect-violation.sh managedTwoSets neverSealsInTheSecondSet 'sealedSecondSet = TRUE'
-          spec/expect-violation.sh managedRestore neverFindsTheRecordSetBack 'managed_back = '
           spec/expect-violation.sh managedKeyPeriodWithoutCheck keysWithinPeriod 'sealedWithdrawn = TRUE'
           spec/expect-violation.sh managedWallClockOnly sealsUseTheAppliedState 'sealedLate = TRUE'
-          spec/expect-violation.sh managedRestoreWithoutWatermark usedWithinLimit 'managed_taken = '
-          spec/expect-violation.sh managedRestoreWithRestart usedWithinLimit 'managed_taken = '
-          spec/expect-violation.sh managedRestoreTwoProcesses usedWithinLimit 'managed_taken = '
-      - name: The variant with two processes and a record that is set back keeps its other properties
-        run: $QUINT run spec/managed.qnt --main=managedRestoreTwoProcesses --invariant='withinLimit and sealsHaveSlots and sealsUseTheAppliedState and noGrantAfterBack' --max-steps=40 --max-samples=50000

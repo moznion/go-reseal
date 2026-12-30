@@ -45,7 +45,6 @@ jobs:
           - { target: FuzzDecoder, dir: . }
           - { target: FuzzRoundTrip, dir: . }
           - { target: FuzzEngineStates, dir: managed }
-          - { target: FuzzBudgetStates, dir: managed }
           - { target: FuzzProviderStates, dir: contrib/awskms }
     env:
       TARGET: ${{ matrix.target }}

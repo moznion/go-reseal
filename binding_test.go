@@ -65,7 +65,7 @@ func TestBoundToIsInjective(t *testing.T) {
 // A value that is bound to a record opens for that record alone.
 func TestBoundValueDoesNotMoveToAnotherRecord(t *testing.T) {
 	ctx := context.Background()
-	e := mustEngine(t, newClock(), keysOf(map[string]byte{"k1": 1}), budgetOf(map[string]int{"k1": 10}), rw("pii", "k1", 1))
+	e := mustEngine(t, newClock(), keysOf(map[string]byte{"k1": 1}), rw("pii", "k1", 1))
 	purpose := reseal.Scope{ID: "account.email.v1", KeyName: "pii"}
 	alice, err := purpose.BoundTo("tenant-1", "alice")
 	noErr(t, err)

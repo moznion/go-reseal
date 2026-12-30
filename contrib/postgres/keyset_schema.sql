@@ -34,17 +34,13 @@ CREATE TABLE encryption_key_sets (
 CREATE TABLE encryption_key_versions (
     key_name text NOT NULL REFERENCES encryption_key_sets (key_name),
     version bigint NOT NULL CHECK (version BETWEEN 1 AND 4294967295),
-    -- The real key. Use the key_id of encryption_key_usage.
+    -- The ID of the real key, as the writers' KeyProvider knows it.
     key_id text NOT NULL CHECK (key_id <> ''),
     can_encrypt boolean NOT NULL DEFAULT false,
     can_decrypt boolean NOT NULL DEFAULT true,
     -- From this instant on the generation is not used for encryption. Not
     -- infinity: a deadline is an instant.
     expires_at timestamptz CHECK (isfinite(expires_at)),
-    -- The limit of the real key, equal to max_encryptions of its row in
-    -- encryption_key_usage. NULL: no limit; its
-    -- encryptions take no usage slot.
-    max_encryptions bigint CHECK (max_encryptions BETWEEN 1 AND 4294967296),
     PRIMARY KEY (key_name, version),
     UNIQUE (key_name, key_id),
     CHECK (NOT can_encrypt OR (can_decrypt AND expires_at IS NOT NULL))

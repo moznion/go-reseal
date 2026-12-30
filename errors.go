@@ -8,8 +8,8 @@ import (
 
 // Error classes. Every error returned by this package matches exactly one of
 // these sentinels, [context.Canceled] or [context.DeadlineExceeded] with
-// [errors.Is]. Errors returned by a [KeyProvider] or by StaticConfig.Consume
-// are never wrapped or quoted, because they may carry secrets.
+// [errors.Is]. Errors returned by a [KeyProvider] are never wrapped or
+// quoted, because they may carry secrets.
 var (
 	// ErrInvalidConfig reports a StaticConfig rejected by NewStatic.
 	ErrInvalidConfig = errors.New("reseal: invalid configuration")
@@ -33,8 +33,6 @@ var (
 	// ErrAuthenticationFailed reports a ciphertext that does not authenticate
 	// under the given Scope and the key of the generation it names.
 	ErrAuthenticationFailed = errors.New("reseal: authentication failed")
-	// ErrUsageDenied reports that StaticConfig.Consume refused a usage slot.
-	ErrUsageDenied = errors.New("reseal: usage denied")
 )
 
 func errorf(class error, format string, args ...any) error {

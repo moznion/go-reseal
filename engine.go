@@ -11,8 +11,8 @@ import (
 // four operations without a Scope argument.
 //
 // It fails with ErrInvalidScope when the ID or KeyName is malformed or the
-// KeyName is not in the ledger. It neither resolves keys nor consumes usage
-// slots. The Cipher keeps scope by value and keeps using this Engine.
+// KeyName is not in the ledger. It resolves no keys. The Cipher keeps scope
+// by value and keeps using this Engine.
 func (e *Engine) For(scope Scope) (*Cipher, error) {
 	if _, err := e.lookup(scope, false); err != nil {
 		return nil, err
@@ -23,13 +23,12 @@ func (e *Engine) For(scope Scope) (*Cipher, error) {
 // Encrypt seals plaintext under scope with the current generation of its key
 // set and a fresh random nonce. The result is never empty.
 //
-// It consumes one usage slot of the real key immediately before sealing. The
-// slot is not given back when the deadline or ctx ends while Consume waits.
+// It checks the encryption deadline before it resolves the key and again
+// immediately before sealing, because the KeyProvider may wait.
 //
 // Errors: ErrInvalidScope, ErrInvalidLength (plaintext above 1 MiB),
 // ErrKeyUnavailable (read-only key set or KeyProvider failure),
-// ErrEncryptionExpired, ErrUsageDenied, context.Canceled and
-// context.DeadlineExceeded.
+// ErrEncryptionExpired, context.Canceled and context.DeadlineExceeded.
 func (e *Engine) Encrypt(ctx context.Context, scope Scope, plaintext []byte) ([]byte, error) {
 	set, err := e.lookup(scope, true)
 	if err != nil {
@@ -49,7 +48,7 @@ func (e *Engine) Encrypt(ctx context.Context, scope Scope, plaintext []byte) ([]
 // The generation in the unauthenticated header only selects the ledger row.
 // Decrypt uses the key of that row alone and never falls back to another key
 // or to treating the input as plaintext. It works after the encryption
-// deadline as long as the row allows decryption, and consumes no usage slot.
+// deadline as long as the row allows decryption.
 //
 // Errors: ErrInvalidScope, ErrInvalidLength, ErrInvalidFormat,
 // ErrKeyUnavailable (unknown generation, decryption not allowed or
@@ -70,8 +69,8 @@ func (e *Engine) Decrypt(ctx context.Context, scope Scope, ciphertext []byte) ([
 // than the current one of scope's key set.
 //
 // It is a candidate check on the unauthenticated header: it does not resolve
-// keys, authenticate or consume usage slots, and it ignores the encryption
-// deadline. A false result does not prove the value is genuine.
+// keys or authenticate, and it ignores the encryption deadline. A false
+// result does not prove the value is genuine.
 //
 // Errors: ErrInvalidScope, ErrInvalidLength, ErrInvalidFormat,
 // ErrKeyUnavailable (unknown generation, decryption not allowed or read-only
@@ -102,10 +101,9 @@ func (e *Engine) NeedsRotation(ctx context.Context, scope Scope, ciphertext []by
 // again with the current generation and a fresh nonce.
 //
 // The input is always authenticated first, also when it already names the
-// current generation, and a failed authentication consumes no usage slot.
-// Every successful call consumes one slot, so select candidates with
-// NeedsRotation first. A caller that planned a migration to a fixed
-// generation compares bytes [1:5] of the result with it before storing.
+// current generation. Select candidates with NeedsRotation first. A caller
+// that planned a migration to a fixed generation compares bytes [1:5] of
+// the result with it before storing.
 //
 // Errors: those of Decrypt and Encrypt.
 func (e *Engine) Reencrypt(ctx context.Context, scope Scope, ciphertext []byte) ([]byte, error) {
@@ -170,8 +168,8 @@ func (e *Engine) aead(ctx context.Context, meta KeyMetadata, sealing bool) (aead
 		return nil, nil, classified(err)
 	}
 	if sealing {
-		// One count of encryptions per real key ID is one count per
-		// key only while every ID has a key of its own.
+		// A real key ID seals with one key only, and a key under one
+		// real key ID only.
 		if err := e.identity.Check(meta.KeyID, &key); err != nil {
 			return nil, nil, classified(err)
 		}
@@ -219,20 +217,7 @@ func (e *Engine) sealOnce(ctx context.Context, scope Scope, set *keySet, plainte
 	if err != nil {
 		return nil, err
 	}
-	// Resolve may have waited: check again before spending a slot.
-	if err := e.writeAllowed(ctx, meta); err != nil {
-		return nil, err
-	}
-	// A generation without a limit takes no slot.
-	if meta.MaxEncryptions != 0 {
-		if err := e.consume(ctx, UsageRequest{KeyID: meta.KeyID, MaxEncryptions: meta.MaxEncryptions}); err != nil {
-			if cerr := contextError(ctx); cerr != nil {
-				return nil, cerr
-			}
-			return nil, errorf(ErrUsageDenied, "generation %d", meta.Version)
-		}
-	}
-	// Consume may have waited: the slot is spent, but sealing is refused.
+	// Resolve may have waited: check again immediately before the seal.
 	if err := e.writeAllowed(ctx, meta); err != nil {
 		return nil, err
 	}

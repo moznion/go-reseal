@@ -96,8 +96,7 @@ type RewrapConfig struct {
 // RewrapKey has KMS wrap the real key of a wrapped key under another KMS
 // key, or again under the same one, and returns the new wrapped key for the
 // administrator to store in place of the old one. The real key stays the
-// same and does not leave KMS, so values, generations and usage records
-// are not affected.
+// same and does not leave KMS, so values and generations are not affected.
 //
 // A Provider reads the new wrapped key when NewKMSKeyID is its KMSKeyID or
 // one of its PreviousKMSKeyIDs. Keep the old wrapped key until every

@@ -48,16 +48,12 @@ CREATE TABLE encryption_key_sets (
 CREATE TABLE encryption_key_versions (
     key_name TEXT NOT NULL COLLATE BINARY REFERENCES encryption_key_sets (key_name),
     version INTEGER NOT NULL CHECK (version BETWEEN 1 AND 4294967295),
-    -- The real key. Use the key_id of encryption_key_usage.
+    -- The ID of the real key, as the writers' KeyProvider knows it.
     key_id TEXT NOT NULL COLLATE BINARY CHECK (key_id <> ''),
     can_encrypt INTEGER NOT NULL DEFAULT 0 CHECK (can_encrypt IN (0, 1)),
     can_decrypt INTEGER NOT NULL DEFAULT 1 CHECK (can_decrypt IN (0, 1)),
     -- From this instant on the generation is not used for encryption.
     expires_at INTEGER,
-    -- The limit of the real key, equal to max_encryptions of its row in
-    -- encryption_key_usage. NULL: no limit; its
-    -- encryptions take no usage slot.
-    max_encryptions INTEGER CHECK (max_encryptions BETWEEN 1 AND 4294967296),
     PRIMARY KEY (key_name, version),
     UNIQUE (key_name, key_id),
     CHECK (can_encrypt = 0 OR (can_decrypt = 1 AND expires_at IS NOT NULL))
@@ -127,7 +123,7 @@ CREATE TRIGGER encryption_key_versions_revision_update AFTER UPDATE ON encryptio
 -- The revision follows the rows that were written: an update that changed
 -- nothing leaves it as it is.
 WHEN NEW.can_encrypt IS NOT OLD.can_encrypt OR NEW.can_decrypt IS NOT OLD.can_decrypt
-  OR NEW.expires_at IS NOT OLD.expires_at OR NEW.max_encryptions IS NOT OLD.max_encryptions
+  OR NEW.expires_at IS NOT OLD.expires_at
 BEGIN
     UPDATE encryption_key_sets SET revision = revision + 1 WHERE key_name = NEW.key_name;
 END

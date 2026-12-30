@@ -33,8 +33,7 @@ and the modules under `contrib`. Examples of what counts:
 
 - a stored value that decrypts under another key set, scope or generation
   than the one it was encrypted for,
-- a real key used for more encryptions than its declared limit, or after
-  its deadline,
+- a value encrypted with a real key at or after its deadline,
 - key material or plaintext in an error, a log or a notification,
 - a statement that the documented schemas should refuse but accept.
 

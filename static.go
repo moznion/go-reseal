@@ -28,9 +28,7 @@ type Scope struct {
 //
 // The mapping (KeyName, Version) to KeyID is append-only. Never replace the
 // key behind a row or reuse a retired Version. The same key material must
-// always use the same KeyID, also under another KeyName, because KeyID is the
-// unit of the usage limit: under two KeyIDs one key would have two counts,
-// and would seal more values than either allows.
+// always use the same KeyID, also under another KeyName.
 //
 // An Engine checks this for the keys it seals with, for as long as it
 // lives: Encrypt and Reencrypt fail with ErrKeyUnavailable when the
@@ -44,7 +42,7 @@ type KeyMetadata struct {
 	// KeyName is the logical key set, 1 to 65535 bytes of valid UTF-8.
 	KeyName string
 	// KeyID is the immutable, non-empty ID of the real key. It is passed to
-	// KeyProvider.Resolve and to StaticConfig.Consume.
+	// KeyProvider.Resolve.
 	KeyID string
 	// Version is the generation stored in the ciphertext header. 0 is
 	// reserved.
@@ -65,18 +63,6 @@ type KeyMetadata struct {
 	// check, while the seal itself and the caller's write come after it. A
 	// wall clock that is set back is not detected.
 	ExpiresAt time.Time
-	// MaxEncryptions declares the total number of encryptions allowed for
-	// the real key KeyID over its whole life, summed over every process,
-	// alias and restart, at most 2^32. It may be 0: the 192-bit nonces of
-	// the format need no limit, and the Engine then calls Consume for no
-	// encryption of the generation. Rows that share a KeyID must declare
-	// the same value or leave it 0.
-	//
-	// NewStatic validates the declaration and the Engine passes it to
-	// StaticConfig.Consume in every UsageRequest. The Engine does not count:
-	// the supplier of Consume keeps the slots it grants for the key within
-	// this number.
-	MaxEncryptions uint64
 }
 
 // KeyProvider supplies key material by real key ID.
@@ -102,14 +88,13 @@ type KeyProvider interface {
 // service allowed it. An Engine uses ResolveRevocable instead of Resolve
 // when its KeyProvider implements this interface.
 //
-// Encrypt and Reencrypt wait between resolving the key and sealing, for as
-// long as Consume takes. They call usable immediately before the seal, with
-// the last check of the encryption deadline, and seal only when it reports
-// true. When it reports false they start over, with a new key and a new
-// usage slot, and fail with ErrKeyUnavailable when the keys of all attempts
-// lapse that way: an Engine of NewStatic makes two attempts, one of the
-// managed package three. Decrypt opens the value right after the key was resolved
-// and does not call usable.
+// Encrypt and Reencrypt call usable immediately before the seal, with the
+// last check of the encryption deadline, and seal only when it reports
+// true. When it reports false they start over with a new key, and fail with
+// ErrKeyUnavailable when the keys of all attempts lapse that way: an Engine
+// of NewStatic makes two attempts, one of the managed package three.
+// Decrypt opens the value right after the key was resolved and does not
+// call usable.
 type RevocableKeyProvider interface {
 	KeyProvider
 	// ResolveRevocable returns the key as Resolve does, and a function
@@ -125,32 +110,10 @@ type StaticConfig struct {
 	Metadata []KeyMetadata
 	// Keys resolves the key material of every KeyID in Metadata.
 	Keys KeyProvider
-	// Consume commits one usage slot of the real key req.KeyID and returns
-	// nil, or returns an error without granting a slot. It is required when
-	// a row with CanEncrypt declares MaxEncryptions, and must be safe for
-	// concurrent use.
-	//
-	// The Engine calls it exactly once immediately before each seal and never
-	// gives a slot back, even when the operation fails afterwards. The
-	// supplier guarantees that the slots granted for one real key, summed
-	// over all processes, aliases and restarts, never exceed
-	// req.MaxEncryptions.
-	Consume func(ctx context.Context, req UsageRequest) error
 	// Unbound says what the Engine does with a Scope that Scope.BoundTo
 	// did not build. The zero value, RefuseUnbound, refuses it: every
 	// value is then bound to its record.
 	Unbound UnboundScopes
-}
-
-// UsageRequest asks for one usage slot of a real key.
-type UsageRequest struct {
-	// KeyID is the real key that is about to seal one value.
-	KeyID string
-	// MaxEncryptions is the limit the ledger declares for KeyID. The
-	// supplier of Consume compares it with the limit of its own durable
-	// ledger and refuses the slot when they disagree or when granting it
-	// would exceed the limit. The Engine does not count.
-	MaxEncryptions uint64
 }
 
 type keySet struct {
@@ -186,7 +149,6 @@ type Engine struct {
 	revoke RevocableKeyProvider // keys, when it implements the interface
 	// identity holds which key each real key ID sealed with.
 	identity sealed.KeyRegistry
-	consume  func(ctx context.Context, req UsageRequest) error
 	now      func() time.Time
 	unbound  UnboundScopes
 }
@@ -197,17 +159,15 @@ type Engine struct {
 // KeyName is malformed, a KeyID is empty, a Version is 0, a (KeyName,
 // Version) pair or a KeyID repeats within a key set, or a key set has more
 // than one CanEncrypt row. A CanEncrypt row additionally requires
-// CanDecrypt and a non-zero ExpiresAt, and one with a MaxEncryptions
-// requires a non-nil Consume. MaxEncryptions above 2^32, or different
-// non-zero values for the same KeyID, are rejected on any row.
+// CanDecrypt and a non-zero ExpiresAt.
 //
 // A key set without a CanEncrypt row is read-only: Encrypt and Reencrypt fail
 // with ErrKeyUnavailable. An ExpiresAt in the past is accepted so that a
 // process can restart and keep decrypting after the deadline.
 //
-// NewStatic neither resolves keys nor consumes usage slots. It cannot verify
-// the ledger against earlier deployments; the operator checks that no Version
-// was reused and no key was replaced.
+// NewStatic resolves no keys. It cannot verify the ledger against earlier
+// deployments; the operator checks that no Version was reused and no key was
+// replaced.
 func NewStatic(cfg StaticConfig) (*Engine, error) {
 	return newStatic(cfg, time.Now)
 }
@@ -223,7 +183,6 @@ func newStatic(cfg StaticConfig, now func() time.Time) (*Engine, error) {
 		return nil, errorf(ErrInvalidConfig, "unknown policy for unbound scopes")
 	}
 	sets := make(map[string]*keySet)
-	declared := make(map[string]uint64) // KeyID to its non-zero MaxEncryptions
 	type setKey struct{ keyName, keyID string }
 	usedKeyIDs := make(map[setKey]struct{}) // key IDs already used in a key set
 	for i, meta := range cfg.Metadata {
@@ -247,23 +206,12 @@ func newStatic(cfg StaticConfig, now func() time.Time) (*Engine, error) {
 		if _, dup := usedKeyIDs[setKey{meta.KeyName, meta.KeyID}]; dup {
 			return nil, errorf(ErrInvalidConfig, "metadata[%d]: key ID is already used by another version of its key set", i)
 		}
-		if meta.MaxEncryptions > maxEncryptionsPerKey {
-			return nil, errorf(ErrInvalidConfig, "metadata[%d]: max encryptions exceeds 2^32", i)
-		}
-		if meta.MaxEncryptions != 0 {
-			if other, ok := declared[meta.KeyID]; ok && other != meta.MaxEncryptions {
-				return nil, errorf(ErrInvalidConfig, "metadata[%d]: max encryptions differs from another row of the same key ID", i)
-			}
-			declared[meta.KeyID] = meta.MaxEncryptions
-		}
 		if meta.CanEncrypt {
 			switch {
 			case !meta.CanDecrypt:
 				return nil, errorf(ErrInvalidConfig, "metadata[%d]: an encryption key must also be allowed to decrypt", i)
 			case meta.ExpiresAt.IsZero():
 				return nil, errorf(ErrInvalidConfig, "metadata[%d]: an encryption key requires an encryption deadline", i)
-			case meta.MaxEncryptions != 0 && cfg.Consume == nil:
-				return nil, errorf(ErrInvalidConfig, "metadata[%d]: an encryption key requires consume", i)
 			case set.current != 0:
 				return nil, errorf(ErrInvalidConfig, "metadata[%d]: its key set has more than one encryption key", i)
 			}
@@ -276,5 +224,5 @@ func newStatic(cfg StaticConfig, now func() time.Time) (*Engine, error) {
 		usedKeyIDs[setKey{meta.KeyName, meta.KeyID}] = struct{}{}
 	}
 	revoke, _ := cfg.Keys.(RevocableKeyProvider)
-	return &Engine{sets: sets, keys: cfg.Keys, revoke: revoke, consume: cfg.Consume, now: now, unbound: cfg.Unbound}, nil
+	return &Engine{sets: sets, keys: cfg.Keys, revoke: revoke, now: now, unbound: cfg.Unbound}, nil
 }

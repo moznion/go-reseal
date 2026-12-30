@@ -1,24 +1,10 @@
 [
   {
-    "name": "core: drop deadline recheck after Resolve",
+    "name": "core: drop the check of deadline and context before the seal",
     "module": ".",
     "file": "engine.go",
-    "old": "\t// Resolve may have waited: check again before spending a slot.\n\tif err := e.writeAllowed(ctx, meta); err != nil {\n\t\treturn nil, err\n\t}\n",
+    "old": "\t// Resolve may have waited: check again immediately before the seal.\n\tif err := e.writeAllowed(ctx, meta); err != nil {\n\t\treturn nil, err\n\t}\n",
     "new": ""
-  },
-  {
-    "name": "core: never call Consume",
-    "module": ".",
-    "file": "engine.go",
-    "old": "e.consume(ctx, UsageRequest{KeyID: meta.KeyID, MaxEncryptions: meta.MaxEncryptions})",
-    "new": "error(nil)"
-  },
-  {
-    "name": "core: wrong limit passed to Consume",
-    "module": ".",
-    "file": "engine.go",
-    "old": "UsageRequest{KeyID: meta.KeyID, MaxEncryptions: meta.MaxEncryptions}",
-    "new": "UsageRequest{KeyID: meta.KeyID, MaxEncryptions: meta.MaxEncryptions + 1}"
   },
   {
     "name": "core: deadline boundary off by one",
@@ -40,13 +26,6 @@
     "file": "static.go",
     "old": "\tif !meta.CanDecrypt {\n\t\treturn KeyMetadata{}, errorf(ErrKeyUnavailable, \"generation %d is not allowed to decrypt\", generation)\n\t}\n",
     "new": ""
-  },
-  {
-    "name": "core: accept MaxEncryptions > 2^32",
-    "module": ".",
-    "file": "static.go",
-    "old": "if meta.MaxEncryptions > maxEncryptionsPerKey {",
-    "new": "if false {"
   },
   {
     "name": "core: accept two CanEncrypt rows",
@@ -126,55 +105,6 @@
     "file": "internal/sealed/sealed.go",
     "old": "subtle.ConstantTimeCompare(key[:], zero[:]) == 1",
     "new": "subtle.ConstantTimeCompare(key[:], zero[:]) == 2"
-  },
-  {
-    "name": "budget: other limit takes slots in memory",
-    "module": ".",
-    "file": "managed/budget.go",
-    "old": "\t\tcase bound != 0:\n\t\t\treturn u.mismatch()\n",
-    "new": "\t\tcase bound != 0:\n\t\t\tif b.take() {\n\t\t\t\treturn nil\n\t\t\t}\n"
-  },
-  {
-    "name": "budget: no per-process cap of grants",
-    "module": ".",
-    "file": "managed/budget.go",
-    "old": "if ok && granted > limit-min(b.granted, limit) {",
-    "new": "if false {"
-  },
-  {
-    "name": "budget: accept late grant",
-    "module": ".",
-    "file": "managed/budget.go",
-    "old": "if err != nil || ctx.Err() != nil {\n\t\t// A late grant",
-    "new": "if err != nil {\n\t\t// A late grant"
-  },
-  {
-    "name": "budget: accept grant above request",
-    "module": ".",
-    "file": "managed/budget.go",
-    "old": "if granted == 0 || granted > size {",
-    "new": "if granted == 0 {"
-  },
-  {
-    "name": "budget: block arriving after Retire is kept",
-    "module": ".",
-    "file": "managed/budget.go",
-    "old": "\tcase b.retired:\n\t\t// Retired while the request ran",
-    "new": "\tcase false:\n\t\t// Retired while the request ran"
-  },
-  {
-    "name": "budget: accept limit > 2^32",
-    "module": ".",
-    "file": "managed/budget.go",
-    "old": "if req.MaxEncryptions > maxEncryptions {",
-    "new": "if false {"
-  },
-  {
-    "name": "budget: Retire keeps slots in memory",
-    "module": ".",
-    "file": "managed/budget.go",
-    "old": "\tb.retired = true\n\tb.remaining.Store(0)\n",
-    "new": "\tb.retired = true\n"
   },
   {
     "name": "engine: lease ignores wall clock",
@@ -273,20 +203,6 @@
     "file": "managed/engine.go",
     "old": "\tif e.closed.Load() {\n\t\treturn nil, ErrClosed\n\t}\n\tif _, _, err := set.writable(e.now(), state); err != nil {",
     "new": "\tif _, _, err := set.writable(e.now(), state); err != nil {"
-  },
-  {
-    "name": "budget: refill does not check the bound limit",
-    "module": ".",
-    "file": "managed/budget.go",
-    "old": "\tif bound := b.limit.Load(); bound != 0 && bound != limit {\n\t\treturn nil, b.owner.mismatch()\n\t}\n",
-    "new": ""
-  },
-  {
-    "name": "budget: limit never bound",
-    "module": ".",
-    "file": "managed/budget.go",
-    "old": "\t\tb.limit.Store(limit)\n",
-    "new": ""
   },
   {
     "name": "managed: the store of identities is not asked",
@@ -557,48 +473,6 @@
     "new": "\tif !p.sweepAt.IsZero() {"
   },
   {
-    "name": "postgres allocator: more slots granted than the limit leaves",
-    "module": "contrib/postgres/integration",
-    "file": "contrib/postgres/allocator.go",
-    "old": "LEAST($2::bigint, max_encryptions - allocated) AS n",
-    "new": "$2::bigint AS n"
-  },
-  {
-    "name": "postgres allocator: the row is not locked",
-    "module": "contrib/postgres/integration",
-    "file": "contrib/postgres/allocator.go",
-    "old": "    FOR UPDATE\n",
-    "new": ""
-  },
-  {
-    "name": "postgres allocator: a record that went back is used",
-    "module": "contrib/postgres/integration",
-    "file": "contrib/postgres/allocator.go",
-    "old": "\tif a.mark.check(keyID, allocated-granted) {\n\t\treturn 0, ErrRecordWentBack\n\t}",
-    "new": ""
-  },
-  {
-    "name": "postgres watermark: never raised",
-    "module": "contrib/postgres/integration",
-    "file": "contrib/postgres/watermark.go",
-    "old": "\tif allocated > w.seen[keyID] {\n\t\tw.seen[keyID] = allocated\n\t}",
-    "new": ""
-  },
-  {
-    "name": "mysql allocator: a temporary table is used",
-    "module": "contrib/mysql",
-    "file": "contrib/mysql/allocator.go",
-    "old": "\tif err := a.opts.usable(ctx, tx, \"encryption_key_usage\"); err != nil {",
-    "new": "\tif err := a.opts.usable(ctx, tx, \"encryption_key_usage\"); err != nil && false {"
-  },
-  {
-    "name": "sqlite allocator: the write lock is taken after the read",
-    "module": "contrib/sqlite/integration",
-    "file": "contrib/sqlite/allocator.go",
-    "old": "\"BEGIN IMMEDIATE\"",
-    "new": "\"BEGIN\""
-  },
-  {
     "name": "engine (linearizability): a value is sealed without a last check of the state",
     "module": ".",
     "file": "managed/engine.go",
@@ -623,12 +497,19 @@
     "run": "TestEncryptAndRefreshAreLinearizable"
   },
   {
-    "name": "engine: a slot is spent on a state that was replaced while the key was resolved",
+    "name": "engine: a closed Engine or a replaced state is not noticed after the key was resolved",
     "module": ".",
     "file": "managed/engine.go",
-    "old": "\t// Resolve may have waited: check again before spending a slot.\n\tif _, _, err := e.check(ctx, set, state); err != nil {\n\t\treturn nil, err\n\t}\n",
+    "old": "\tif e.closed.Load() {\n\t\treturn nil, ErrClosed\n\t}\n\tif _, _, err := set.writable(e.now(), state); err != nil {\n\t\treturn nil, err\n\t}\n",
     "new": "",
     "run": "TestStateChangeWhileResolvingTheKey|TestCloseWhileResolvingTheKey"
+  },
+  {
+    "name": "engine: the context is not checked before the seal",
+    "module": ".",
+    "file": "managed/engine.go",
+    "old": "\t// replaced, so the last check and the seal belong to the same state.\n\tif err := contextError(ctx); err != nil {\n\t\treturn nil, err\n\t}\n",
+    "new": "\t// replaced, so the last check and the seal belong to the same state.\n"
   },
   {
     "name": "core: an unbound Scope seals by default",

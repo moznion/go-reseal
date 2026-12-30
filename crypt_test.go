@@ -9,15 +9,14 @@ import (
 	"github.com/moznion/go-reseal"
 )
 
-func v1Engine(t testing.TB) (*reseal.Engine, *testKeys, *testBudget) {
+func v1Engine(t testing.TB) (*reseal.Engine, *testKeys) {
 	keys := keysOf(map[string]byte{"k1": 1, "k2": 2})
-	budget := budgetOf(map[string]int{"k1": 1000, "k2": 1000})
-	return mustEngine(t, newClock(), keys, budget, rw("pii", "k1", 1)), keys, budget
+	return mustEngine(t, newClock(), keys, rw("pii", "k1", 1)), keys
 }
 
 func TestRoundTrip(t *testing.T) {
 	ctx := context.Background()
-	e, _, _ := v1Engine(t)
+	e, _ := v1Engine(t)
 	binary := make([]byte, 256)
 	for i := range binary {
 		binary[i] = byte(i)
@@ -58,7 +57,7 @@ func TestRoundTrip(t *testing.T) {
 
 func TestEncryptUsesFreshNonce(t *testing.T) {
 	ctx := context.Background()
-	e, _, _ := v1Engine(t)
+	e, _ := v1Engine(t)
 	seen := map[string]bool{}
 	for range 64 {
 		ct, err := e.Encrypt(ctx, emailScope, []byte("same"))
@@ -73,15 +72,15 @@ func TestEncryptUsesFreshNonce(t *testing.T) {
 
 func TestLengthLimits(t *testing.T) {
 	ctx := context.Background()
-	e, keys, budget := v1Engine(t)
+	e, keys := v1Engine(t)
 
 	out, err := e.Encrypt(ctx, emailScope, make([]byte, reseal.MaxPlaintextSize+1))
 	wantErr(t, err, reseal.ErrInvalidLength)
 	if out != nil {
 		t.Fatal("partial result on failure")
 	}
-	if budget.Calls() != 0 || keys.TotalCalls() != 0 {
-		t.Fatal("oversized plaintext reached the key provider or the budget")
+	if keys.TotalCalls() != 0 {
+		t.Fatal("oversized plaintext reached the key provider")
 	}
 
 	ct, err := e.Encrypt(ctx, emailScope, make([]byte, reseal.MaxPlaintextSize))
@@ -126,12 +125,12 @@ func decryptOps(e *reseal.Engine) []ctOp {
 
 func TestTruncation(t *testing.T) {
 	ctx := context.Background()
-	e, _, budget := v1Engine(t)
+	e, keys := v1Engine(t)
 	ct, err := e.Encrypt(ctx, emailScope, []byte("truncate me"))
 	noErr(t, err)
-	before := budget.Calls()
 	for n := range len(ct) {
 		for _, op := range decryptOps(e) {
+			before := keys.TotalCalls()
 			out, err := op.run(ctx, ct[:n])
 			if out != nil {
 				t.Fatalf("%s: partial result for %d bytes", op.name, n)
@@ -139,24 +138,27 @@ func TestTruncation(t *testing.T) {
 			switch {
 			case n < reseal.MinCiphertextSize:
 				wantErr(t, err, reseal.ErrInvalidLength)
+				if keys.TotalCalls() != before {
+					t.Fatalf("%s: a value of %d bytes reached the key provider", op.name, n)
+				}
 			case strings.HasSuffix(op.name, "NeedsRotation"):
 				noErr(t, err) // structure and generation are still valid
 			default:
 				wantErr(t, err, reseal.ErrAuthenticationFailed)
+				if keys.TotalCalls() != before+1 {
+					t.Fatalf("%s: a value that does not authenticate resolved more than its own key", op.name)
+				}
 			}
 		}
-	}
-	if budget.Calls() != before {
-		t.Fatal("rejected input consumed budget")
 	}
 }
 
 func TestMalformedHeader(t *testing.T) {
 	ctx := context.Background()
-	e, _, budget := v1Engine(t)
+	e, keys := v1Engine(t)
 	ct, err := e.Encrypt(ctx, emailScope, []byte("payload"))
 	noErr(t, err)
-	before := budget.Calls()
+	before := keys.TotalCalls()
 	set := func(i int, b byte) []byte {
 		c := bytes.Clone(ct)
 		c[i] = b
@@ -185,8 +187,8 @@ func TestMalformedHeader(t *testing.T) {
 			}
 		}
 	}
-	if budget.Calls() != before {
-		t.Fatal("rejected input consumed budget")
+	if keys.TotalCalls() != before {
+		t.Fatal("rejected input reached the key provider")
 	}
 }
 
@@ -196,12 +198,10 @@ func TestMalformedHeader(t *testing.T) {
 func TestTamperDetection(t *testing.T) {
 	ctx := context.Background()
 	keys := keysOf(map[string]byte{"k1": 1, "k1-copy": 1, "k3": 3})
-	budget := budgetOf(map[string]int{"k1": 10})
-	e := mustEngine(t, newClock(), keys, budget,
+	e := mustEngine(t, newClock(), keys,
 		rw("pii", "k1", 1), ro("pii", "k1-copy", 3), ro("pii", "k3", 5))
 	ct, err := e.Encrypt(ctx, emailScope, []byte("secret value"))
 	noErr(t, err)
-	before := budget.Calls()
 	for i := range ct {
 		for bit := range 8 {
 			mod := bytes.Clone(ct)
@@ -219,7 +219,11 @@ func TestTamperDetection(t *testing.T) {
 			case class != reseal.ErrInvalidFormat && class != reseal.ErrKeyUnavailable && class != reseal.ErrAuthenticationFailed:
 				t.Fatalf("byte %d bit %d: %v", i, bit, err)
 			}
+			before := keys.TotalCalls()
 			out, err := e.Reencrypt(ctx, emailScope, mod)
+			if keys.TotalCalls() > before+1 {
+				t.Fatalf("byte %d bit %d: Reencrypt resolved a second key for a value it refused", i, bit)
+			}
 			if err == nil || out != nil {
 				t.Fatalf("byte %d bit %d: Reencrypt accepted tampering", i, bit)
 			}
@@ -232,9 +236,6 @@ func TestTamperDetection(t *testing.T) {
 		_, err := e.Decrypt(ctx, emailScope, mod)
 		wantErr(t, err, reseal.ErrAuthenticationFailed)
 	}
-	if budget.Calls() != before {
-		t.Fatal("authentication failures consumed budget")
-	}
 }
 
 func TestScopeSeparation(t *testing.T) {
@@ -242,8 +243,7 @@ func TestScopeSeparation(t *testing.T) {
 	// "pii" and "pii2" alias the same real key; "other" has the same key
 	// material under a different key ID.
 	keys := keysOf(map[string]byte{"k1": 1, "k1-other-id": 1})
-	budget := budgetOf(map[string]int{"k1": 10, "k1-other-id": 10})
-	e := mustEngine(t, newClock(), keys, budget,
+	e := mustEngine(t, newClock(), keys,
 		rw("pii", "k1", 1), rw("pii2", "k1", 1), rw("other", "k1-other-id", 1))
 	ct, err := e.Encrypt(ctx, emailScope, []byte("alice"))
 	noErr(t, err)
@@ -277,8 +277,7 @@ func TestScopeValidation(t *testing.T) {
 	ctx := context.Background()
 	long := strings.Repeat("a", 65535)
 	keys := keysOf(map[string]byte{"k1": 1})
-	budget := budgetOf(map[string]int{"k1": 100})
-	e := mustEngine(t, newClock(), keys, budget, rw("pii", "k1", 1), rw(long, "k1", 1))
+	e := mustEngine(t, newClock(), keys, rw("pii", "k1", 1), rw(long, "k1", 1))
 
 	valid := []reseal.Scope{
 		{ID: long, KeyName: "pii"},
@@ -300,7 +299,7 @@ func TestScopeValidation(t *testing.T) {
 
 	ct, err := e.Encrypt(ctx, emailScope, []byte("v"))
 	noErr(t, err)
-	callsBefore, keyCallsBefore := budget.Calls(), keys.TotalCalls()
+	before := keys.TotalCalls()
 	invalid := []reseal.Scope{
 		{},
 		{ID: "", KeyName: "pii"},
@@ -336,26 +335,26 @@ func TestScopeValidation(t *testing.T) {
 		_, err = e.NeedsRotation(ctx, s, ct)
 		wantErr(t, err, reseal.ErrInvalidScope)
 	}
-	if budget.Calls() != callsBefore || keys.TotalCalls() != keyCallsBefore {
-		t.Fatal("invalid scopes reached the key provider or the budget")
+	if keys.TotalCalls() != before {
+		t.Fatal("invalid scopes reached the key provider")
 	}
 }
 
-func TestForDoesNotTouchKeysOrBudget(t *testing.T) {
-	e, keys, budget := v1Engine(t)
+func TestForDoesNotTouchKeys(t *testing.T) {
+	e, keys := v1Engine(t)
 	for range 10 {
 		_, err := e.For(emailScope)
 		noErr(t, err)
 	}
-	if keys.TotalCalls() != 0 || budget.Calls() != 0 {
-		t.Fatal("For resolved a key or consumed budget")
+	if keys.TotalCalls() != 0 {
+		t.Fatal("For resolved a key")
 	}
 }
 
 // A Cipher keeps its Scope by value.
 func TestForKeepsScopeByValue(t *testing.T) {
 	ctx := context.Background()
-	e, _, _ := v1Engine(t)
+	e, _ := v1Engine(t)
 	scope := emailScope
 	c, err := e.For(scope)
 	noErr(t, err)

@@ -26,10 +26,10 @@ var IdentitySchema = statements(identitySchema)
 //
 // An Engine remembers an identity the store confirmed and does not ask
 // again, so a confirmation has to outlast a crash and a loss of power.
-// Claim reports an identity as recorded only after the commit, and, as
-// the Allocator does, sets PRAGMA synchronous to EXTRA and PRAGMA
-// fullfsync on its connection before it, whatever the pool was opened
-// with, and refuses a file without a journal on disk. It refuses a
+// Claim reports an identity as recorded only after the commit, sets PRAGMA
+// synchronous to EXTRA and PRAGMA fullfsync on its connection before it,
+// whatever the pool was opened with, and refuses a file without a journal
+// on disk. It refuses a
 // connection with PRAGMA read_uncommitted on with [ErrReadUncommitted].
 type IdentityStore struct {
 	db *sql.DB
