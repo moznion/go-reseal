@@ -591,3 +591,44 @@ func TestConnectionsAreChecked(t *testing.T) {
 		}
 	}
 }
+
+// A record that shows fewer slots than the Allocator saw committed went
+// back: nothing is granted for the key from then on, also when the record
+// passes the old value again.
+func TestRecordThatWentBackGrantsNothing(t *testing.T) {
+	d := &fileDriver{limit: 100, enabled: 1}
+	a := mustBuild(t, d)
+	for range 2 {
+		if n, err := a.Allocate(ctx, "k", 100, 10); err != nil || n != 10 {
+			t.Fatalf("got %d, %v", n, err)
+		}
+	}
+	// Another process allocates: the record only grows.
+	d.mu.Lock()
+	d.allocated = 40
+	d.mu.Unlock()
+	if n, err := a.Allocate(ctx, "k", 100, 10); err != nil || n != 10 {
+		t.Fatalf("after another writer: got %d, %v", n, err)
+	}
+	// A restore: 49 is below the 50 this Allocator saw.
+	updates, commits, rollbacks := d.count("UPDATE"), d.count("COMMIT"), d.count("ROLLBACK")
+	d.mu.Lock()
+	d.allocated = 49
+	d.mu.Unlock()
+	if n, err := a.Allocate(ctx, "k", 100, 10); n != 0 || !errors.Is(err, sqlite.ErrRecordWentBack) {
+		t.Fatalf("after the restore: got %d, %v", n, err)
+	}
+	if d.count("UPDATE") != updates || d.count("COMMIT") != commits || d.count("ROLLBACK") != rollbacks+1 || d.allocated != 49 || d.inTx != 0 {
+		t.Fatalf("statements %q, recorded %d", d.log, d.allocated)
+	}
+	d.mu.Lock()
+	d.allocated = 60
+	statements := len(d.log)
+	d.mu.Unlock()
+	if n, err := a.Allocate(ctx, "k", 100, 10); n != 0 || !errors.Is(err, sqlite.ErrRecordWentBack) {
+		t.Fatalf("later: got %d, %v", n, err)
+	}
+	if len(d.log) != statements || d.allocated != 60 {
+		t.Fatalf("the record was read or changed again: %q", d.log[statements:])
+	}
+}

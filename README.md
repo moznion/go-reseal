@@ -264,21 +264,42 @@ allocation runs in a short transaction of its own and counts only after its
 commit succeeded.
 
 - The module requires Go 1.25 or later, as the core and `managed` do.
-- Triggers refuse to lower `allocated`, to change the key ID of a row, to
-  delete a row and to truncate the table: a record that goes back hands out
-  slots twice. They guard against mistakes, not against a role that may
-  drop them. Run the allocator only in a component that is trusted with
-  the record, and give no other role write access to the table.
+- Triggers refuse to lower `allocated`, to change the key ID or the limit
+  of a row, to delete a row and to truncate the table: a record that goes
+  back hands out slots twice, and a limit that is raised allows more
+  encryptions than the key was created for. They guard against mistakes,
+  not against a role that may drop them. Run the allocator only in a
+  component that is trusted with the record, and give no other role write
+  access to the table.
+- `allocator.CheckAccount(ctx)` fails when a trigger is missing or
+  disabled, and when the role of the connection can remove the triggers:
+  a superuser, the owner of the table or of a trigger function, or a role
+  with the `TRIGGER` privilege. Call it when the component starts. The
+  allocator needs `SELECT` and `UPDATE` on the table and nothing else.
 - Every connection of every writer must resolve `encryption_key_usage` to
-  the same table. Pin one schema as the `search_path` in the connection
-  settings so that it also holds after a reconnect.
+  the same table. Name the schema with the option `postgres.InSchema`
+  (`postgres.NewAllocator(db, postgres.InSchema("reseal"))`, likewise
+  for the key set store and the wrapped keys): the statements then do not
+  depend on the `search_path`, and no temporary table stands in for the
+  table. Without the option, pin one schema as the `search_path` in the
+  connection settings so that it also holds after a reconnect.
 - A temporary table comes before every schema of the `search_path`. The
   allocator grants nothing when the name resolves to a temporary or an
   unlogged table. Revoke `TEMPORARY` on the database from its role.
 - Its errors can contain connection details. `managed.UsageBudget` does not
   pass them on; log them where the allocator runs.
+- Every allocation commits with `synchronous_commit` set for its
+  transaction, so that the commit waits for the disk and for the
+  synchronous standbys whatever the role or the session sets. A server
+  with `fsync` off is refused with `ErrNotDurable`, one in recovery with
+  `ErrNotPrimary`. Whether the server has synchronous standbys is not
+  visible to the allocator.
 - After a fail-over or a restore that may have lost committed allocations,
-  stop encrypting with the affected real keys and switch to new ones.
+  stop encrypting with the affected real keys and switch to new ones. An
+  allocator that finds the record of a key below what it saw committed
+  grants nothing more for that key (`ErrRecordWentBack`); a process that
+  starts afterwards cannot notice. The MySQL and SQLite allocators do the
+  same.
 
 The module `github.com/moznion/go-reseal/contrib/mysql` provides the same
 on MySQL (InnoDB, MySQL 8.0.16 or later):
@@ -292,12 +313,26 @@ per real key as above. The notes on the PostgreSQL allocator apply, with these d
 
 - Key IDs are stored as bytes in `VARBINARY(255)`: they are compared
   exactly, and an ID longer than 255 bytes is refused.
-- Every connection of every writer must use the same default database. Name
-  it in the DSN so that it also holds after a reconnect, and connect to the
-  source server, never to a replica. The allocator refuses a server that
-  reports `read_only`, `super_read_only` or `innodb_read_only`.
+- Every connection of every writer must use the same table. Name the
+  database with the option `mysql.InDatabase`
+  (`mysql.NewAllocator(db, mysql.InDatabase("reseal"))`, likewise for the
+  key set store and the wrapped keys). Without the option, name the
+  default database in the DSN so that it also holds after a reconnect.
+- A temporary table of a session is found before the permanent table,
+  with or without a database in the name. Each call asks the server what
+  the name resolves to on its connection and fails with
+  `ErrUnusableTable` unless that is a permanent InnoDB table.
+- Connect to the source server, never to a replica. The allocator refuses
+  a server that reports `read_only`, `super_read_only` or
+  `innodb_read_only`.
+- The allocator refuses a server that does not write every commit through
+  to disk (`ErrNotDurable`): `innodb_flush_log_at_trx_commit` must be 1,
+  and `sync_binlog` must be 1 while the binary log is on. How the replicas
+  follow is not visible to it.
 - `TRUNCATE` fires no trigger. Give no account the `DROP` privilege on
-  the table.
+  the table. `allocator.CheckAccount(ctx)` fails when the account of the
+  connection holds `DROP`, `ALTER` or `TRIGGER` on the table, on its
+  database or on every database, and when a role is active.
 - A `COMMIT` that was sent does not end with the request's context. Set
   `readTimeout` in the DSN, so that a server that stops answering does
   not hold the request for as long as the connection lives.
@@ -326,9 +361,9 @@ allocator, err := sqlite.NewAllocator(ctx, sqlite.Config{
 - Every process on the host that uses a real key must open the same file.
   When several hosts or containers share a real key, use an allocator on a
   shared database.
-- Triggers refuse to lower `allocated`, to change the key ID of a row, to
-  delete a row and to insert a row for a key that has one, also with
-  `OR REPLACE`.
+- Triggers refuse to lower `allocated`, to change the key ID or the limit
+  of a row, to delete a row and to insert a row for a key that has one,
+  also with `OR REPLACE`.
 - Each allocation sets `synchronous` to `EXTRA` and `fullfsync` to `ON`
   and runs in a `BEGIN IMMEDIATE` transaction on one connection. With
   `FULL`, a loss of power right after a commit can bring a deleted journal
@@ -910,6 +945,15 @@ slots of the limit, and a refusal only when all are spent),
 is switched and revoked while callers encrypt and refresh, and
 `TestAllocateIsLinearizable` the allocators of PostgreSQL, MySQL and
 SQLite with several processes on one usage record.
+The allocators are tested against a server that is killed without a
+shutdown while slots are allocated, and started again
+(`TestGrantsSurviveACrashOfTheServer` for PostgreSQL and MySQL, with the
+commands in `RESEAL_TEST_POSTGRES_CRASH` and `RESEAL_TEST_POSTGRES_START`,
+or `RESEAL_TEST_MYSQL_CRASH` and `RESEAL_TEST_MYSQL_START`), and against
+writers that are killed in the middle of an allocation
+(`TestGrantsSurviveAKilledWriter` for SQLite): no slot that was handed
+out may be missing from the record afterwards.
+
 
 `quint verify` runs the Apalache model checker and needs Java; `mise.toml`
 pins Java and Node for it. The module `sealWithoutRecheck` omits the deadline

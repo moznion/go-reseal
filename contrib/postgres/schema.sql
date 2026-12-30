@@ -6,8 +6,10 @@
 --
 -- allocated only grows: a record that goes back hands out slots a second
 -- time, and the same real key is then used beyond its limit. The triggers
--- below refuse to lower allocated, to change the key ID of a row, to delete
--- a row and to truncate the table. To stop the use of a key, clear enabled.
+-- below refuse to lower allocated, to change the key ID or the limit of a
+-- row, to delete a row and to truncate the table. A limit that could be
+-- raised would allow more encryptions than the key was created for. To
+-- stop the use of a key, clear enabled.
 --
 -- The triggers guard against mistakes, not against the table's owner. Give
 -- write access only to the role of the trusted component that runs the
@@ -27,6 +29,9 @@ BEGIN
     END IF;
     IF NEW.key_id IS DISTINCT FROM OLD.key_id THEN
         RAISE EXCEPTION 'reseal: the real key of a usage record cannot change';
+    END IF;
+    IF NEW.max_encryptions IS DISTINCT FROM OLD.max_encryptions THEN
+        RAISE EXCEPTION 'reseal: the limit of a usage record cannot change';
     END IF;
     IF NEW.allocated IS NULL OR NEW.allocated < OLD.allocated THEN
         RAISE EXCEPTION 'reseal: the allocated slots of a usage record cannot go back';

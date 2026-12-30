@@ -15,9 +15,21 @@
 // table, and the database must not lose committed allocations or be rolled
 // back to an older state; after a fail-over or a restore that cannot
 // guarantee this, stop encrypting with the affected keys and switch to new
-// ones. A commit must be on disk before the server acknowledges it: with
-// synchronous_commit set to off or local on a replicated server, a crash
-// or a fail-over loses allocations whose slots were already handed out.
+// ones. A commit must be on disk before the server acknowledges it. The
+// Allocator sets synchronous_commit for each of its transactions, so that
+// the commit waits for the disk and for the synchronous standbys whatever
+// the role or the database sets, and refuses a server that runs with fsync
+// off with [ErrNotDurable] and one in recovery with [ErrNotPrimary]. It
+// cannot see whether the server has synchronous standbys
+// (synchronous_standby_names): without them, a fail-over to a standby that
+// is behind loses allocations whose slots were already handed out.
+//
+// The Allocator remembers the highest record it saw committed for each
+// real key. When the record shows less, after a restore or a fail-over
+// that lost commits, it grants nothing more for the key and reports
+// [ErrRecordWentBack]. This finds only what the running process saw: a
+// process that starts after the record went back, and slots another
+// process handed out, are not covered.
 // With synchronous replication, a commit whose wait for the standby was
 // cancelled is acknowledged without the standby having it: do not let the
 // Allocator's role cancel its own statements, and treat a fail-over after
@@ -25,20 +37,27 @@
 //
 // # One table for all writers
 //
-// The statements name the table without a schema. Every connection of every
-// writer must therefore resolve encryption_key_usage to the same table: pin
-// one trusted schema as the search_path in the connection settings (the DSN
-// or the role's configuration), so that it also holds after a reconnect, and
-// do not let the role create tables in a schema that comes earlier in the
-// path. Writers that resolve different schemas draw on separate records, and
-// the same real key is then used beyond its limit.
+// Every connection of every writer must resolve encryption_key_usage to the
+// same table. Writers that resolve different tables draw on separate
+// records, and the same real key is then used beyond its limit.
 //
-// A temporary table comes before every schema of the search_path, whatever
-// the setting. The Allocator and the KeyStore therefore use a table only
-// when it is a permanent one: a temporary table of the same name on their
-// connection, or an unlogged table, which a crash empties, is answered like
-// a table without rows. Use pools that run no other statements, and revoke
+// With the option [InSchema] the statements of an Allocator, a KeyStore or
+// a WrappedKeyStore name their tables in one schema. Such a name does not
+// depend on the search_path, and no temporary table stands in for it: use
+// the option wherever the schema is known when the program is written.
+//
+// Without it the statements name the tables without a schema: pin one
+// trusted schema as the search_path in the connection settings (the DSN or
+// the role's configuration), so that it also holds after a reconnect, and
+// do not let the role create tables in a schema that comes earlier in the
+// path. A temporary table comes before every schema of the search_path,
+// whatever the setting: use pools that run no other statements, and revoke
 // TEMPORARY on the database from their roles.
+//
+// Either way the Allocator and the KeyStore use a table only when it is a
+// permanent one: a temporary table that the name resolves to, or an
+// unlogged table, which a crash empties, is answered like a table without
+// rows.
 //
 // # Notifications
 //
@@ -54,9 +73,11 @@
 //
 // The Allocator runs UPDATE on the table directly. The triggers of [Schema]
 // refuse the statements that would hand out slots a second time by mistake:
-// lowering allocated, changing the key ID of a row, deleting a row and
-// truncating the table. They do not stop a role that may disable or drop
-// them, or that raises allocated to block a key. Run the Allocator only in a component
+// lowering allocated, changing the key ID or the limit of a row, deleting a
+// row and truncating the table. They do not stop a role that may disable
+// or drop them, or that raises allocated to block a key.
+// [Allocator.CheckAccount] reports such a role, and guards that are missing
+// or disabled; call it when the component starts. Run the Allocator only in a component
 // that is trusted with the usage record — the process that holds the keys, or
 // an allocation service — and give no other role write access to the table.
 // A pool of its own does not separate privileges; it only keeps a business
@@ -134,10 +155,36 @@ var (
 	// limit other than the declared one, or the connection resolves the
 	// table to a temporary or unlogged one.
 	ErrNotGranted = errors.New("reseal/postgres: no usage slot granted")
+	// ErrNotDurable reports that the server does not write commits through
+	// to disk (fsync is off), or that the transaction could not be made to
+	// wait for its commit: slots of a commit that a crash can lose must
+	// not be handed out.
+	ErrNotDurable = errors.New("reseal/postgres: commits are not durable")
+	// ErrRecordWentBack reports that the usage record of the key shows
+	// fewer allocated slots than this process saw committed: the database
+	// was restored to an older state or lost commits. Slots that were
+	// handed out would be handed out again, so the Allocator grants nothing
+	// for the key until the process ends. Stop encrypting with the key and
+	// switch to a new one.
+	ErrRecordWentBack = errors.New("reseal/postgres: the usage record went back")
 )
 
 // maxLimit is the highest limit a real key can have: 2^32 encryptions.
 const maxLimit = 1 << 32
+
+// prepare makes the commit of the transaction wait until it is on disk,
+// and on the synchronous standbys when the server has any, whatever
+// synchronous_commit the role, the database or the session sets: a stronger
+// setting is kept, a weaker one is replaced by on for this transaction. It
+// also reads whether the server writes through to disk at all and whether
+// it is in recovery.
+const prepare = `
+SELECT pg_catalog.set_config('synchronous_commit',
+           CASE WHEN pg_catalog.current_setting('synchronous_commit') IN ('on', 'remote_apply')
+                THEN pg_catalog.current_setting('synchronous_commit') ELSE 'on' END,
+           true),
+       pg_catalog.current_setting('fsync'),
+       pg_catalog.pg_is_in_recovery()`
 
 // allocate locks the row of the key, grants the requested size or what is
 // left of the limit, and returns the granted number. It returns no row when
@@ -161,21 +208,28 @@ UPDATE encryption_key_usage AS u
 SET allocated = u.allocated + g.n
 FROM grant_size AS g
 WHERE u.key_id = g.key_id
-RETURNING g.n`
+RETURNING g.n, u.allocated`
 
 // Allocator records usage slots in PostgreSQL. It is safe for concurrent use.
 type Allocator struct {
-	db *sql.DB
+	db                *sql.DB
+	allocate, account string
+	mark              watermark
 }
 
 // NewAllocator returns an Allocator that uses db. Every connection of db must
-// resolve encryption_key_usage to the one table all writers share; see the
-// package documentation.
-func NewAllocator(db *sql.DB) (*Allocator, error) {
+// resolve encryption_key_usage to the one table all writers share: name its
+// schema with [InSchema], or see the package documentation for what the
+// search_path has to guarantee otherwise.
+func NewAllocator(db *sql.DB, opts ...Option) (*Allocator, error) {
 	if db == nil {
 		return nil, fmt.Errorf("%w: db is nil", ErrInvalidArgument)
 	}
-	return &Allocator{db: db}, nil
+	o, err := apply(opts)
+	if err != nil {
+		return nil, err
+	}
+	return &Allocator{db: db, allocate: o.in(allocate), account: o.in(account)}, nil
 }
 
 // Allocate records up to size more slots for keyID and returns the number
@@ -184,12 +238,17 @@ func NewAllocator(db *sql.DB) (*Allocator, error) {
 // recorded for the key.
 //
 // It runs one short Read Committed transaction of its own and returns a
-// number only after the commit succeeded. On any error — including a commit
+// number only after the commit succeeded. The transaction sets
+// synchronous_commit so that its commit waits for the disk, and for the
+// synchronous standbys of the server. On any error — including a commit
 // whose outcome is unknown — the caller must not use slots from this call;
 // the database may have recorded them, and they are then lost.
 //
 // It returns ErrNotGranted when the key is unknown, disabled or exhausted, or
-// when the limits differ. Other errors wrap the driver's error and can
+// when the limits differ, [ErrNotPrimary] when the server is in recovery,
+// [ErrNotDurable] when the server runs with fsync off, and
+// [ErrRecordWentBack] when the record of the key shows fewer slots than
+// this Allocator saw committed, from then on for every call. Other errors wrap the driver's error and can
 // contain connection or SQL details.
 func (a *Allocator) Allocate(ctx context.Context, keyID string, maxEncryptions, size uint64) (uint64, error) {
 	if keyID == "" {
@@ -201,6 +260,9 @@ func (a *Allocator) Allocate(ctx context.Context, keyID string, maxEncryptions, 
 	if size < 1 || size > math.MaxInt64 {
 		return 0, fmt.Errorf("%w: size must be 1 to 2^63-1", ErrInvalidArgument)
 	}
+	if a.mark.wentBack(keyID) {
+		return 0, ErrRecordWentBack
+	}
 	tx, err := a.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return 0, fmt.Errorf("reseal/postgres: begin: %w", err)
@@ -208,8 +270,24 @@ func (a *Allocator) Allocate(ctx context.Context, keyID string, maxEncryptions, 
 	// After a successful Commit this is a no-op.
 	defer func() { _ = tx.Rollback() }()
 
-	var granted int64
-	switch err := tx.QueryRowContext(ctx, allocate, keyID, int64(size), int64(maxEncryptions)).Scan(&granted); {
+	var synchronous, fsync string
+	var recovery bool
+	if err := tx.QueryRowContext(ctx, prepare).Scan(&synchronous, &fsync, &recovery); err != nil {
+		return 0, fmt.Errorf("reseal/postgres: prepare: %w", err)
+	}
+	// A standby's record can be behind the primary's.
+	if recovery {
+		return 0, ErrNotPrimary
+	}
+	if fsync != "on" {
+		return 0, fmt.Errorf("%w: fsync is %s", ErrNotDurable, fsync)
+	}
+	if synchronous != "on" && synchronous != "remote_apply" {
+		return 0, fmt.Errorf("%w: synchronous_commit is %s", ErrNotDurable, synchronous)
+	}
+
+	var granted, allocated int64
+	switch err := tx.QueryRowContext(ctx, a.allocate, keyID, int64(size), int64(maxEncryptions)).Scan(&granted, &allocated); {
 	case errors.Is(err, sql.ErrNoRows):
 		return 0, fmt.Errorf("%w: key is unknown, disabled or exhausted, its limit differs, or the table is not a permanent one", ErrNotGranted)
 	case err != nil:
@@ -218,8 +296,13 @@ func (a *Allocator) Allocate(ctx context.Context, keyID string, maxEncryptions, 
 	if granted < 1 || uint64(granted) > size {
 		return 0, fmt.Errorf("reseal/postgres: database granted %d slots for a request of %d", granted, size)
 	}
+	// What the locked row held before the grant.
+	if a.mark.check(keyID, allocated-granted) {
+		return 0, ErrRecordWentBack
+	}
 	if err := tx.Commit(); err != nil {
 		return 0, fmt.Errorf("reseal/postgres: commit: %w", err)
 	}
+	a.mark.raise(keyID, allocated)
 	return uint64(granted), nil
 }
