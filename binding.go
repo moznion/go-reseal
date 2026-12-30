@@ -30,15 +30,23 @@ const boundPrefix = "reseal/bound/v1:"
 // back. To detect that, add a part that the storage cannot set back, such
 // as a counter of the record kept elsewhere.
 //
+// A part may be empty when another one is not, as in a composite
+// identifier with an optional component. Parts that are all empty identify
+// no record: an identifier that was never set, such as the zero value of a
+// string, would give every such record of the purpose the same binding.
+//
 // It fails with ErrInvalidScope when s.ID is empty or not valid UTF-8, no
-// part is given, a part is not valid UTF-8, or the resulting ID is longer
-// than 65535 bytes.
+// part is given, every part is empty, a part is not valid UTF-8, or the
+// resulting ID is longer than 65535 bytes.
 func (s Scope) BoundTo(parts ...string) (Scope, error) {
 	if !validName(s.ID) {
 		return Scope{}, errorf(ErrInvalidScope, "ID must be 1 to %d bytes of valid UTF-8", maxNameSize)
 	}
 	if len(parts) == 0 {
 		return Scope{}, errorf(ErrInvalidScope, "a binding needs a part that identifies the record")
+	}
+	if strings.Join(parts, "") == "" {
+		return Scope{}, errorf(ErrInvalidScope, "every part of the binding is empty: it identifies no record")
 	}
 	var id strings.Builder
 	id.WriteString(boundPrefix)
@@ -60,13 +68,13 @@ func (s Scope) BoundTo(parts ...string) (Scope, error) {
 }
 
 // Bound reports whether BoundTo built the ID of s: a purpose and one or
-// more parts, each with its length.
+// more parts, each with its length, of which at least one is not empty.
 func (s Scope) Bound() bool {
 	rest, ok := strings.CutPrefix(s.ID, boundPrefix)
 	if !ok {
 		return false
 	}
-	fields := 0
+	fields, identified := 0, false
 	for rest != "" {
 		digits, after, ok := strings.Cut(rest, ":")
 		if !ok || digits == "" || (len(digits) > 1 && digits[0] == '0') {
@@ -78,10 +86,11 @@ func (s Scope) Bound() bool {
 			return false
 		}
 		rest = after[n+1:]
+		identified = identified || (fields > 0 && n > 0)
 		fields++
 	}
-	// The purpose, which is not empty, and at least one part.
-	return fields >= 2 && !strings.HasPrefix(s.ID, boundPrefix+"0:")
+	// The purpose, which is not empty, and a part that is not empty.
+	return identified && !strings.HasPrefix(s.ID, boundPrefix+"0:")
 }
 
 // UnboundScopes says what an Engine does with a Scope that BoundTo did not

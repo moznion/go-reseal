@@ -861,6 +861,12 @@ different records. Use identifiers that never change; the resulting ID is
 at most 65535 bytes. The parts are authenticated, not stored: the reader
 supplies them again.
 
+A part may be empty when another one is not. `BoundTo` fails with
+`ErrInvalidScope` when every part is empty: an identifier that was never
+set would otherwise bind every such record of the purpose alike. It
+cannot tell any other wrong identifier from a right one, so check the
+identifiers of a record before they reach `BoundTo`.
+
 An older stored value of the same record still decrypts. To detect a
 roll-back, add a part that the storage cannot set back, such as a counter
 of the record that is kept elsewhere.

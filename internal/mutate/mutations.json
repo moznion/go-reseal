@@ -570,8 +570,22 @@
     "name": "core: an ID with the prefix alone counts as bound",
     "module": ".",
     "file": "binding.go",
-    "old": "\treturn fields >= 2 && !strings.HasPrefix(s.ID, boundPrefix+\"0:\")",
+    "old": "\treturn identified && !strings.HasPrefix(s.ID, boundPrefix+\"0:\")",
     "new": "\treturn true"
+  },
+  {
+    "name": "core: parts that are all empty count as bound",
+    "module": ".",
+    "file": "binding.go",
+    "old": "identified = identified || (fields > 0 && n > 0)",
+    "new": "identified = identified || fields > 0"
+  },
+  {
+    "name": "core: BoundTo accepts parts that are all empty",
+    "module": ".",
+    "file": "binding.go",
+    "old": "\tif strings.Join(parts, \"\") == \"\" {",
+    "new": "\tif false {"
   },
   {
     "name": "core: a length beyond the ID counts as bound",
