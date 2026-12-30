@@ -50,16 +50,28 @@ var (
 // that acknowledges a commit before it is on disk can lose a wrapped key
 // that was reported as stored.
 type WrappedKeyStore struct {
-	db *sql.DB
+	db                 *sql.DB
+	load, add, replace string
 }
 
+const (
+	loadWrappedKey    = "SELECT wrapped_key FROM encryption_wrapped_keys WHERE key_id = $1 ORDER BY wrapping DESC LIMIT 1"
+	addWrappedKey     = "INSERT INTO encryption_wrapped_keys (key_id, wrapping, wrapped_key) SELECT $1, 1, $2 WHERE NOT EXISTS (SELECT 1 FROM encryption_wrapped_keys WHERE key_id = $1) ON CONFLICT DO NOTHING"
+	replaceWrappedKey = "INSERT INTO encryption_wrapped_keys (key_id, wrapping, wrapped_key) SELECT l.key_id, l.wrapping + 1, $3 FROM encryption_wrapped_keys AS l WHERE l.key_id = $1 AND l.wrapped_key = $2 AND NOT EXISTS (SELECT 1 FROM encryption_wrapped_keys AS n WHERE n.key_id = l.key_id AND n.wrapping > l.wrapping) ON CONFLICT DO NOTHING"
+)
+
 // NewWrappedKeyStore returns a store that uses the table of
-// [WrappedKeySchema] through db.
-func NewWrappedKeyStore(db *sql.DB) (*WrappedKeyStore, error) {
+// [WrappedKeySchema] through db, in the schema of [InSchema] when that
+// option is given.
+func NewWrappedKeyStore(db *sql.DB, opts ...Option) (*WrappedKeyStore, error) {
 	if db == nil {
 		return nil, fmt.Errorf("%w: nil database", ErrInvalidArgument)
 	}
-	return &WrappedKeyStore{db: db}, nil
+	o, err := apply(opts)
+	if err != nil {
+		return nil, err
+	}
+	return &WrappedKeyStore{db: db, load: o.in(loadWrappedKey), add: o.in(addWrappedKey), replace: o.in(replaceWrappedKey)}, nil
 }
 
 // Load returns the newest wrapped key of a real key ID. It fails with
@@ -70,7 +82,7 @@ func (s *WrappedKeyStore) Load(ctx context.Context, keyID string) ([]byte, error
 		return nil, err
 	}
 	var wrapped []byte
-	err := s.db.QueryRowContext(ctx, "SELECT wrapped_key FROM encryption_wrapped_keys WHERE key_id = $1 ORDER BY wrapping DESC LIMIT 1", keyID).Scan(&wrapped)
+	err := s.db.QueryRowContext(ctx, s.load, keyID).Scan(&wrapped)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNoWrappedKey
 	}
@@ -90,7 +102,7 @@ func (s *WrappedKeyStore) Add(ctx context.Context, keyID string, wrapped []byte)
 	if err := checkWrappedKey(wrapped); err != nil {
 		return err
 	}
-	return s.insert(ctx, "add a wrapped key", ErrWrappedKeyExists, "INSERT INTO encryption_wrapped_keys (key_id, wrapping, wrapped_key) SELECT $1, 1, $2 WHERE NOT EXISTS (SELECT 1 FROM encryption_wrapped_keys WHERE key_id = $1) ON CONFLICT DO NOTHING", keyID, wrapped)
+	return s.insert(ctx, "add a wrapped key", ErrWrappedKeyExists, s.add, keyID, wrapped)
 }
 
 // Replace adds replacement as the newest wrapped key of the real key ID:
@@ -116,7 +128,7 @@ func (s *WrappedKeyStore) Replace(ctx context.Context, keyID string, old, replac
 	if string(old) == string(replacement) {
 		return fmt.Errorf("%w: the replacement is the wrapped key it replaces", ErrInvalidArgument)
 	}
-	return s.insert(ctx, "replace a wrapped key", ErrWrappedKeyChanged, "INSERT INTO encryption_wrapped_keys (key_id, wrapping, wrapped_key) SELECT l.key_id, l.wrapping + 1, $3 FROM encryption_wrapped_keys AS l WHERE l.key_id = $1 AND l.wrapped_key = $2 AND NOT EXISTS (SELECT 1 FROM encryption_wrapped_keys AS n WHERE n.key_id = l.key_id AND n.wrapping > l.wrapping) ON CONFLICT DO NOTHING", keyID, old, replacement)
+	return s.insert(ctx, "replace a wrapped key", ErrWrappedKeyChanged, s.replace, keyID, old, replacement)
 }
 
 // insert runs one INSERT in a transaction of its own and reports success

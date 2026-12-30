@@ -32,6 +32,7 @@ type ledgerDriver struct {
 	fsync       string
 	recovery    bool
 	prepares    int
+	statements  []string // the statements on the usage table
 }
 
 func (d *ledgerDriver) Connect(context.Context) (driver.Conn, error) { return &ledgerConn{d: d}, nil }
@@ -64,6 +65,7 @@ func (c *ledgerConn) QueryContext(_ context.Context, query string, args []driver
 		return &ledgerRows{values: [][]driver.Value{{synchronous, fsync, c.d.recovery}}}, nil
 	}
 	c.d.queries++
+	c.d.statements = append(c.d.statements, query)
 	if c.d.queryErr != nil {
 		return nil, c.d.queryErr
 	}
@@ -287,5 +289,44 @@ func TestRecordThatWentBackGrantsNothing(t *testing.T) {
 	d3.mu.Unlock()
 	if n, err := a3.Allocate(ctx, "k", 100, 10); err != nil || n != 10 {
 		t.Fatalf("after an unknown commit: got %d, %v", n, err)
+	}
+}
+
+// InSchema puts the schema, as a quoted identifier, before every name of
+// the table: in the statement and in the name whose kind of table is
+// checked. Names the statements cannot hold are refused.
+func TestInSchema(t *testing.T) {
+	for name, schema := range map[string]string{"empty": "", "NUL": "a\x00b", "quote": "a'b", "backslash": "a\\b", "invalid UTF-8": "\xff"} {
+		db := sql.OpenDB(&ledgerDriver{})
+		if _, err := postgres.NewAllocator(db, postgres.InSchema(schema)); !errors.Is(err, postgres.ErrInvalidArgument) {
+			t.Errorf("Allocator, %s: %v", name, err)
+		}
+		if _, err := postgres.NewKeyStore(db, postgres.InSchema(schema)); !errors.Is(err, postgres.ErrInvalidArgument) {
+			t.Errorf("KeyStore, %s: %v", name, err)
+		}
+		if _, err := postgres.NewWrappedKeyStore(db, postgres.InSchema(schema)); !errors.Is(err, postgres.ErrInvalidArgument) {
+			t.Errorf("WrappedKeyStore, %s: %v", name, err)
+		}
+		_ = db.Close()
+	}
+	d := &ledgerDriver{limit: 100}
+	db := sql.OpenDB(d)
+	defer func() { _ = db.Close() }()
+	a, err := postgres.NewAllocator(db, nil, postgres.InSchema(`Re"seal`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := a.Allocate(context.Background(), "k", 100, 10); err != nil || n != 10 {
+		t.Fatalf("got %d, %v", n, err)
+	}
+	statement := d.statements[0]
+	const qualified = `"Re""seal".encryption_key_usage`
+	if strings.Count(statement, "encryption_key_usage") != 3 || strings.Count(statement, qualified) != 3 || !strings.Contains(statement, "'"+qualified+"'::pg_catalog.regclass") {
+		t.Fatalf("statement:\n%s", statement)
+	}
+	// Without the option the statement is the one of the package.
+	d2 := &ledgerDriver{limit: 100}
+	if _, err := ledgerAllocator(t, d2).Allocate(context.Background(), "k", 100, 10); err != nil || strings.Contains(d2.statements[0], `".`) {
+		t.Fatalf("%v\n%s", err, d2.statements[0])
 	}
 }

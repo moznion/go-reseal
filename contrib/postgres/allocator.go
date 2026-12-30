@@ -37,20 +37,27 @@
 //
 // # One table for all writers
 //
-// The statements name the table without a schema. Every connection of every
-// writer must therefore resolve encryption_key_usage to the same table: pin
-// one trusted schema as the search_path in the connection settings (the DSN
-// or the role's configuration), so that it also holds after a reconnect, and
-// do not let the role create tables in a schema that comes earlier in the
-// path. Writers that resolve different schemas draw on separate records, and
-// the same real key is then used beyond its limit.
+// Every connection of every writer must resolve encryption_key_usage to the
+// same table. Writers that resolve different tables draw on separate
+// records, and the same real key is then used beyond its limit.
 //
-// A temporary table comes before every schema of the search_path, whatever
-// the setting. The Allocator and the KeyStore therefore use a table only
-// when it is a permanent one: a temporary table of the same name on their
-// connection, or an unlogged table, which a crash empties, is answered like
-// a table without rows. Use pools that run no other statements, and revoke
+// With the option [InSchema] the statements of an Allocator, a KeyStore or
+// a WrappedKeyStore name their tables in one schema. Such a name does not
+// depend on the search_path, and no temporary table stands in for it: use
+// the option wherever the schema is known when the program is written.
+//
+// Without it the statements name the tables without a schema: pin one
+// trusted schema as the search_path in the connection settings (the DSN or
+// the role's configuration), so that it also holds after a reconnect, and
+// do not let the role create tables in a schema that comes earlier in the
+// path. A temporary table comes before every schema of the search_path,
+// whatever the setting: use pools that run no other statements, and revoke
 // TEMPORARY on the database from their roles.
+//
+// Either way the Allocator and the KeyStore use a table only when it is a
+// permanent one: a temporary table that the name resolves to, or an
+// unlogged table, which a crash empties, is answered like a table without
+// rows.
 //
 // # Notifications
 //
@@ -203,18 +210,24 @@ RETURNING g.n, u.allocated`
 
 // Allocator records usage slots in PostgreSQL. It is safe for concurrent use.
 type Allocator struct {
-	db   *sql.DB
-	mark watermark
+	db       *sql.DB
+	allocate string
+	mark     watermark
 }
 
 // NewAllocator returns an Allocator that uses db. Every connection of db must
-// resolve encryption_key_usage to the one table all writers share; see the
-// package documentation.
-func NewAllocator(db *sql.DB) (*Allocator, error) {
+// resolve encryption_key_usage to the one table all writers share: name its
+// schema with [InSchema], or see the package documentation for what the
+// search_path has to guarantee otherwise.
+func NewAllocator(db *sql.DB, opts ...Option) (*Allocator, error) {
 	if db == nil {
 		return nil, fmt.Errorf("%w: db is nil", ErrInvalidArgument)
 	}
-	return &Allocator{db: db}, nil
+	o, err := apply(opts)
+	if err != nil {
+		return nil, err
+	}
+	return &Allocator{db: db, allocate: o.in(allocate)}, nil
 }
 
 // Allocate records up to size more slots for keyID and returns the number
@@ -272,7 +285,7 @@ func (a *Allocator) Allocate(ctx context.Context, keyID string, maxEncryptions, 
 	}
 
 	var granted, allocated int64
-	switch err := tx.QueryRowContext(ctx, allocate, keyID, int64(size), int64(maxEncryptions)).Scan(&granted, &allocated); {
+	switch err := tx.QueryRowContext(ctx, a.allocate, keyID, int64(size), int64(maxEncryptions)).Scan(&granted, &allocated); {
 	case errors.Is(err, sql.ErrNoRows):
 		return 0, fmt.Errorf("%w: key is unknown, disabled or exhausted, its limit differs, or the table is not a permanent one", ErrNotGranted)
 	case err != nil:

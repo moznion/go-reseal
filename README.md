@@ -271,8 +271,12 @@ commit succeeded.
   drop them. Run the allocator only in a component that is trusted with
   the record, and give no other role write access to the table.
 - Every connection of every writer must resolve `encryption_key_usage` to
-  the same table. Pin one schema as the `search_path` in the connection
-  settings so that it also holds after a reconnect.
+  the same table. Name the schema with the option `postgres.InSchema`
+  (`postgres.NewAllocator(db, postgres.InSchema("reseal"))`, likewise
+  for the key set store and the wrapped keys): the statements then do not
+  depend on the `search_path`, and no temporary table stands in for the
+  table. Without the option, pin one schema as the `search_path` in the
+  connection settings so that it also holds after a reconnect.
 - A temporary table comes before every schema of the `search_path`. The
   allocator grants nothing when the name resolves to a temporary or an
   unlogged table. Revoke `TEMPORARY` on the database from its role.
