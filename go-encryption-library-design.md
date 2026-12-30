@@ -1,23 +1,23 @@
-# go-reseal 設計書 — 用途別の値の暗号化と鍵ローテーション
+# go-reseal design document: encryption of values per purpose and key rotation
 
-2026-12-27 ｜ `moznion/go-reseal` の実装仕様案。Go モジュールは `github.com/moznion/go-reseal`、パッケージ名は `reseal`。
+2026-12-27 | Draft implementation specification of `moznion/go-reseal`. The Go module is `github.com/moznion/go-reseal`, the package name is `reseal`.
 
-## 1. 目的と実装順
+## 1. Purpose and order of implementation
 
-バイト列を用途別に暗号化し、鍵を更新しても過去の値を読み出せるようにする。保存先には依存せず、呼び出し元は SQL、キャッシュ、キュー、ファイルのいずれでもよい。DB のカラムは代表的な用途の一つである。ライブラリは保存先の走査や更新を実行しない。
+The library encrypts byte strings per purpose and keeps old values readable after the keys are renewed. It does not depend on where a value is stored: the caller may use SQL, a cache, a queue or a file. A database column is one typical use. The library does not scan or update the storage.
 
-| 実装単位 | 担当 | 提供時期 |
+| Unit | Responsibility | Available |
 |---|---|---|
-| Core | Scope、Engine、暗号文形式、認証、静的な複数世代の鍵、単一値の再暗号化 | MVP |
-| managed | 分散使用枠、Polling、Key Lease、動的切替 | 後続の任意機能 |
-| contrib | DB 固有の管理ストアとクラウド SDK | 後続の別モジュール |
-| 利用アプリ | データの永続化、並行更新の検出、全件移行、鍵の配備と破棄の承認 | ライブラリの外部 |
+| Core | Scope, Engine, ciphertext format, authentication, static keys of several generations, re-encryption of a single value | MVP |
+| managed | Distributed usage slots, polling, Key Lease, dynamic switching | Later, as an optional feature |
+| contrib | Management stores for specific databases and cloud SDKs | Later, as separate modules |
+| Application | Persistence of the data, detection of concurrent updates, migration of all values, approval of key deployment and destruction | Outside the library |
 
-Claude Code は §2〜4 と §8 の初期試験を先に実装する。§5 は利用例。§6〜7 は拡張時の仕様として保管する。Core に SQL ドライバ、クラウド SDK、設定ファイルのパーサー、同期 goroutine を持ち込まない。利用者の既存プロジェクトの Go バージョンと命名規則を確認する。
+Claude Code implements §2 to §4 and the initial tests of §8 first. §5 is a usage example. §6 and §7 are kept as the specification for extensions. The Core takes in no SQL driver, cloud SDK, configuration file parser or synchronization goroutine. Check the Go version and the naming conventions of the user's existing project.
 
-## 2. 公開 API と防御対象
+## 2. Public API and what it protects against
 
-保存データ単独の流出と、異なる Scope 間の暗号文の取り違えに対処する。長さ、世代、同じ Scope 内のレコード差し替え、過去の値への巻き戻し、侵害されたアプリや鍵管理基盤は保証外。ID は保存先の名前から独立させ、用途や環境をまたぐ意図しない共有を防ぐ。
+The design addresses a leak of the stored data alone and the confusion of ciphertexts between different Scopes. It gives no guarantee about lengths, generations, the swapping of records within one Scope, a rollback to an old value, or a compromised application or key management system. An ID is independent of the name of the storage location, which prevents unintended sharing across purposes and environments.
 
 ```go
 type Scope struct {
@@ -25,7 +25,7 @@ type Scope struct {
     KeyName string
 }
 
-// *Engine が持つメソッド集合を示す説明用の型。公開型には加えない。
+// A type for explanation that shows the method set of *Engine. It is not added to the public types.
 type Operations interface {
     Encrypt(context.Context, Scope, []byte) ([]byte, error)
     Decrypt(context.Context, Scope, []byte) ([]byte, error)
@@ -34,10 +34,10 @@ type Operations interface {
 }
 ```
 
-NewStatic は §4 の台帳、鍵の供給元の有無、使用許可を検証し `(*Engine, error)` を返す。鍵素材は取得せず、鍵解決は操作ごとに行う。Engine.For(scope) は不正な ID や未知の鍵集合を拒否し、`(*Cipher, error)` を返す。束縛済み Cipher には同じ 4 操作を Scope 引数なしで提供する。鍵が一時的に使えなければ対応する操作を失敗させる。
+NewStatic validates the ledger of §4, the presence of a key source and the permissions, and returns `(*Engine, error)`. It does not fetch key material; keys are resolved per operation. Engine.For(scope) refuses an invalid ID or an unknown key set and returns `(*Cipher, error)`. A bound Cipher offers the same four operations without the Scope argument. When a key is temporarily unavailable, the operation that needs it fails.
 
 ```go
-// e は初期化済みの *reseal.Engine。保存先に依存しない例。
+// e is an initialized *reseal.Engine. The example does not depend on the storage.
 func protect(ctx context.Context, e *reseal.Engine, data []byte) ([]byte, error) {
     c, err := e.For(reseal.Scope{ID: "account.email.v1", KeyName: "pii"})
     if err != nil { return nil, err }
@@ -45,53 +45,53 @@ func protect(ctx context.Context, e *reseal.Engine, data []byte) ([]byte, error)
 }
 ```
 
-NeedsRotation は形式と世代に基づく候補判定で、false は真正性の証明にならない。Reencrypt は毎回元の値を認証し、現行の許可・予算を再確認して新しい nonce で暗号化する。呼び出し元が移行先世代を固定しているときは結果を保存する前に照合し、切替が起きたら再計画する。ID や鍵集合の変更では旧 Scope で復号して新 Scope で暗号化する。
+NeedsRotation selects candidates by format and generation; false is no proof of authenticity. Reencrypt authenticates the original value every time, checks the current permission and budget again and encrypts with a new nonce. A caller that has fixed the target generation of a migration compares the result with it before storing, and plans again if a switch happened. To change an ID or a key set, decrypt with the old Scope and encrypt with the new one.
 
-1 値の平文上限は初期案 1 MiB、v1 の暗号文は最大 1 MiB + 34 B。復号前後と暗号化前に長さを検査する。未知の形式・不正長・鍵利用不可・認証失敗・キャンセルを区別し、認証に失敗した値を平文として扱わない。
+The initial limit for the plaintext of one value is 1 MiB; a v1 ciphertext is at most 1 MiB + 34 B. Lengths are checked before and after decryption and before encryption. An unknown format, an invalid length, an unavailable key, a failed authentication and a cancellation are distinguished, and a value that failed authentication is never treated as plaintext.
 
-エラーは次の番兵エラーで分類し、呼び出し元は errors.Is で判定する。キャンセルと期限超過には標準の context.Canceled と context.DeadlineExceeded を返す。KeyProvider と Consume が返したエラーは秘密値を含み得るため、包まず、文言にも含めない。
+Errors are classified by the following sentinel errors, which the caller tests with errors.Is. Cancellation and an exceeded deadline return the standard context.Canceled and context.DeadlineExceeded. An error returned by KeyProvider or Consume may contain secret values, so it is neither wrapped nor included in the message.
 
-| 番兵エラー | 条件 |
+| Sentinel error | Condition |
 |---|---|
-| ErrInvalidConfig | NewStatic が構成を拒否した |
-| ErrInvalidScope | ID または鍵集合名が不正、または鍵集合が台帳にない |
-| ErrInvalidFormat | 未知の形式・方式、世代 0 |
-| ErrInvalidLength | 平文が上限を超える、または暗号文の長さが方式に合わない |
-| ErrKeyUnavailable | 鍵集合に現行がない、世代が台帳にない、復号が許可されていない、鍵解決に失敗した |
-| ErrEncryptionExpired | 現行世代の暗号化期限に達した |
-| ErrAuthenticationFailed | 指定の Scope と世代で認証できない |
-| ErrUsageDenied | Consume が枠を拒否した |
+| ErrInvalidConfig | NewStatic refused the configuration |
+| ErrInvalidScope | The ID or the key set name is invalid, or the key set is not in the ledger |
+| ErrInvalidFormat | Unknown format or scheme, or generation 0 |
+| ErrInvalidLength | The plaintext exceeds the limit, or the length of the ciphertext does not fit the scheme |
+| ErrKeyUnavailable | The key set has no current generation, the generation is not in the ledger, decryption is not permitted, or the key could not be resolved |
+| ErrEncryptionExpired | The current generation has reached its encryption expiry |
+| ErrAuthenticationFailed | The value cannot be authenticated with the given Scope and generation |
+| ErrUsageDenied | Consume refused a slot |
 
-Core は ID の業務上の正しさを判断できない。信頼するアプリが用途ごとに ID と KeyName の組を登録し、入力データから選ばせない。For と直接呼び出しで同じ検証を行う。NeedsRotation は読み取り可能な既知世代と現行世代の相違を返す。現行なし、未知世代、復号不許可の世代、構造不正はエラー。認証、鍵解決、枠消費、暗号化期限の確認は行わない。
+The Core cannot judge whether an ID is right for the business. The trusted application registers a pair of ID and KeyName per purpose and does not let input data choose it. For and the direct calls perform the same validation. NeedsRotation returns whether a known, readable generation differs from the current one. The absence of a current generation, an unknown generation, a generation whose decryption is not permitted and an invalid structure are errors. It performs no authentication, key resolution, slot consumption or check of the encryption expiry.
 
-## 3. 保存形式 v1
+## 3. Storage format v1
 
-実装が従うバイト単位の規則と固定テストベクターは、リポジトリの FORMAT.md にまとめる。この章は決定の理由を含めて同じ内容を説明する。
+The byte-level rules the implementation follows and the fixed test vectors are collected in FORMAT.md of the repository. This chapter explains the same content together with the reasons for the decisions.
 
-**決定**　標準形式は先頭 6 バイトを固定する。利用側が参照する鍵世代の位置と長さを、方式やペイロードの変更後も維持する。この位置情報は保守用の候補抽出に限って公開する。
+**Decision:** The standard format fixes the first 6 bytes. The position and the length of the key generation that users refer to stay the same after the scheme or the payload changes. This position is published only for selecting candidates in maintenance.
 
-| Go のバイト範囲 | 内容 | 規約 |
+| Go byte range | Content | Rule |
 |---|---|---|
-| [0:1] | 形式バージョン | 初版 0x01 |
-| [1:2] | 方式 ID | 0x01 はローカル AES-256-GCM |
-| [2:6] | 鍵世代 | 符号なし 32 bit、ビッグエンディアン。0 は予約 |
-| [6:] | 方式固有のペイロード | 方式 0x01 は nonce 12 バイト、暗号文、認証タグ 16 バイトの順 |
+| [0:1] | Format version | 0x01 in the first edition |
+| [1:2] | Scheme ID | 0x01 is local AES-256-GCM |
+| [2:6] | Key generation | Unsigned 32 bit, big endian. 0 is reserved |
+| [6:] | Payload specific to the scheme | For scheme 0x01: 12-byte nonce, ciphertext, 16-byte authentication tag, in this order |
 
-例として方式 0x01、世代 1 の先頭は hex で 010100000001。最短でもこの方式の全体は 34 バイト。Engine がヘッダーを構築し、その 6 バイト全体を §3 の AAD に組み入れて認証する。暗号化後に未認証のヘッダーを付け足さない。復号時は方式ごとに長さと許可設定をチェックする。世代と方式の分布は DB 閲覧者に見える。
+For example, scheme 0x01 and generation 1 begin with 010100000001 in hex. With this scheme the whole value is at least 34 bytes long. The Engine builds the header and authenticates all 6 bytes of it as part of the AAD of §3. No unauthenticated header is attached after encryption. Decryption checks the length and the permission settings per scheme. The distribution of generations and schemes is visible to anyone who can read the database.
 
-#### v1 のバイト仕様
+#### Byte specification of v1
 
-Core は Go 1.25 以上を対象とし、方式 0x01 の生成と復号を一元管理する。32 バイトの鍵で aes.NewCipher を呼び、cipher.NewGCMWithRandomNonce に渡す。Seal/Open の nonce 引数は空。Seal が返す nonce 付き出力をそのままヘッダーに続ける。未知の形式・方式・世代 0・長さ不正は拒否する。
+The Core targets Go 1.25 or later and manages the creation and decryption of scheme 0x01 in one place. It calls aes.NewCipher with a 32-byte key and passes the result to cipher.NewGCMWithRandomNonce. The nonce argument of Seal and Open is empty. The output of Seal, which includes the nonce, follows the header as it is. An unknown format, an unknown scheme, generation 0 and an invalid length are refused.
 
-AAD は次の順に連結する。固定の ASCII 文字列 reseal/v1、Scope.ID の UTF-8 バイト長（uint16 BE）、Scope.ID、鍵集合名の同形式の長さ、鍵集合名、格納する 6 バイトのヘッダー。ID と名前は各 1〜65535 バイト、UTF-8 の完全一致、終端 NUL なし、暗黙の正規化なし。不正な UTF-8 を含む ID と名前は拒否する。実鍵 ID は AAD に含めない。ヘッダー以外は信頼済み設定から組み立てる。保存先の名前だけの変更は同じ ID を保てるが、ID・鍵集合名の変更は旧設定で読み新設定で再暗号化する。
+The AAD is the concatenation, in this order, of the fixed ASCII string reseal/v1, the length of Scope.ID in UTF-8 bytes (uint16 BE), Scope.ID, the length of the key set name in the same form, the key set name, and the 6-byte header that is stored. The ID and the name are each 1 to 65535 bytes long, are compared as exact UTF-8, have no terminating NUL and are not normalized implicitly. An ID or a name with invalid UTF-8 is refused. The real key ID is not included in the AAD. Everything except the header is built from trusted configuration. A change of only the name of the storage location can keep the same ID, but a change of the ID or the key set name requires reading with the old configuration and re-encrypting with the new one.
 
-§2 の account.email.v1、世代 1 の期待 AAD（hex）
+Expected AAD (hex) for account.email.v1 of §2 and generation 1
 
 ```text
 72657365616c2f763100106163636f756e742e656d61696c2e76310003706969010100000001
 ```
 
-同じ Scope の世代 256、0x01020304、0xFFFFFFFF の期待 AAD（hex）。ヘッダーは末尾の 6 バイト。
+Expected AAD (hex) for the same Scope and the generations 256, 0x01020304 and 0xFFFFFFFF. The header is the last 6 bytes.
 
 ```text
 72657365616c2f763100106163636f756e742e656d61696c2e76310003706969010100000100
@@ -99,21 +99,21 @@ AAD は次の順に連結する。固定の ASCII 文字列 reseal/v1、Scope.ID
 72657365616c2f763100106163636f756e742e656d61696c2e763100037069690101ffffffff
 ```
 
-仕様の所有者は本モジュール。固定の ASCII プレフィックス reseal/v1 は形式 v1 のプロトコル定数であり、アプリ別に変更しない。破壊的変更には新しい形式番号と旧デコーダの保持期間、移行手順を要求する。Scope の定義と暗号化したデータの形式バージョンを混同しない。
+This module owns the specification. The fixed ASCII prefix reseal/v1 is a protocol constant of format v1 and is not changed per application. A breaking change requires a new format number, a period for which the old decoder is kept, and a migration procedure. Do not confuse the definition of a Scope with the format version of the encrypted data.
 
-**復号互換試験**　上記 AAD、テスト専用の全バイトゼロの 32 バイト鍵、平文 hex `616c696365` に対する暗号文の一例を示す。新規暗号化では毎回ランダムな nonce を使い、この値との一致は要求しない。世代 256、0x01020304、0xFFFFFFFF とマルチバイトの Scope を含む固定暗号文は、Ruby の OpenSSL で本実装と独立に生成し、testdata/v1_vectors.json に置く。
+**Decryption compatibility test:** The following is an example of a ciphertext for the AAD above, a 32-byte key of all zero bytes that is used in tests only, and the plaintext hex `616c696365`. A new encryption uses a random nonce every time and is not required to match this value. Fixed ciphertexts, including the generations 256, 0x01020304 and 0xFFFFFFFF and a multibyte Scope, are generated with Ruby's OpenSSL independently of this implementation and placed in testdata/v1_vectors.json.
 
 ```text
 010100000001d3c31af365ab8c1f8ce3cd946f6b70685b0690f887c2a9fccc8312d33f92d47c72
 ```
 
-## 4. 鍵台帳と静的構成
+## 4. Key ledger and static configuration
 
-| 名前 | 役割 | 例 |
+| Name | Role | Example |
 |---|---|---|
-| KeyName | 論理鍵集合。列設定から決定 | pii |
-| Version | 集合内の不変の世代番号。ヘッダーに保存 | 3 |
-| KeyID | 実鍵の不変 ID。上限管理の単位 | pii-key-003 |
+| KeyName | Logical key set. Determined by the column configuration | pii |
+| Version | Immutable generation number within the set. Stored in the header | 3 |
+| KeyID | Immutable ID of the real key. The unit in which limits are managed | pii-key-003 |
 
 ```go
 type KeyMetadata struct {
@@ -121,8 +121,8 @@ type KeyMetadata struct {
     KeyID string
     Version uint32
     CanEncrypt, CanDecrypt bool
-    ExpiresAt time.Time // 暗号化期限
-    MaxEncryptions uint64 // 実鍵の累積暗号化回数の上限
+    ExpiresAt time.Time // encryption expiry
+    MaxEncryptions uint64 // limit of the cumulative number of encryptions with the real key
 }
 
 type KeyProvider interface {
@@ -130,11 +130,11 @@ type KeyProvider interface {
 }
 ```
 
-- Static では鍵集合内で CanEncrypt が真の唯一の行を現行とする。鍵解決は KeyID で行い、任意の AEAD を受け取らない。Keys は同じ ID に常に同じ秘密鍵を返し、欠落時はエラーにする。Keys と Consume は並行呼び出しに対応させる。
-- 復号では検証前の世代番号を検索の手掛かりに限定する。鍵集合名と世代の組で台帳を引き、CanDecrypt を確認し、対応する KeyID だけを使う。書き込み期限が過ぎても CanDecrypt が有効なら読める。認証に失敗したら他の鍵や平文へフォールバックしない。
-- (KeyName, Version) → KeyID の対応は追記専用。鍵の差し替え、退役した番号の再利用、uint32 の周回は禁止。上限に近づく前に新形式への移行を計画する。別名でも同じ鍵素材には同じ実鍵 ID を用いる。旧台帳、ID、復元用鍵を対応させて復元試験を行う。
+- In a static configuration, the only row of a key set whose CanEncrypt is true is the current generation. Keys are resolved by KeyID; an arbitrary AEAD is not accepted. Keys always returns the same secret key for the same ID and an error when the key is missing. Keys and Consume must support concurrent calls.
+- Decryption uses the generation number, which is not verified yet, only as a hint for the lookup. It looks up the ledger by the pair of key set name and generation, checks CanDecrypt and uses only the corresponding KeyID. A value stays readable after the write expiry as long as CanDecrypt is set. When authentication fails, there is no fallback to another key or to plaintext.
+- The mapping (KeyName, Version) → KeyID is append-only. Replacing a key, reusing the number of a retired generation and wrapping around uint32 are forbidden. Plan a migration to a new format before the limit comes close. The same key material uses the same real key ID even under another name. Test the restoration with the old ledger, the IDs and the keys for restoration matched to each other.
 
-### 4.1 Static 構成の運用条件
+### 4.1 Operating conditions of the static configuration
 
 ```go
 type StaticConfig struct {
@@ -145,36 +145,36 @@ type StaticConfig struct {
 
 type UsageRequest struct {
     KeyID string
-    MaxEncryptions uint64 // 台帳が KeyID に宣言した上限
+    MaxEncryptions uint64 // the limit the ledger declares for KeyID
 }
 ```
 
-NewStatic(cfg StaticConfig) は台帳をコピーし、集合名と世代の組で索引を作る。空の台帳、不正な名前、空の KeyID、世代 0、重複、同一集合の複数の書き込み先、Keys の欠落を拒否する。同じ鍵集合で同じ KeyID を複数の世代に割り当てた台帳も拒否する。別の鍵集合が同じ KeyID を参照する台帳は許可し、使用枠を合算する。書き込み先には CanDecrypt、ExpiresAt の設定、1 以上の MaxEncryptions、Consume を必須とする。MaxEncryptions は実鍵の全期間・全プロセス・全別名を合算した暗号化回数の上限で、2^32 を超える値は書き込み先以外の行でも拒否する。同じ KeyID の行は同じ値を宣言するか 0 のままにし、異なる値は拒否する。NewStatic は宣言を検証し、Engine は Seal のたびに実鍵 ID と宣言値を UsageRequest として Consume に渡す。Engine は回数を数えない。Consume の供給元は、宣言値を自分の永続台帳の上限と照合し、その実鍵に付与する枠の累計を MaxEncryptions 以下に保つ。ExpiresAt が過去でも初期化は成功する。現在時刻が ExpiresAt 以降の間は Encrypt と Reencrypt を ErrEncryptionExpired で拒否し、CanDecrypt が真なら Decrypt は成功する。期限後に再起動したプロセスも復号を続けられる。ExpiresAt は壁時計の絶対時刻として扱い、NewStatic は単調時計の読みを取り除く。期限は鍵解決の前、Consume の前、Seal の直前に確認する。保証するのは最後の確認の時点で期限に達していないことであり、Seal の完了と呼び出し元による保存はその後に起こる。壁時計の巻き戻しは検出しない。読み取り専用の集合は現行なしで許可し、Encrypt と Reencrypt は失敗させる。全体が読み取り専用なら Consume は不要。For は鍵素材の取得や枠の消費を行わない。世代の再利用や鍵素材の差し替えなど、過去の配備との矛盾は運用側が履歴と照合する。
+NewStatic(cfg StaticConfig) copies the ledger and builds an index by the pair of set name and generation. It refuses an empty ledger, an invalid name, an empty KeyID, generation 0, a duplicate, several write targets in one set and missing Keys. It also refuses a ledger that assigns the same KeyID to several generations of the same key set. A ledger in which different key sets refer to the same KeyID is permitted, and their usage is added up. A write target requires CanDecrypt, a set ExpiresAt, a MaxEncryptions of at least 1 and Consume. MaxEncryptions is the limit of the number of encryptions with the real key over its whole lifetime, all processes and all aliases; a value above 2^32 is refused even in a row that is not a write target. Rows with the same KeyID declare the same value or leave it 0; different values are refused. NewStatic validates the declaration, and the Engine passes the real key ID and the declared value to Consume as a UsageRequest at every Seal. The Engine does not count. The provider of Consume compares the declared value with the limit in its own persistent ledger and keeps the total of the slots granted for the real key at or below MaxEncryptions. Initialization succeeds even if ExpiresAt is in the past. While the current time is at or after ExpiresAt, Encrypt and Reencrypt are refused with ErrEncryptionExpired, and Decrypt succeeds if CanDecrypt is true. A process restarted after the expiry can therefore continue to decrypt. ExpiresAt is treated as an absolute wall clock time, and NewStatic strips its monotonic clock reading. The expiry is checked before the key is resolved, before Consume and immediately before Seal. What is guaranteed is that the expiry was not reached at the last check; the completion of Seal and the storing by the caller happen after it. A wall clock that is set back is not detected. A read-only set is permitted without a current generation, and its Encrypt and Reencrypt fail. If the whole configuration is read-only, Consume is not needed. For neither fetches key material nor consumes a slot. Operators compare the ledger with its history to find contradictions with past deployments, such as a reused generation or replaced key material.
 
-静的な台帳と鍵を起動時に注入する。鍵素材は秘密管理基盤から供給し、管理 DB・Polling・Lease は不要。台帳は再起動時に再構築できる版管理済みの設定とし、旧世代は復号専用で残せる。新鍵をまず全リーダーへ配布し、旧プロセスを停止・排出してから書き込み世代を変更する。緊急時は外部で旧プロセスの使用を遮断する。
+The static ledger and the keys are injected at startup. Key material is supplied from a secret management system; no management database, polling or lease is needed. The ledger is a version-controlled configuration that can be rebuilt at a restart, and old generations can be kept for decryption only. Distribute a new key to all readers first, stop and drain the old processes, and then change the write generation. In an emergency, block the use by old processes from outside.
 
-**標準方式の使用回数の上限は MVP から必須。** ランダム nonce の同一実鍵では全利用者の累積 Seal 回数を 2^32 以下にする。台帳の MaxEncryptions でこの範囲内の上限を実鍵ごとに宣言する。標準実装は実鍵ごとの消費許可を Seal 直前に要求する。最小構成は単一ライターで、起動前に運用側が永続台帳に記帳した再利用不能な有限枠を一度だけ渡し、プロセス内で原子的に消費する。終了時の残りは破棄する。同じ起動設定のまま再起動して枠を復活させない。実鍵ごとの台帳が保証できない構成では書き込みを許可しない。外部の割当保証がないまま自動再起動・水平複製する用途には使わない。§6.5 はこの供給を自動化する選択肢である。
+**A limit on the number of uses of the standard scheme is mandatory from the MVP on.** With random nonces, the cumulative number of Seals by all users of the same real key is kept at or below 2^32. MaxEncryptions in the ledger declares a limit within this range for each real key. The standard implementation requires permission to consume for the real key immediately before Seal. The minimal configuration is a single writer: before the start, operators record a finite number of slots that cannot be reused in a persistent ledger and hand them over exactly once, and the process consumes them atomically. What is left at exit is discarded. A restart with the same startup configuration must not revive the slots. In a configuration that cannot guarantee a ledger per real key, writing is not permitted. Do not use it for automatic restarts or horizontal replication without an external guarantee of the allocation. §6.5 is an option that automates this supply.
 
-Consume は成功時に指定された実鍵の 1 枠を確定消費する。呼び出しが待機し得るため、復帰後にも期限と context を確認する。中断しても枠は戻さない。Core は外部台帳の永続性や他プロセスへの二重配布を検証できない。MVP は Consume の実装を公開せず、有限の実装はテストと Example だけに置く。
+On success, Consume has definitively consumed one slot of the given real key. The call may wait, so the expiry and the context are checked again after it returns. An interruption does not return the slot. The Core cannot verify the durability of an external ledger or whether slots were also handed to another process. The MVP publishes no implementation of Consume; finite implementations exist only in tests and Examples.
 
-#### 使用許可の境界
+#### Boundary of the permission to use a key
 
-最小構成では Engine へ実鍵 ID 別の消費処理を注入する。外部保証の具体例は、起動監督プロセスが単一の永続台帳で一意な起動 ID と割当数を確定し、その起動だけに枠を渡す構成。クラッシュ時の再配布は禁止。同じ実鍵を使うライターが増えるときは共通の割当元に移す。単なる環境変数の残数や再生成可能なローカルカウンターでは保証できない。
+In the minimal configuration, the consumption per real key ID is injected into the Engine. A concrete example of an external guarantee is a supervisor process that settles a unique startup ID and the number of allocated slots in a single persistent ledger and hands the slots to that startup only. Redistribution after a crash is forbidden. When more writers use the same real key, move to a common allocator. A remaining count in an environment variable or a local counter that can be recreated gives no guarantee.
 
-| 時点 | 動作 |
+| Time | Action |
 |---|---|
-| 初期化 | 書き込み用の実鍵、世代、許可期限、回数の上限、残枠の供給元を検証。期限未設定、上限未設定、上限が 2^32 超、矛盾、供給元なしでは書き込み不可 |
-| 変換開始 | 一つの世代を選択して必要な鍵を解決。待機後は権限と期限を再確認 |
-| Seal 直前 | 同じ実鍵の 1 枠を原子的に消費。失敗時は Seal せずエラーを返す。消費後は SQL 失敗を含め返却しない |
-| 復号 | 読み取り権限だけで許可された過去世代を解決する。書き込み枠は使わない |
+| Initialization | Validate the real key for writing, the generation, the expiry of the permission, the usage limit and the source of the remaining slots. Writing is impossible with no expiry, no limit, a limit above 2^32, a contradiction or no source |
+| Start of a conversion | Select one generation and resolve the keys it needs. After waiting, check the permission and the expiry again |
+| Immediately before Seal | Atomically consume one slot of the same real key. On failure, return an error without Seal. After consumption the slot is not returned, not even when the SQL fails |
+| Decryption | Resolve a permitted past generation with the read permission only. No write slot is used |
 
-## 5. 外部アプリとの相互運用
+## 5. Interoperation with external applications
 
-以下は利用側の定義を使った接続例。go-reseal に生成コード専用の型や依存は追加しない。§2〜4 と §8 の Core 試験だけで単独リリースできる。
+The following is an example of a connection that uses definitions of the user's side. No type or dependency specific to generated code is added to go-reseal. The library can be released on its own with only §2 to §4 and the Core tests of §8.
 
-### 接続契約 v1
+### Connection contract v1
 
-利用側が次の小さな interface を宣言する。双方の本体は相互に import しない。アプリケーションの配線コードだけが両方を参照する。
+The user's side declares the following small interface. Neither side imports the other. Only the wiring code of the application refers to both.
 
 ```go
 type Cipher interface {
@@ -185,10 +185,10 @@ type Cipher interface {
 type BindCipher func(id, keyName string) (Cipher, error)
 ```
 
-生成コードは宣言した ID と鍵集合名を組にして初期化時に BindCipher を呼ぶ。例えば email には account.email.v1 と pii を渡す。アプリ側の次の関数では、gen は生成パッケージ、`reseal` は `moznion/go-reseal` のパッケージ名。アプリ側で `import "github.com/moznion/go-reseal"` を使用する。関数の戻り値を gen.Cipher と明記して Go の型を合わせる。
+The generated code calls BindCipher at initialization with the declared pair of ID and key set name. For email, for example, it passes account.email.v1 and pii. In the following function of the application, gen is the generated package and `reseal` is the package name of `moznion/go-reseal`. The application uses `import "github.com/moznion/go-reseal"`. The return type of the function is written as gen.Cipher so that the Go types match.
 
 ```go
-// e は配備時に許可した組だけを受け取る。
+// e receives only the pairs that were permitted at deployment.
 func bind(e *reseal.Engine) gen.BindCipher {
     if e == nil { return nil }
     return func(id, keyName string) (gen.Cipher, error) {
@@ -199,25 +199,25 @@ func bind(e *reseal.Engine) gen.BindCipher {
 }
 ```
 
-**不変条件**　For は Scope を値で固定する。各 Engine の台帳に従い、暗号化時に現行世代を、復号時に暗号文が参照する許可済み世代を選ぶ。空の平文は有効。成功時の暗号文は非空。入力スライスは変更・保持せず、返却バッファは呼び出し元が所有する。並行利用を許し、エラー時には部分結果を返さない。秘密値をログに含めない。独自実装の正しさは interface だけでは検証できない。
+**Invariants:** For fixes the Scope by value. According to the ledger of its Engine, a Cipher selects the current generation for encryption and the permitted generation the ciphertext refers to for decryption. An empty plaintext is valid. A ciphertext returned on success is not empty. The input slice is neither changed nor retained, and the caller owns the returned buffer. Concurrent use is permitted, and no partial result is returned with an error. Secret values are not logged. The interface alone cannot verify that a custom implementation is correct.
 
-**静的構成の切替**　既存の Cipher は元の Engine を参照し続ける。新旧世代を読める構成を全リーダーに先行配備する。旧ライターへの受付を止め、進行中の処理、トランザクション、遅延書き込みを排出する。新しい書き込み世代で Engine と束縛先を再構築してから受付を再開する。再構築で枠を復活させない。SQL の再生成は不要。動的な世代追従は managed 導入時のみ提供する。
+**Switching a static configuration:** An existing Cipher keeps referring to its original Engine. First deploy a configuration that can read the old and the new generation to all readers. Stop accepting work on the old writers and drain running operations, transactions and delayed writes. Rebuild the Engine and what is bound to it with the new write generation, and then accept work again. The rebuild must not revive slots. The SQL does not need to be generated again. Following generations dynamically is offered only with managed.
 
-**統合試験**　同じ Scope で直接暗号化した値を利用側で復号し、逆方向でも確認する。別 ID・別鍵集合では失敗し、同じ ID の保存先の名前変更では成功する。旧世代で書いた値を新旧鍵保持中に読み、再暗号化後に旧鍵なしで読めることを確かめる。提供元が復号用の固定データを管理する。組み込み側の独立した試験モジュールで両者の版を固定し、更新時に互換試験を実施する。
+**Integration test:** Decrypt a value that was encrypted directly with the same Scope on the user's side, and check the opposite direction as well. It fails with another ID or another key set, and succeeds when the storage location of the same ID is renamed. Check that a value written with the old generation can be read while the old and the new key are held, and that it can be read without the old key after re-encryption. The provider maintains the fixed data for decryption. An independent test module on the embedding side pins the versions of both and runs the compatibility test at every update.
 
-## 6. 運用拡張（MVP 後）
+## 6. Operational extensions (after the MVP)
 
-以下は利用者が選択する管理機能。鍵の設定は Go API で渡す。YAML は運用者が構成を外部化する場合の例で、利用アプリの SQL 生成設定には含めない。
+The following are management features that the user opts into. Keys are configured through the Go API. The YAML is an example for operators who externalize the configuration; it is not part of the SQL generation settings of the application.
 
-managed は同じ Go モジュールの任意サブパッケージとして Core と内部の暗号処理を共有する。Core から managed を import しない。managed の束縛済みオブジェクトは各呼び出しで最新の状態を参照し、§2 と同じ 4 操作を提供する。§5 のアプリ側で binder の引数型を managed の型に替えればよい。静的 Engine の内部状態を外部から変更しない。
+managed is an optional subpackage of the same Go module and shares the internal cryptographic processing with the Core. The Core does not import managed. A bound object of managed refers to the latest state at each call and offers the same four operations as §2. In the application of §5, only the argument type of the binder changes to the type of managed. The internal state of a static Engine is not changed from outside.
 
-### 6.1 Managed 構成のローテーション方針
+### 6.1 Rotation policy of a managed configuration
 
-**使用回数・期限は厳守し、本番に残す世代数は目標値とする。** キャッシュ件数、復号可能な世代、復元用の保管期間は別に管理する。メモリからの追い出しで復号権限や世代履歴を消さない。次の例は分散割当と動的同期の両方を選んだ場合に限る。
+**The number of uses and the expiry are strictly enforced; the number of generations kept in production is a target.** The number of cache entries, the generations that can be decrypted and the retention period for restoration are managed separately. Eviction from memory does not remove a decryption permission or the history of generations. The following example applies only when both distributed allocation and dynamic synchronization are selected.
 
-#### いつ鍵を切り替えるか
+#### When to switch keys
 
-**採用方針**　鍵集合ごとに使用期間と暗号化回数を監視し、先に到達する上限に間に合うように外部の管理処理が切替を開始する。運用者の指示でも開始できる。target_generations は移行の優先順位を決める目標であり、新鍵の配布を妨げない。
+**Policy:** An external management process monitors the age and the number of encryptions of each key set and starts a switch in time for whichever limit is reached first. An operator can also start it. target_generations is a target that determines the priority of migrations and does not block the distribution of a new key.
 
 ```yaml
 keys:
@@ -235,43 +235,43 @@ keys:
       lease_duration: 120s
 ```
 
-同期の既定値は poll_interval が 30 秒、lease_duration が 120 秒。その他の数値は運用例とする。90d は 90 × 24 時間と定義する。期間・回数・世代数には正の値を要求する。一時的な世代数超過を理由に安全な新鍵の導入を止めない。設定ファイルにはポリシーだけを置き、現在の世代、使用開始時刻、累積割当量は管理基盤で永続化する。
+The synchronization defaults are 30 seconds for poll_interval and 120 seconds for lease_duration. The other numbers are operating examples. 90d is defined as 90 × 24 hours. The age, the count and the number of generations must be positive. A temporary excess of generations is no reason to stop the introduction of a safe new key. The configuration file holds only the policy; the current generation, the time the use began and the cumulative allocation are persisted in the management system.
 
-| 契機 | 判定と動作 |
+| Trigger | Decision and action |
 |---|---|
-| 使用期間 | その実鍵を初めて書き込み用に有効化した UTC 時刻から計算する。再起動や切り戻しで起算点を変えない。期限以降の新規暗号化を拒否する |
-| 使用回数 | 同じ実鍵を使う全プロセス・全列で合算する。上限 N 回は最大値であり、未使用枠の破棄で早く停止する場合もある。N+1 回目は暗号化前に拒否する。ランダム nonce の AES-GCM では N が 2^32 を超える設定を拒否する |
-| 手動指示 | 計画移行では通常の配布・切替手順を前倒しする。漏洩の疑いがあれば直ちに失効を指示し、必要に応じて旧ライターを隔離して（§6.6）、安全な新鍵へ緊急切替する。旧データの扱いは事故対応手順に従う |
+| Age | Counted from the UTC time at which the real key was first enabled for writing. A restart or a rollback does not change the starting point. New encryptions at or after the expiry are refused |
+| Number of uses | Added up over all processes and all columns that use the same real key. The limit N is a maximum; discarded unused slots may stop the key earlier. Use N+1 is refused before encryption. With AES-GCM and random nonces, a configuration with N above 2^32 is refused |
+| Manual instruction | A planned migration brings the usual distribution and switching procedure forward. When a leak is suspected, order the revocation at once, isolate old writers if necessary (§6.6) and switch to a safe new key immediately. Old data is handled by the incident response procedure |
 
-管理処理は、残り時間と「残り使用枠 ÷ 想定ピーク暗号化回数毎秒」の短い方を、配布・必要な旧世代整理・検証・再試行に要する時間と比較する。余裕を持って準備を始め、期限と残枠を監視する。予測は準備開始の目安に限り、書き込み時の上限検査は省略しない。例えば毎秒 1,000 回なら 10 億回まで約 11.6 日で、90 日周期では間に合わない。
+The management process compares the shorter of the remaining time and "remaining slots ÷ expected peak encryptions per second" with the time needed for distribution, the necessary cleanup of old generations, verification and retries. It starts the preparation with a margin and monitors the expiry and the remaining slots. A forecast only indicates when to start preparing; it does not replace the check of the limit at writing. At 1,000 encryptions per second, for example, one billion is reached in about 11.6 days, so a 90-day cycle is too long.
 
-managed の RotationPolicy は、使用期間の上限、暗号化回数の上限、切替の準備に要する時間、目標世代数を設定として受け取る。管理処理は、実鍵を書き込み用に有効化した時刻、払い出し済みの使用枠の数、想定する最大の払い出し速度、本番にある世代数を渡して判定を求める。判定は次の 3 つで、理由と期限、残りの使用枠を合わせて返す。
+RotationPolicy of managed takes as its configuration the maximum age, the maximum number of encryptions, the time needed to prepare a switch and the target number of generations. The management process asks for a decision and passes the time at which the real key was enabled for writing, the number of slots already granted, the expected maximum rate of granting and the number of generations in production. There are three decisions, returned together with the reason, the deadline and the remaining slots.
 
-| 判定 | 条件 |
+| Decision | Condition |
 |---|---|
-| 書き込み停止 | 期限に達した、または使用枠をすべて払い出した。管理処理は直ちに次の世代へ切り替える |
-| 切替準備 | 期限までの残り時間、または最大の払い出し速度で使用枠がなくなるまでの時間が、準備に要する時間以下になった |
-| 継続 | 上のどちらでもない |
+| Stop writing | The expiry was reached, or all slots were granted. The management process switches to the next generation at once |
+| Prepare a switch | The time left until the expiry, or until the slots run out at the maximum rate of granting, is no longer than the time needed for the preparation |
+| Continue | Neither of the above |
 
-書き込み停止の後に起きることは理由によって異なる。期限に達した場合は、すべての Engine が新規暗号化を拒否する。使用枠をすべて払い出した場合は、アロケーターが新しい枠を払い出さなくなる。各ライターは、実鍵とリースが有効な間、払い出し済みの枠を使って暗号化を続ける。判定は払い出し済みの枠を取り消さない。
+What happens after "stop writing" depends on the reason. If the expiry was reached, every Engine refuses new encryptions. If all slots were granted, the allocator grants no new slots, and each writer continues to encrypt with the slots it was granted while the real key and the lease are valid. The decision does not revoke granted slots.
 
-本番にある世代数が目標を超えると、判定とは別に旧世代の移行が必要であることを返す。払い出し済みの数が上限を超えているなど、記録と設定が合わない状態はエラーとする。
+When the number of generations in production exceeds the target, the policy also reports, separately from the decision, that old generations need to be migrated. A state in which the records do not fit the configuration, such as more granted slots than the limit, is an error.
 
-#### 誰が判断し、誰が実行するか
+#### Who decides and who carries it out
 
-| 担当 | 契約 |
+| Party | Contract |
 |---|---|
-| 運用拡張の RotationPolicy | 設定と運用状態を入力に、継続・切替準備・書き込み停止の判定と理由を返す。外部処理から呼べる判定・世代切替支援 API を提供する |
-| 外部の鍵管理基盤・管理ジョブ | 新鍵生成、使用枠の永続管理、全リーダーの配布確認、現行世代の切替、監査を担当する。鍵集合と変更前の Revision を条件に原子的に切り替え、重複要求を冪等に扱う |
-| 同期処理と Engine | 同期済みの現行ポインタ に対応する実鍵の世代に対して、有効期限・失効状態・Key Lease（§6.6）・使用枠を暗号化前に確認する。個々のアプリが自律的に世代を進めることはない |
-| 専用バッチ | 通常の書き込み先の切替とは非同期に §6.4 の移行を実行する。残存件数、失敗、再試行、消費枠を監視する |
+| RotationPolicy of the operational extension | Takes the configuration and the operating state and returns the decision to continue, prepare a switch or stop writing, with the reason. Offers an API for decisions and support of generation switches that external processes can call |
+| External key management system and management jobs | Generate new keys, persist the usage slots, confirm the distribution to all readers, switch the current generation and audit. They switch atomically on the condition of the key set and the Revision before the change, and treat duplicate requests as idempotent |
+| Synchronization and Engine | Before encryption, check the expiry, the revocation state, the Key Lease (§6.6) and the slots of the generation of the real key that the synchronized current pointer refers to. An application never advances a generation on its own |
+| Dedicated batch | Performs the migration of §6.4 asynchronously to the usual switch of the write target. Monitors the remaining count, failures, retries and consumed slots |
 
-### 6.2 管理台帳と最小権限
+### 6.2 Management ledger and least privilege
 
-§4 の静的台帳を管理ストアに移す場合も契約は共通。実鍵 ID は形式と実鍵に恒久的に束縛する。現行ポインタは鍵集合単位で 1 件とし、存在する世代にだけ向ける。Revision は再起動・復元・切り戻しで逆行させない。実鍵ごとの失効はすべての別名に適用する。
+The contract stays the same when the static ledger of §4 moves to a management store. A real key ID is permanently bound to a format and a real key. There is one current pointer per key set, and it points only to an existing generation. The Revision never goes backwards, whether by a restart, a restoration or a rollback. The revocation of a real key applies to all its aliases.
 
 ```sql
--- 対応表の PostgreSQL 例。可変の使用許可・現行ポインタは別管理
+-- PostgreSQL example of the mapping table. Changeable permissions and the current pointer are managed separately
 CREATE TABLE encryption_key_versions (
     key_name text NOT NULL,
     key_version bigint NOT NULL CHECK (key_version BETWEEN 1 AND 4294967295),
@@ -280,69 +280,69 @@ CREATE TABLE encryption_key_versions (
 );
 ```
 
-| 主体 | 許可範囲 |
+| Principal | Permitted |
 |---|---|
-| アプリケーション | 業務 SQL と認可された暗号操作。管理テーブルの直接更新は禁止 |
-| メタデータ読取 | 必要な鍵集合の対応と許可の参照のみ |
-| 使用枠の配分 | §6.5 の条件付き加算だけを専用サービスや権限制限した手続き経由で公開 |
-| 世代管理 | 対応の追記、切替、許可管理、監査。鍵破棄は別権限 |
-| 移行ワーカー | 指定列の走査と条件付き更新。台帳の上限変更は禁止 |
+| Application | Business SQL and authorized cryptographic operations. Direct updates of the management tables are forbidden |
+| Metadata reader | Only reading the mapping and the permissions of the key sets it needs |
+| Slot allocation | Only the conditional addition of §6.5, exposed through a dedicated service or a procedure with restricted privileges |
+| Generation management | Appending mappings, switching, managing permissions and auditing. Destroying a key is a separate privilege |
+| Migration worker | Scanning the given columns and updating them conditionally. Changing the limits of the ledger is forbidden |
 
-管理ストアが改ざん・巻き戻されないことは保証の前提。SQLite でファイルに直接書けるプロセスはその信頼境界内に入る。任意更新を防ぐ必要がある場合は OS 権限を分け、別プロセス経由にする。鍵の取得権限は DB 閲覧権限と分ける。キャッシュは供給元と実鍵 ID で分離し、毎回許可を確認する。
+The guarantees assume that the management store is neither tampered with nor rolled back. With SQLite, a process that can write to the file directly is inside that trust boundary. If arbitrary updates must be prevented, separate the OS privileges and go through another process. The privilege to fetch keys is separate from the privilege to read the database. Caches are separated by source and real key ID, and the permission is checked every time.
 
-鍵管理サービスが実鍵を包む構成では、包まれた実鍵（暗号化済み実鍵）の保存先を利用側が決める。各 contrib モジュールは、その保存先の一つとして表 encryption_wrapped_keys と WrappedKeyStore を提供する。利用は任意で、実鍵 ID から暗号化済み実鍵を返す関数であれば他の保存先に置き換えられる。暗号化済み実鍵は実鍵の唯一のコピーなので、この表は次を保証する。
+In a configuration where a key management service wraps the real keys, the user decides where the wrapped real keys (encrypted real keys) are stored. As one such place, each contrib module provides the table encryption_wrapped_keys and WrappedKeyStore. Its use is optional: any function that returns the encrypted real key for a real key ID can replace it with another store. The encrypted real key is the only copy of the real key, so this table guarantees the following.
 
-| 保証 | 仕組み |
+| Guarantee | Mechanism |
 |---|---|
-| 保存した暗号化済み実鍵を上書きも削除もしない | 行は追加だけを受け付ける。トリガーがすべての UPDATE と DELETE を拒否する |
-| 包み直す前の暗号化済み実鍵を失わない | 包み直した結果は、同じ実鍵 ID の次の番号の行として追加される。読み取りは番号が最大の行を返し、以前の行は残る |
-| 登録済みの実鍵 ID に、別の実鍵を初回として登録しない | 初回の追加は、行がない実鍵 ID にだけ成功する |
-| 包み直した結果の追加で、他の管理者の変更を飛び越えない | 追加は、最新の行の内容が呼び出し側の指定と一致する場合にだけ成功する。番号は連番でなければ拒否される |
+| A stored encrypted real key is neither overwritten nor deleted | Rows can only be added. Triggers refuse every UPDATE and DELETE |
+| The encrypted real key from before a rewrap is not lost | The result of a rewrap is added as a row with the next number for the same real key ID. A read returns the row with the highest number; the earlier rows remain |
+| Another real key is not registered as the first one for a real key ID that is already registered | The first addition succeeds only for a real key ID without rows |
+| Adding the result of a rewrap does not skip a change by another administrator | The addition succeeds only if the content of the latest row matches what the caller specified. A number that is not consecutive is refused |
 
-WrappedKeyStore は内容を解釈せず、鍵管理サービスを呼ばない。暗号化済み実鍵は鍵管理サービスなしでは復号できないため、業務データと同じ DB に置ける。
+WrappedKeyStore does not interpret the content and does not call the key management service. An encrypted real key cannot be decrypted without the key management service, so it can be placed in the same database as the business data.
 
-### 6.3 書き込み先を先に切り替える
+### 6.3 Switch the write target first
 
-目標 3 世代、v3 の残り 100 万回、v1 の移行対象 1,000 万件を想定する。
+Assume a target of 3 generations, 1 million uses left for v3 and 10 million values of v1 to migrate.
 
-| 段階 | 書き込み | 読める世代 | 確認事項 |
+| Stage | Writes | Readable generations | What to check |
 |---|---|---|---|
-| 準備 | v3 | v1〜v4 | v4 の十分な予算を確保し全リーダーと切り戻し先へ配布 |
-| 切替 | v3 → v4 | v1〜v4 | v3 の使用上限は維持。旧ライターの排出を確認 |
-| 移行 | v4 | v1〜v4 | v1 を v4 へ移行。通常書き込みを優先し、残枠が不足すればバッチを中断 |
-| 整理 | v4 | v2〜v4 | §6.4 の条件を満たした後に v1 を通常経路から除外 |
+| Preparation | v3 | v1 to v4 | Secure a sufficient budget for v4 and distribute it to all readers and rollback targets |
+| Switch | v3 → v4 | v1 to v4 | The usage limit of v3 stays in force. Confirm that the old writers are drained |
+| Migration | v4 | v1 to v4 | Migrate v1 to v4. Give priority to ordinary writes and interrupt the batch when the remaining slots run short |
+| Cleanup | v4 | v2 to v4 | Remove v1 from the ordinary path after the conditions of §6.4 are met |
 
-切り戻す場合も新しい Revision と有効な許可が必要。v4 の復号は残す。バッチは対象と移行先を固定し、切り戻しや次世代導入で現行状態が変わったら停止・再計画する。期限切れの v3 へは戻さない。
+A rollback also needs a new Revision and a valid permission. Decryption with v4 stays permitted. A batch fixes its targets and its destination, and stops and plans again when a rollback or the introduction of the next generation changes the current state. Do not go back to an expired v3.
 
-### 6.4 旧鍵を退役させるための外部証跡
+### 6.4 External evidence for retiring an old key
 
-ライブラリは一つの値を変換する。すべての保存先を列挙し、並行更新を保護して結果を永続化するのは運用側である。
+The library converts one value. Listing all storage locations, protecting against concurrent updates and persisting the results is the task of the operators.
 
-| 判定 | 必要な証拠 | 許可する操作 |
+| Decision | Required evidence | Permitted operation |
 |---|---|---|
-| 候補確認（Index Check） | 旧世代のヘッダー残存数と未処理の競合を確認。索引なしならヘッダーを走査 | 書き込み停止後の進捗判定。復号権限は残す |
-| 通常経路からの退役（Full Verification） | 以下の 3 条件をすべて確認 | 通常の復号許可を外し復元用の保管へ移す |
-| 不可逆な破棄 | 検査結果がなお有効で、別名・他環境・保管済みバックアップ・時点復旧にも不要であることを再確認 | 別権限の運用者が承認した場合のみ破棄 |
+| Candidate check (Index Check) | Check the number of remaining headers of the old generation and the unprocessed conflicts. Scan the headers if there is no index | Judging the progress after writing stopped. The decryption permission stays |
+| Retirement from the ordinary path (Full Verification) | All three conditions below are confirmed | Remove the ordinary decryption permission and move the key to storage for restoration |
+| Irreversible destruction | Confirm again that the result of the inspection is still valid and that the key is not needed for aliases, other environments, stored backups or point-in-time recovery | Destroy only with the approval of an operator with a separate privilege |
 
-通常の切替ごとに全件認証は行わない。退役する複数世代を同じ検査で扱える。全件検査は一貫したスナップショットまたは更新差分を漏らさない手順を使う。走査中の主キー移動、旧ライターの復帰、復元、切り戻しで証拠が無効になれば再検査する。
+Not every ordinary switch authenticates all values. One inspection can cover several generations that are to be retired. A full inspection uses a consistent snapshot or a procedure that misses no update. If a primary key moved during the scan, an old writer returned, or a restoration or a rollback invalidated the evidence, inspect again.
 
-以下の一つでも未確認なら退役を保留する。
+Put the retirement on hold if any one of the following is not confirmed.
 
-1. 実鍵を共有する全鍵集合と別名について、全テーブル・列・シャード、キュー、ファイルなど全保存先を利用台帳に登録し、旧世代の書き込み停止と未完了処理の排出を確認した。
-2. 全対象の非 NULL 値を認証し、旧世代残存件数、未解決の競合、復号失敗、未走査範囲がゼロ。レプリカへの反映も確認した。
-3. 旧バックアップと時点復旧用の鍵を隔離保管し、復元環境で再暗号化してからサービスに戻せることを試験した。
+1. For all key sets and aliases that share the real key, all storage locations, including all tables, columns, shards, queues and files, are registered in the usage ledger, and it is confirmed that writing with the old generation stopped and unfinished operations are drained.
+2. All non-NULL values in scope are authenticated, and the remaining values of the old generation, the unresolved conflicts, the decryption failures and the ranges not scanned are zero. The replication to the replicas is confirmed as well.
+3. The keys for old backups and point-in-time recovery are stored in isolation, and it was tested that data can be re-encrypted in a restored environment before it returns to service.
 
-各利用者は対象範囲、Scope、世代、検査時点、残件数を報告する。実鍵との対応付けと証跡の集約は運用側が担う。未登録の利用先が疑われる場合や、他の利用者の報告が欠ける場合は退役を保留する。
+Each user reports the scope covered, the Scope, the generation, the time of the inspection and the remaining count. The operators map these to real keys and collect the evidence. Put the retirement on hold if an unregistered use is suspected or the report of another user is missing.
 
-世代ごとの件数、失敗分類、処理速度、取得遅延を監視する。鍵、平文、暗号文は記録しない。退役・破棄の自動実行は MVP の範囲外。
+Monitor the count per generation, the classes of failures, the processing speed and the delay of fetching. Do not record keys, plaintexts or ciphertexts. Automatic retirement and destruction are outside the MVP.
 
-### 6.5 分散環境での使用枠の管理
+### 6.5 Managing usage slots in a distributed environment
 
-対象は同じ実鍵で繰り返し暗号化するプロバイダ。鍵を識別する不変の ID を管理基盤から取得し、同じ実鍵を指す別名・列・プロセス・リージョン・移行バッチはすべて同じ予算を使う。鍵素材や暗号文の世代番号だけを ID にしない。鍵キャッシュとは独立して管理し、キャッシュの再生成で予算をリセットしない。
+This concerns providers that encrypt repeatedly with the same real key. An immutable ID that identifies the key is obtained from the management system, and all aliases, columns, processes, regions and migration batches that refer to the same real key use the same budget. Neither the key material nor the generation number of a ciphertext alone is used as the ID. The budget is managed independently of the key cache, and rebuilding the cache does not reset it.
 
-**守る条件**　実鍵ごとに「実際の暗号化回数 ≤ 永続化した累積割当量 ≤ max_encryptions」を常に満たす。配分時に全額を計上し、未消費分も返却しない。使用回数は nonce の値や連番の割り当てには使わない。
+**Condition to keep:** For each real key, "actual number of encryptions ≤ persisted cumulative allocation ≤ max_encryptions" always holds. The full amount is recorded when it is allocated, and what is not consumed is not returned. The number of uses is not used to assign nonce values or sequence numbers.
 
-#### コンポーネントと通常経路
+#### Components and the ordinary path
 
 ```go
 type UsageAllocator interface {
@@ -350,27 +350,27 @@ type UsageAllocator interface {
 }
 ```
 
-- **全 UsageAllocator 実装** は要求数以下の正の確定済み割当数を返す。枯渇、未知の鍵、使用停止、ストア障害はエラーとして扱う。0 や要求超過の応答を消費可能な枠にしない。maxEncryptions は台帳が宣言した上限で、割当を記録するのと同じ不可分な操作の中で、永続化した上限と比較する。一致しなければ何も記録せずにエラーを返す。
-- **UsageBudget** は、最初の割当で検証された上限を実鍵に結び付ける。別の上限を宣言した要求は、メモリ上に枠が残っていても拒否され、割当元にも送られない。割当元のエラーや panic の内容は呼び出し元に返さない。AllocateTimeout を過ぎて届いた割当は使わず、記録済みのまま破棄する。2^32 を超える上限を宣言した要求は、割当元に送らずに拒否する。1 プロセスが 1 つの実鍵について受け取った枠の合計が上限を超える割当は、全体を使わずに失敗として扱う。全プロセスの合計は割当元が管理する。
-- **UsageBudget** は実鍵ごとにプロセス内で共有する。残量が正なら sync/atomic の CompareAndSwap で 1 減らす。事前に確保した枠の消費だけで済み、割当ストアへの同期 I/O は発生しない。鍵取得や失効確認など、別目的の通信はこの保証に含めない。
-- **Engine** は対象の鍵と使用資格を確認し、AEAD の Seal 1 回につき直前に 1 枠を消費する。複数列や再暗号化、再試行も Seal ごとに数える。省略、SQL NULL、復号では消費しない。SQL 失敗、キャンセル、ロールバックで消費済み枠を戻さない。
-- **RotationPolicy** は未割当残高と割当速度を監視する。頻繁な再起動や多数のワーカーで未使用のまま失う枠が増えるため、実際の暗号化速度だけに基づいて切替時期を決めない。
+- **Every UsageAllocator implementation** returns a positive, committed number of allocated slots that is at most the number requested. Exhaustion, an unknown key, a disabled key and a failure of the store are errors. A response of 0 or above the request never becomes consumable slots. maxEncryptions is the limit the ledger declares, and it is compared with the persisted limit in the same atomic operation that records the allocation. If they differ, an error is returned and nothing is recorded.
+- **UsageBudget** binds the limit verified by the first allocation to the real key. A request that declares another limit is refused even if slots remain in memory, and it is not sent to the allocator. The content of an error or a panic of the allocator is not returned to the caller. An allocation that arrives after AllocateTimeout is not used; it stays recorded and is discarded. A request that declares a limit above 2^32 is refused without being sent to the allocator. An allocation with which the total of the slots one process received for one real key exceeds the limit is treated as a failure, and none of it is used. The allocator manages the total over all processes.
+- **UsageBudget** is shared within the process per real key. If the remaining count is positive, it is decremented by 1 with CompareAndSwap of sync/atomic. Only slots secured in advance are consumed, so no synchronous I/O to the allocation store takes place. Communication for other purposes, such as fetching a key or checking a revocation, is not covered by this guarantee.
+- **Engine** checks the key and the permission to use it and consumes one slot immediately before each Seal of the AEAD. Several columns, re-encryptions and retries are also counted per Seal. An omitted value, SQL NULL and a decryption consume nothing. A failed SQL statement, a cancellation and a rollback do not return consumed slots.
+- **RotationPolicy** monitors the balance not yet allocated and the rate of allocation. Frequent restarts and many workers increase the number of slots lost unused, so the time of a switch is not decided from the actual rate of encryption alone.
 
-#### 初回取得、先読み、枯渇
+#### First allocation, prefetching and exhaustion
 
-1. §6.1 の例では最初の書き込み需要に対して 10,000 回分を確保する。block_size は 1 以上かつ上限以下、prefetch_threshold は 0 以上 1 未満とし、0 で先読みを無効化できる。
-2. 消費後の残量が 1,000 以下になったらバックグラウンドで次のブロックを要求する。呼び出し元の暗号化は待たせない。先読みには予算管理側の期限付き context を使う。
-3. 同一予算の補充は同期・非同期を合わせて最大 1 件。補充開始時に残量を再確認し、確定した追加分だけを atomic 加算する。残量を上書きしない。ストアが一時的に失敗したらバックオフし、確定済みの枠のみを使う。
-4. 残量が 0 なら進行中の補充を待つか同期取得する。各待機者は自分の context で中断でき、成功後は必ず再度 1 枠の消費を競う。確保できない場合は対象の暗号化を拒否し、業務 SQL を送らない。先読み失敗だけで残枠を無効にしない。
-5. 補充待ちの間に世代や有効性が変わり得る。消費前に再検査し、退役・失効・期限切れの予算には遅延応答を反映しない。旧鍵の残量を新鍵へ引き継がない。鍵の使用資格が確認できない場合は残量があっても停止する。
+1. In the example of §6.1, 10,000 slots are secured for the first demand to write. block_size is at least 1 and at most the limit; prefetch_threshold is at least 0 and less than 1, and 0 disables prefetching.
+2. When 1,000 or fewer slots remain after a consumption, the next block is requested in the background. The caller's encryption does not wait. Prefetching uses a context with a deadline that belongs to the budget.
+3. There is at most one refill per budget, synchronous and asynchronous ones together. The remaining count is checked again when a refill starts, and only the committed addition is added atomically. The remaining count is never overwritten. When the store fails temporarily, back off and use only committed slots.
+4. If the remaining count is 0, wait for the refill in progress or allocate synchronously. Each waiter can stop with its own context, and after a success it always competes again for the consumption of one slot. If no slot can be secured, the encryption is refused and the business SQL is not sent. A failed prefetch alone does not invalidate the remaining slots.
+5. The generation or its validity may change during the wait for a refill. Check again before consuming, and do not apply a late response to a budget that is retired, revoked or expired. The remaining count of the old key is not carried over to the new key. If the permission to use the key cannot be confirmed, stop even if slots remain.
 
-#### PostgreSQL での割り当て例
+#### Example of an allocation in PostgreSQL
 
-管理基盤が鍵の有効化前に実鍵ごとに 1 行を作る。max_encryptions には台帳が宣言する上限と同じ値を入れる。次の SQL は管理用であり、利用者の生成クエリには混ぜない。
+The management system creates one row per real key before the key is enabled. max_encryptions receives the same value as the limit the ledger declares. The following SQL is for management and is not mixed into the generated queries of the user.
 
-割当元はこのテーブルを直接 UPDATE する。テーブルの制約は記録を上限内に保つが、書き込み権限を持つロールによるカウンターの減算や行の再作成は防げない。そのため、割当元は使用記録を任せられるコンポーネント（鍵を保持するプロセスや割当専用のサービス）の中だけで動かし、ほかのロールにはこのテーブルへの書き込み権限を与えない。
+The allocator UPDATEs this table directly. The constraints of the table keep the record within the limit, but they cannot prevent a role with write permission from decrementing the counter or recreating a row. Therefore, run the allocator only inside a component that can be trusted with the usage record (a process that holds the key, or a dedicated allocation service), and give no other role write permission on this table.
 
-テーブル名はスキーマで修飾しない。同じ実鍵を使う全ライターの全接続が同じテーブルを参照するように、接続設定で search_path を 1 つのスキーマに固定する。再接続後も同じ設定が適用される方法で固定する。
+The table name is not qualified with a schema. Fix search_path to one schema in the connection settings so that all connections of all writers that use the same real key refer to the same table. Fix it in a way that also applies after a reconnection.
 
 ```sql
 CREATE TABLE encryption_key_usage (
@@ -396,21 +396,21 @@ WHERE u.key_id = g.key_id
 RETURNING g.n;
 ```
 
-$1 は実鍵 ID、$2 は検証済みの要求数、$3 は台帳が宣言した上限。Read Committed で対象行をロックし、最終ブロックは残余分だけを配分する。宣言した上限が記録と異なる場合は行が返らない。返却行がなければ枠を追加しない。enabled は新規割当の制御に限り、配分済みの枠の利用可否は §6.6 の Lease と失効状態で判定する。
+$1 is the real key ID, $2 the validated number of requested slots and $3 the limit the ledger declares. The row is locked under Read Committed, and the last block grants only what is left. If the declared limit differs from the record, no row is returned. Without a returned row, no slots are added. enabled controls new allocations only; whether granted slots may be used is decided by the lease and the revocation state of §6.6.
 
-**コミットが成功して初めて使用可能になる。** 業務トランザクションとは別の接続・短いトランザクションを使う。業務側がプールを使い切って補充待ちになる事態を避けるため、割当専用の小さな接続プールを推奨する。RETURNING の結果を得てもコミット未確認なら消費しない。
+**Slots become usable only after the commit succeeds.** Use a connection separate from the business transaction and a short transaction. A small connection pool dedicated to allocation is recommended, so that the business side cannot use up the pool and then wait for a refill. Even with a result from RETURNING, do not consume the slots while the commit is unconfirmed.
 
-#### MySQL と SQLite の割り当て手順
+#### Allocation procedure for MySQL and SQLite
 
-**決定**　UsageBudget、atomic カウンター、非同期先読み、Key Lease を共通化し、排他制御とトランザクション開始方法を各 Allocator に閉じ込める。業務 DB の方言と Allocator は独立して選べる。
+**Decision:** UsageBudget, the atomic counter, asynchronous prefetching and Key Lease are shared, and each Allocator encloses its locking and its way of starting a transaction. The dialect of the business database and the Allocator can be chosen independently.
 
-| 実装 | 排他制御 | 使用枠の保存先 |
+| Implementation | Locking | Where the slots are stored |
 |---|---|---|
-| PostgresAllocator | 上記の CTE、行ロック、UPDATE RETURNING | PostgreSQL の管理テーブル |
-| MySQLAllocator | InnoDB の主キー等価検索と SELECT FOR UPDATE | MySQL の管理テーブル |
-| SQLiteAllocator | BEGIN IMMEDIATE で読み出し前に書き込み権を取得 | **業務 DB とは別の永続ファイル** |
+| PostgresAllocator | The CTE above, a row lock, UPDATE RETURNING | A management table in PostgreSQL |
+| MySQLAllocator | InnoDB equality lookup by primary key and SELECT FOR UPDATE | A management table in MySQL |
+| SQLiteAllocator | BEGIN IMMEDIATE takes the write lock before the read | **A persistent file separate from the business database** |
 
-**MySQL / InnoDB**　管理用プールの接続で明示的なトランザクションを開始し、実鍵 ID の主キーで 1 行をロックする。ID は大文字小文字や照合順序による同一視を避けるため VARBINARY とし、長さを事前検査する。以下の DDL は初期構築時に一度だけ実行する。
+**MySQL / InnoDB:** Start an explicit transaction on a connection of the management pool and lock one row by the primary key, the real key ID. The ID is VARBINARY, so that neither letter case nor a collation makes two IDs equal, and its length is checked in advance. Execute the following DDL only once, at the initial setup.
 
 ```sql
 CREATE TABLE encryption_key_usage (
@@ -430,13 +430,13 @@ WHERE key_id = ?
 FOR UPDATE;
 ```
 
-トランザクションは Read Committed で開始する。実鍵 ID はバイト列として bind する。無効化、上限への到達、宣言した上限との不一致は、ロック下で読んだ値で判定し、該当すれば UPDATE を実行せずに枠を付与しない。CHECK 制約を検査するサーバー（MySQL 8.0.16 以降）のソースに接続する。
+The transaction starts under Read Committed. The real key ID is bound as a byte string. Whether the key is disabled, the limit is reached or the declared limit differs is decided from the values read under the lock; if any of these applies, no UPDATE is executed and no slots are granted. Connect to the source of a server that enforces CHECK constraints (MySQL 8.0.16 or later).
 
-**SQLite の配置要件**　業務用の application.db と使用枠管理用の encryption_usage.db を別ファイルにする。名称は例。業務側が書き込み権を保持したまま枠の補充を待っても、管理側は独立して割り当てを確定できる。同一ファイル内でテーブルや接続だけを分ける構成は許可しない。
+**Placement requirements for SQLite:** Keep application.db for the business data and encryption_usage.db for the management of slots in separate files. The names are examples. Even if the business side waits for a refill while it holds the write lock, the management side can commit an allocation independently. A configuration that only separates tables or connections within one file is not permitted.
 
-- 管理用のパスを明示し、独立した接続プールを使う。業務側のトランザクションに管理 DB を ATTACH しない。起動時に実ファイルの同一性を検査し、別名やシンボリックリンク経由の同一ファイル、インメモリ DB、一時ファイルは拒否する。
-- 初期構築と通常起動を分ける。通常起動時は既存ファイルを読み書きモードで開き、自動作成しない。ファイルや管理行の欠落時に割当量をゼロから再開しない。確定済みの割当を失う耐久性設定や古い管理 DB への巻き戻しを避ける。
-- 同一ホスト上で同じ実鍵を使う全プロセスは **同じ管理ファイル** を開く。ワーカーごとのファイル分割は禁止。複数ホストや Pod が同じ実鍵を共有する場合は PostgreSQL、MySQL 等の共有 Allocator を使う。
+- State the path for management explicitly and use an independent connection pool. Do not ATTACH the management database to a business transaction. At startup, check the identity of the actual files and refuse the same file under an alias or through a symbolic link, an in-memory database and a temporary file.
+- Separate the initial setup from an ordinary start. An ordinary start opens the existing file in read-write mode and does not create it. When the file or a management row is missing, do not restart the allocation from zero. Avoid durability settings that lose a committed allocation and a rollback to an old management database.
+- All processes on one host that use the same real key open **the same management file**. Splitting the file per worker is forbidden. If several hosts or Pods share the same real key, use a shared Allocator such as the one for PostgreSQL or MySQL.
 
 ```sql
 CREATE TABLE encryption_key_usage (
@@ -456,12 +456,12 @@ SELECT allocated, max_encryptions, enabled FROM encryption_key_usage
 WHERE key_id = ?;
 ```
 
-SQLiteAllocator は、プールから 1 本の接続を確保し、上記の PRAGMA から COMMIT までをその接続で実行する。各トランザクションの前に、接続が管理ファイルだけを開いていること、そのファイルが起動時に確認したファイルと同一であることを検査する。ファイルが削除または置き換えられていた場合、別の DB が ATTACH されていた場合はエラーとし、枠を付与しない。接続の journal_mode が DELETE、TRUNCATE、PERSIST、WAL 以外の場合も枠を付与しない。OFF ではコミットがアトミックにならず、MEMORY ではコミット中のクラッシュでファイルが壊れ得るためである。無効化、上限への到達、宣言した上限との不一致は、書き込み権を取得した後に読んだ値で判定する。ロールバックに失敗した接続はプールに戻さない。
+SQLiteAllocator reserves one connection from the pool and executes everything from the PRAGMA above to COMMIT on it. Before each transaction it checks that the connection has only the management file open and that this file is identical to the one confirmed at startup. If the file was deleted or replaced, or another database is ATTACHed, it returns an error and grants no slots. It also grants no slots if the journal_mode of the connection is not DELETE, TRUNCATE, PERSIST or WAL: with OFF a commit is not atomic, and with MEMORY a crash during a commit can corrupt the file. Whether the key is disabled, the limit is reached or the declared limit differs is decided from the values read after the write lock was taken. A connection whose rollback failed is not returned to the pool.
 
-**両方言共通の確定処理**　上記の SELECT から以下の UPDATE と COMMIT までを、同一接続・同一トランザクションで実行する。要求数は正の符号付き 64 bit 整数に収まる範囲で検証する。対象行なし、値の範囲違反、更新件数が 1 以外の場合はロールバックし、使用枠を付与しない。
+**Commit procedure common to both dialects:** Everything from the SELECT above to the UPDATE and COMMIT below is executed on the same connection in the same transaction. The number of requested slots is validated to fit into a positive signed 64-bit integer. If there is no row, a value is out of range or the number of updated rows is not 1, roll back and grant no slots.
 
-1. ロック下で取得した値から Go 側で n = min(size, max_encryptions − allocated) を計算する。
-2. 以下に n、実鍵 ID、台帳が宣言した上限、n の順で bind する。更新件数を検証してからコミットする。
+1. Compute n = min(size, max_encryptions − allocated) in Go from the values read under the lock.
+2. Bind n, the real key ID, the limit the ledger declares and n, in this order, to the following statement. Verify the number of updated rows before committing.
 
 ```sql
 UPDATE encryption_key_usage
@@ -472,237 +472,237 @@ WHERE key_id = ? AND enabled = 1
 COMMIT;
 ```
 
-3. コミット成功を確認して n を返す。結果不明時はその割当を破棄する。SQL 例の開始・終了文は境界を示す。Go ではドライバのトランザクション API を優先し、SQLite では IMMEDIATE を保証できる設定を使用する。プール上で個別に BEGIN と UPDATE を実行して接続をまたがない。
-4. SQLITE_BUSY、MySQL のデッドロックやロック待ちタイムアウトでは、Allocator はトランザクションをロールバックしてエラーを返し、自身では再試行しない。UsageBudget が待機時間を上限まで延ばしながら、新しい要求としてトランザクション全体を再試行する。使用可能な枠がなく取得にも失敗したら暗号化を停止する。
+3. Confirm that the commit succeeded and return n. If the outcome is unknown, discard the allocation. The statements that begin and end the transaction in the SQL examples show its boundaries. In Go, prefer the transaction API of the driver, and with SQLite use a setting that guarantees IMMEDIATE. Do not execute BEGIN and UPDATE separately on a pool, where they may run on different connections.
+4. On SQLITE_BUSY, a MySQL deadlock or a lock wait timeout, the Allocator rolls the transaction back and returns an error; it does not retry on its own. UsageBudget retries the whole transaction as a new request, with a wait that grows up to a maximum. If no usable slot is left and the allocation fails as well, encryption stops.
 
-#### 障害と運用上の前提
+#### Failures and operating assumptions
 
-| 事象 | 処理 |
+| Event | Handling |
 |---|---|
-| コミット結果不明・応答消失 | 当該要求分は使用せず、新規要求として再取得する。遅延応答や同じ応答を二重加算しない |
-| プロセス終了・再起動 | 未消費分は破棄。残量を含むメモリスナップショットを複製・再利用しない |
-| ストア停止 | 使用資格を確認できる間だけ残枠で継続し、補充不能かつ枠切れなら停止 |
-| フェイルオーバー・バックアップ復元 | 確定済み割当が巻き戻らない永続性と単一の書き込み権限を要求する。保証できなければ旧ライターを隔離し、当該実鍵への新規暗号化を止め、新しい実鍵で再開する |
+| Unknown outcome of a commit, lost response | Do not use the slots of that request; allocate again with a new request. A late response or a repeated response is not added twice |
+| Process exit or restart | Slots not consumed are discarded. A memory snapshot that includes the remaining count is not copied or reused |
+| Store outage | Continue with the remaining slots only while the permission to use the key can be confirmed; stop when no refill is possible and the slots run out |
+| Failover, restoration from a backup | Durability that never rolls back a committed allocation and a single holder of the write permission are required. If they cannot be guaranteed, isolate the old writers, stop new encryptions with that real key and resume with a new real key |
 
-10,000 枠を得て 3,000 回で終了した場合、7,000 枠を失い、割当記録は 10,000 のまま残る。定常時の毎秒 10 万回の暗号化なら、満額配分で平均約 10 回/秒の割当要求となる。これは理論値で、起動・再試行・残余枠の影響を含まない。ブロックを大きくすると補充頻度は減るが、終了時の損失や他プロセスが枠を取得できなくなるリスクは増える。補充の遅延・失敗数、枯渇待ち時間、未割当残高、破棄枠の推定値を監視する。
+If a process receives 10,000 slots and exits after 3,000 uses, 7,000 slots are lost and the allocation record stays at 10,000. At a steady 100,000 encryptions per second, full grants give about 10 allocation requests per second on average. This is a theoretical value without the effects of startups, retries and leftover slots. A larger block lowers the frequency of refills but increases the loss at exit and the risk that other processes cannot obtain slots. Monitor the delay and the number of failures of refills, the time spent waiting on exhaustion, the balance not yet allocated and the estimated number of discarded slots.
 
-### 6.6 鍵の同期と使用許可（Polling + Key Lease）
+### 6.6 Synchronization of keys and permission to use them (Polling + Key Lease)
 
-**動的同期の初版**　全ライターは使用枠の残量にかかわらず、定期的に鍵の管理情報を取得する。使用枠が「あと何回使えるか」、Key Lease が「いつまでその鍵を使ってよいか」を制限する。API サーバー、ワーカー、移行バッチに共通の規則を適用する。復号の可否は別の鍵ポリシーで判定する。
+**First version of dynamic synchronization:** All writers fetch the management information of the keys periodically, regardless of the remaining slots. The slots limit how many more times a key may be used; the Key Lease limits until when it may be used. The same rules apply to API servers, workers and migration batches. Whether decryption is permitted is decided by a separate key policy.
 
-バックグラウンドで管理ストアのスナップショットを正本から直接取得し、通常経路は公開済みの状態を使う。ローカル状態を根拠に期限を延長しない。復号は集合名と世代で許可を引く。書き込み期限とは別に、読み取り許可の鮮度も照会開始から lease_duration 以内に制限し、期限到達時は再確認まで停止する。書き込み専用の失効は読み取りを妨げない。読み取り許可の変更時も Revision を進める。
+A snapshot of the management store is fetched in the background directly from the authoritative store, and the ordinary path uses the published state. The local state is never a reason to extend a deadline. Decryption looks up the permission by set name and generation. Apart from the write expiry, the freshness of a read permission is also limited to lease_duration from the start of the query, and reading stops when that deadline is reached until the permission is confirmed again. A revocation of writing only does not block reading. A change of a read permission also advances the Revision.
 
-managed 内部の KeyMetadataStore は鍵集合ごとに Revision、現行世代、各世代の KeyMetadata と許可期限をまとめて返す。StaticConfig の差し替え API は追加しない。管理側は正本から書き込み許可を一貫した状態で読み出す。鍵素材は §4 の KeyProvider、回数の配分は §6.5 の UsageAllocator が担当する。業務 DB と管理ストアは別の DBMS でもよい。同一実鍵の全ライターが共通の許可状態と使用枠に従うことを条件とする。
+The KeyMetadataStore inside managed returns the Revision, the current generation, and the KeyMetadata and permission deadline of each generation together per key set. No API to replace StaticConfig is added. The management side reads the write permission from the authoritative store in a consistent state. The KeyProvider of §4 is responsible for key material and the UsageAllocator of §6.5 for the allocation of uses. The business database and the management store may be different DBMSs. The condition is that all writers of the same real key follow a common permission state and common slots.
 
-| 管理ストア | 取得方法と留意点 |
+| Management store | How to fetch and what to note |
 |---|---|
-| PostgreSQL（初期参照実装） | 更新元に短い SELECT を発行する。常時接続する購読セッションは不要 |
-| MySQL | Primary で業務トランザクションと独立した autocommit の SELECT を使う。以前のスナップショットを再利用しない |
-| SQLite | 毎回新しい読み取りを開始して速やかに閉じる。独立したファイルを使う複数インスタンスが同じ実鍵を使う場合、管理情報と使用枠は共有ストアで管理する |
+| PostgreSQL (first reference implementation) | Send a short SELECT to the primary. No permanently connected subscription session is needed |
+| MySQL | Use an autocommit SELECT on the Primary, independent of the business transactions. Do not reuse an earlier snapshot |
+| SQLite | Start a new read every time and close it promptly. If several instances with separate files use the same real key, manage the metadata and the slots in a shared store |
 
-この共通契約は、Core に業務 DB の依存を持ち込まない。
+This common contract brings no dependency on the business database into the Core.
 
-#### PostgreSQL の管理テーブル
+#### Management tables in PostgreSQL
 
-contrib/postgres の KeyStore は、鍵集合の表 encryption_key_sets（集合名、Revision、短縮する Lease の秒数）と世代の表 encryption_key_versions（集合名、世代、実鍵 ID、暗号化と復号の許可、暗号化期限、暗号化回数の上限）を 1 つの SELECT 文で読む。1 文で読むため、返る状態は 1 つのスナップショットになる。KeyStore は表を書き換えない。
+The KeyStore of contrib/postgres reads, in one SELECT statement, the table of key sets encryption_key_sets (set name, Revision, seconds of a shortened lease) and the table of generations encryption_key_versions (set name, generation, real key ID, permissions to encrypt and decrypt, encryption expiry, limit of the number of encryptions). Because it reads with one statement, the returned state is one snapshot. The KeyStore does not write to the tables.
 
-| 規則 | 実現方法 |
+| Rule | How it is achieved |
 |---|---|
-| 鍵集合の行が変わるたびに Revision が増える | 世代の行の追加・変更と Lease の秒数の変更で、トリガーが Revision を 1 増やす。値が変わらない UPDATE では増えない |
-| Revision が戻らない | 小さい Revision への UPDATE、鍵集合の DELETE、TRUNCATE をトリガーが拒否する |
-| 世代と実鍵の対応が変わらない | 世代の行の集合名・世代・実鍵 ID の UPDATE と、世代の行の DELETE をトリガーが拒否する。世代を退役させるときは、管理者が許可を両方とも外す |
-| 現行世代は 1 集合に 1 つまで | can_encrypt が真の行に対する部分ユニークインデックス |
-| 現行世代は復号でき、暗号化期限と上限を持つ | CHECK 制約 |
-| スタンバイの応答で Lease を延長しない | SELECT 文が pg_is_in_recovery() を返し、真なら KeyStore がエラーを返す |
+| The Revision increases whenever a row of a key set changes | A trigger increases the Revision by 1 when a generation row is added or changed and when the seconds of the lease change. An UPDATE that changes no value does not increase it |
+| The Revision does not go backwards | Triggers refuse an UPDATE to a smaller Revision, a DELETE of a key set and TRUNCATE |
+| The mapping of generations to real keys does not change | Triggers refuse an UPDATE of the set name, the generation or the real key ID of a generation row and a DELETE of a generation row. To retire a generation, an administrator removes both permissions |
+| A set has at most one current generation | A partial unique index on the rows whose can_encrypt is true |
+| The current generation can decrypt and has an encryption expiry and a limit | A CHECK constraint |
+| The response of a standby does not extend the lease | The SELECT statement returns pg_is_in_recovery(), and the KeyStore returns an error if it is true |
 
-管理者は、鍵集合名と期待する Revision を条件に Revision を 1 増やす UPDATE でトランザクションを始め、1 行が更新されたときだけ世代の行を変更する。現行世代を切り替えるときは、同じトランザクションで旧世代の can_encrypt を先に外す。
+An administrator begins the transaction with an UPDATE that increases the Revision by 1 on the condition of the key set name and the expected Revision, and changes the generation rows only if one row was updated. To switch the current generation, the administrator first removes can_encrypt of the old generation in the same transaction.
 
-KeyStore のロールには 2 つの表の SELECT 権限だけを与え、書き込み権限は管理者のロールだけに与える。トリガーは管理者の操作ミスを防ぐもので、表の所有者による変更は防げない。データベースを古い状態に復元した場合、管理者は各鍵集合の Revision を、ライターが確認済みの最大値より大きくする。同じ復元で使用枠の記録（§6.5）も古い状態に戻った場合、払い出し済みの枠は Revision を増やしても記録に戻らない。管理者は該当する実鍵での暗号化を止め、新しい実鍵へ切り替えてから書き込みを再開する。
+The role of the KeyStore receives only the SELECT permission on the two tables; only the role of the administrator receives write permission. The triggers prevent mistakes by administrators; they cannot prevent changes by the owner of the tables. After restoring the database to an old state, the administrator sets the Revision of each key set above the highest value the writers have seen. If the same restoration also took the usage record (§6.5) back to an old state, increasing the Revision does not bring the granted slots back into the record. The administrator stops encryption with the affected real keys and switches to new real keys before writing resumes.
 
-#### MySQL の管理テーブル
+#### Management tables in MySQL
 
-contrib/mysql の KeyStore は、PostgreSQL と同じ 2 つの表を 1 つの SELECT 文で読む。規則は PostgreSQL の管理テーブルと同じで、実現方法が次の点で異なる。
+The KeyStore of contrib/mysql reads the same two tables as PostgreSQL in one SELECT statement. The rules are the same as for the management tables in PostgreSQL; the following differs in how they are achieved.
 
-| 規則 | 実現方法 |
+| Rule | How it is achieved |
 |---|---|
-| 鍵集合名と実鍵 ID を照合順序で同一視しない | 両方を VARBINARY(255) で保存する。255 バイトを超える名前は扱わない |
-| 現行世代は 1 集合に 1 つまで | can_encrypt が 1 の行だけ鍵集合名を持つ生成列に対するユニークインデックス |
-| 暗号化期限がタイムゾーンで変わらない | DATETIME(6) に UTC で保存し、1970 年からのマイクロ秒として読む |
-| レプリカの応答で Lease を延長しない | SELECT 文が read_only、super_read_only、innodb_read_only を返し、いずれかが有効なら KeyStore がエラーを返す。レプリカは read_only を有効にして運用する |
-| 以前のスナップショットを再利用しない | SELECT 文が接続の autocommit を返し、無効なら KeyStore がエラーを返す |
-| 未コミットの変更を読まない | SELECT 文が接続の分離レベルを返し、READ COMMITTED、REPEATABLE READ、SERIALIZABLE 以外なら KeyStore がエラーを返す |
-| Revision が戻らない | 小さい Revision への UPDATE と鍵集合の DELETE をトリガーが拒否する。TRUNCATE はトリガーを起動しないため、管理者のアカウントに世代の表の DROP 権限を与えない |
+| A collation does not make two key set names or real key IDs equal | Both are stored as VARBINARY(255). Names longer than 255 bytes are not supported |
+| A set has at most one current generation | A unique index on a generated column that holds the key set name only in rows whose can_encrypt is 1 |
+| The encryption expiry does not change with the time zone | It is stored in UTC as DATETIME(6) and read as microseconds since 1970 |
+| The response of a replica does not extend the lease | The SELECT statement returns read_only, super_read_only and innodb_read_only, and the KeyStore returns an error if any of them is enabled. Replicas are operated with read_only enabled |
+| An earlier snapshot is not reused | The SELECT statement returns autocommit of the connection, and the KeyStore returns an error if it is disabled |
+| Uncommitted changes are not read | The SELECT statement returns the isolation level of the connection, and the KeyStore returns an error unless it is READ COMMITTED, REPEATABLE READ or SERIALIZABLE |
+| The Revision does not go backwards | Triggers refuse an UPDATE to a smaller Revision and a DELETE of a key set. TRUNCATE fires no trigger, so the account of the administrator does not receive the DROP permission on the table of generations |
 
-#### SQLite の管理テーブル
+#### Management tables in SQLite
 
-contrib/sqlite の KeyStore は、PostgreSQL と同じ 2 つの表を 1 つの SELECT 文で読み、返る前に読み取りを終える。表は、使用枠の管理ファイルか、専用の別ファイルに置く。業務 DB には置かない。規則は PostgreSQL の管理テーブルと同じで、実現方法が次の点で異なる。
+The KeyStore of contrib/sqlite reads the same two tables as PostgreSQL in one SELECT statement and ends the read before it returns. The tables are placed in the management file of the slots or in a separate dedicated file. They are not placed in the business database. The rules are the same as for the management tables in PostgreSQL; the following differs in how they are achieved.
 
-| 規則 | 実現方法 |
+| Rule | How it is achieved |
 |---|---|
-| 暗号化期限がタイムゾーンで変わらない | 1970 年からのマイクロ秒（UTC）を整数で保存する |
-| 管理者の接続の設定に依存しない | 外部キーの検査と置き換え時の削除トリガーは接続ごとの設定で無効になるため、親の鍵集合の存在、鍵集合の再挿入、世代への別の実鍵の割り当て、2 つ目の現行世代を、行を書き込む前のトリガーで拒否する |
-| 値の型が変わらない | 表を STRICT で定義する |
-| 未コミットの変更を読まない | KeyStore が、鍵セットを読む接続で先に PRAGMA 文を実行して read_uncommitted の設定を読み、有効ならその接続で鍵セットを読まずにエラーを返す。共有キャッシュモードでは、この設定の接続が同じプロセス内の別の接続の未コミットの変更を読めるためである |
-| 別の鍵集合の行と衝突する文を書けない | 表を WITHOUT ROWID で定義する。rowid があると、OR REPLACE 付きの文が rowid の衝突で別の鍵集合の行を削除できるためである |
+| The encryption expiry does not change with the time zone | It is stored as an integer of microseconds since 1970 (UTC) |
+| The rules do not depend on the settings of the administrator's connection | Foreign key checks and the delete triggers of a replacement can be disabled by settings of a connection. Therefore triggers that run before a row is written check that the parent key set exists and refuse the reinsertion of a key set, the assignment of another real key to a generation and a second current generation |
+| The type of a value does not change | The tables are defined as STRICT |
+| Uncommitted changes are not read | On the connection that reads the key sets, the KeyStore first executes a PRAGMA statement to read the read_uncommitted setting; if it is enabled, it returns an error without reading the key sets on that connection. In shared cache mode, a connection with this setting can read uncommitted changes of another connection in the same process |
+| A statement that conflicts with a row of another key set cannot be written | The tables are defined as WITHOUT ROWID. With a rowid, a statement with OR REPLACE could delete a row of another key set through a conflict of the rowid |
 
-#### 起動・定期取得・切替
+#### Startup, periodic fetching and switching
 
-1. 起動時に正本を直ちに照会し、有効な許可と鍵を確認する。枠は書き込み時まで遅延取得できる。枠がなければ Seal しない。
-2. プロセス内で管理元ごとに同期処理を共有する。初回確認後の定期実行には小さなランダムな時間差（Jitter）を設ける。例として次回の開始間隔を設定値の 90〜100% に分散する。同一鍵集合の照会は重複させず、タイムアウトを設ける。
-3. 対応するストアでは複数の鍵集合を一括取得してよい。許可を取得できた集合だけを更新する。欠落・取得失敗・遅延レプリカ・古いトランザクションの結果や使用枠の補充成功を根拠に Lease を延長しない。明示的な失効は検知した時点で適用する。
-4. 管理側は §6.3 の復号準備後、鍵集合名と期待する Revision を条件に現行世代、実鍵 ID、許可状態を原子的に更新し、Revision を増やす。競合時は正本を再取得する。各ライターは次の正常な照会で変更を検知する。通常の暗号化処理から同期用の外部照会を行わない。
-5. 取得失敗時は期限を延長せずに再試行する。同期ループが停止していても暗号化直前の期限判定を行う。
+1. At startup, query the authoritative store at once and confirm a valid permission and key. Slots may be obtained lazily, at the first write. Without a slot there is no Seal.
+2. The synchronization is shared within the process per management source. The periodic runs after the first confirmation have a small random offset (jitter); for example, the interval to the next start is spread over 90 to 100% of the configured value. Queries for the same key set do not overlap and have a timeout.
+3. A store that supports it may fetch several key sets at once. Only the sets whose permission was obtained are updated. A missing set, a failed fetch, a delayed replica, the result of an old transaction or a successful refill of slots is no reason to extend the lease. An explicit revocation is applied as soon as it is detected.
+4. After the preparation for decryption of §6.3, the management side atomically updates the current generation, the real key ID and the permission state on the condition of the key set name and the expected Revision, and increases the Revision. On a conflict, it fetches the authoritative state again. Each writer detects the change with its next successful query. Ordinary encryption makes no external query for synchronization.
+5. When a fetch fails, retry without extending the deadline. The deadline is checked immediately before encryption even if the synchronization loop has stopped.
 
-#### ローカル状態と切替の順序
+#### Local state and the order of a switch
 
-鍵集合ごとに、検証済みの状態を 1 つの不変な値として保持し、照会結果を適用するときに値ごと差し替える。使用枠の残量は状態に含めず、§6.5 の UsageBudget が実鍵ごとに管理する。管理側は読み書きの許可の変更・失効・切り戻しのたびに Revision を進める。例えば v2 から v1 へ戻しても Revision は増える。Revision が uint64 の最大値に達すると、その鍵集合の状態は変更できなくなるため、管理側は Revision を 1 ずつ増やす。
+For each key set, the verified state is held as one immutable value, which is replaced as a whole when the result of a query is applied. The remaining count of slots is not part of the state; the UsageBudget of §6.5 manages it per real key. The management side advances the Revision with every change of a read or write permission, revocation and rollback. Going back from v2 to v1, for example, also increases the Revision. When the Revision reaches the maximum of uint64, the state of that key set can no longer change, so the management side increases the Revision by 1 at a time.
 
-| 受信した状態 | 処理 |
+| State received | Handling |
 |---|---|
-| 現在より古い Revision | 適用せず、Lease も延長しない |
-| 同じ Revision、同じ許可内容 | 正本の再確認に成功した場合だけ Lease を更新する。既存の残量を維持し、使用枠を再発行しない |
-| 同じ Revision で実鍵や許可が矛盾 | 適用せず、書き込みを止める。Lease も延長しない。それより新しく矛盾のない Revision を受け取るまで再開しない。矛盾の有無は Status で確認できる |
-| 新しい Revision で、適用中の状態にある世代が欠けている、または別の実鍵を指す | 適用せず、書き込みを止める。Lease も延長しない。観測済みの最大 Revision として記録し、それより新しく矛盾のない Revision を受け取るまで再開しない。世代を退役させるときは、管理側が行を残したまま許可を外す |
-| 同じ実鍵 ID に、鍵集合の間で異なる上限が宣言されている | その実鍵を含む鍵集合の状態を適用せず、Lease も延長しない。比較するのは、照会の後に各鍵集合で有効になる状態である。応答が適用または延長される鍵集合は応答の状態で、応答がない、古い、または矛盾する鍵集合は適用中の状態で比較する。応答を適用しないと決めた鍵集合は適用中の状態に戻して比較し直し、適用しない応答が増えなくなるまで繰り返す。上限が 0 の行は比較しない |
-| 新しい Revision | 旧状態からの新規暗号化を止めてから適用し、観測済みの最大 Revision を記録する。使用枠は事前に確保せず、新しい実鍵での最初の暗号化で Consume が取得する |
-| 失効・使用禁止 | 鍵や枠の取得を待たず停止する。管理元から新たな許可を確認するまで再開しない |
+| A Revision older than the current one | Not applied, and the lease is not extended |
+| The same Revision with the same permissions | The lease is renewed only if the authoritative store was confirmed again successfully. The existing remaining count is kept, and no slots are issued again |
+| The same Revision with a contradicting real key or permission | Not applied, and writing stops. The lease is not extended. Writing does not resume until a newer Revision without a contradiction is received. Status shows whether there is a contradiction |
+| A new Revision in which a generation of the applied state is missing or points to another real key | Not applied, and writing stops. The lease is not extended. It is recorded as the highest Revision seen, and writing does not resume until a newer Revision without a contradiction is received. To retire a generation, the management side keeps the row and removes its permissions |
+| Different limits are declared for the same real key ID in different key sets | The states of the key sets that contain the real key are not applied, and their leases are not extended. What is compared is the state that would be in effect in each key set after the query: for a key set whose response is applied or extends the lease, the state of the response; for a key set with no response, an old one or a contradicting one, the applied state. A key set whose response is decided not to be applied goes back to its applied state and the comparison is repeated until no further response is rejected. Rows with a limit of 0 are not compared |
+| A new Revision | It is applied after new encryptions from the old state are stopped, and the highest Revision seen is recorded. Slots are not secured in advance; Consume obtains them at the first encryption with the new real key |
+| Revoked or disabled | Stops without waiting for a key or slots. Writing does not resume until a new permission is confirmed from the management source |
 
-新しい状態を適用した後は、新しい実鍵の解決や使用枠の取得に失敗しても旧状態へ戻さない。実鍵の解決と使用枠の取得を待った後は、状態が変わっていないことを再検査する。旧世代の実鍵の未使用枠は返却も移転もしない。先読みの応答は実鍵 ID に結び付き、別の実鍵の残量には加算されない。
+After a new state is applied, the old state does not return even if the new real key cannot be resolved or slots cannot be obtained. After waiting for the resolution of the real key and for slots, check again that the state has not changed. Unused slots of the real key of the old generation are neither returned nor transferred. The response to a prefetch is bound to a real key ID and is not added to the remaining count of another real key.
 
-**ライフサイクル**　同期と先読みには明示的な停止処理を用意する。停止要求で新規処理を閉じ、待機者を解除して背景処理を終了する。切替完了は Seal だけで判断せず、送信待ちの引数、再試行キュー、未完了トランザクションも排出する。別名で共有中の実鍵予算は他の有効な利用者に影響しないようにし、新しい実鍵へ残量を移さない。
+**Life cycle:** Synchronization and prefetching have an explicit shutdown. A request to stop closes new operations, releases the waiters and ends the background work. The completion of a switch is not judged by Seal alone; arguments waiting to be sent, retry queues and unfinished transactions are drained as well. The budget of a real key that is shared under another name must not be affected for its other valid users, and the remaining count is not moved to the new real key.
 
-**暗号化との競合**　atomic な参照交換だけでは、交換前に参照を取った goroutine を止められない。補充などの待機を終えた後、鍵集合単位の読み取りロック下で現行状態・期限・許可・残量を再検査し、1 枠を消費してローカルの Seal を終える。切替側は同じロックの排他側で旧状態を閉じる。ロック中に外部 I/O を行わない。鍵と枠が有効な通常経路では、切替確認のための外部通信も不要。すでに暗号化済みの引数や実行中の SQL は別途管理する。
+**Races with encryption:** An atomic exchange of a reference alone cannot stop a goroutine that took the reference before the exchange. After the waits, such as for a refill, are over, check the current state, the deadline, the permission and the remaining count again under a read lock per key set, consume one slot and finish the local Seal. The side that switches closes the old state under the exclusive side of the same lock. No external I/O takes place under the lock. On the ordinary path with a valid key and slots, no external communication is needed to check for a switch. Arguments that are already encrypted and SQL that is running are managed separately.
 
-#### 通信断と保証範囲
+#### Loss of communication and what is guaranteed
 
-- 0 < poll_interval < lease_duration を必須とする。例では 30 秒間隔、最長 120 秒の許可。許可の期限は正本への照会開始時点から単調時計で計測し、鍵自体の期限や管理元が指定した短い期限を超えない。応答遅延で許可を延ばさない。時刻の信頼性を失った場合や長時間のサスペンドから復帰した場合は再確認する。
-- 更新失敗時は直前の有効な許可と残枠の範囲でのみ続行する。期限ちょうどから新規暗号化を拒否する。再起動で許可を復元しない。照会に失敗した後は、100 ミリ秒から poll_interval まで伸びる待ち時間ごとに再照会する。例として 12 時 00 分 00 秒に最終確認し、その直後から通信断なら、残量が 8,500 回でも 12 時 02 分 00 秒以降は使用できない。
-- **通常切替**ではポーリングで全ライターが変更を検知するまでの間に旧世代の書き込みが混在し得る。各ライターの適用済み Revision と旧処理の完了を確認して切替完了とする。未応答のライターは停止・隔離を確認する。管理テーブルの更新成功だけで旧鍵を退役させない。
-- **緊急失効**では正本の使用許可を無効化し Revision を進める。正常時にも次の照会まで検知の遅れがある。通信断中は最長で残りの Lease 期間だけ旧鍵を使用し得る。即時の書き込み遮断が必要なら DB 側で旧経路を遮断し、既存セッション・未完了トランザクションを停止または確認する。Lease はすでに生成された暗号文のコミット期限を制御しない。
-- 最終確認からの経過、適用中の Revision、切替所要時間、期限切れ停止件数、未収束のライター数を監視する。鍵素材や暗号対象の値は記録しない。
+- 0 < poll_interval < lease_duration is mandatory. In the example, the interval is 30 seconds and the permission lasts at most 120 seconds. The deadline of a permission is measured with the monotonic clock from the start of the query to the authoritative store and does not exceed the expiry of the key itself or a shorter deadline given by the management source. A delayed response does not extend the permission. Confirm again after the time became unreliable or after a long suspend.
+- When a renewal fails, continue only within the last valid permission and the remaining slots. New encryptions are refused from exactly the deadline on. A restart does not restore a permission. After a failed query, query again after waits that grow from 100 milliseconds to poll_interval. For example, if the last confirmation was at 12:00:00 and communication is lost immediately after it, the key cannot be used from 12:02:00 on even if 8,500 uses remain.
+- During **an ordinary switch**, writes of the old generation may be mixed in until all writers have detected the change by polling. The switch is complete once the applied Revision of each writer and the completion of old operations are confirmed. For a writer that does not respond, confirm that it is stopped or isolated. A successful update of the management table alone does not retire the old key.
+- For **an emergency revocation**, disable the permission in the authoritative store and advance the Revision. Even in normal operation, detection is delayed until the next query. While communication is lost, the old key may be used for at most the rest of the lease. If writing must be blocked immediately, block the old path at the database and stop or check existing sessions and unfinished transactions. The lease does not control until when a ciphertext that was already created can be committed.
+- Monitor the time since the last confirmation, the applied Revision, the time a switch takes, the number of stops because of an expired deadline and the number of writers that have not converged. Do not record key material or the values to encrypt.
 
-#### Push 通知
+#### Push notifications
 
-EngineConfig の Notifier に KeyNotifier を設定すると、鍵集合の変更が通知された時点で、次のポーリングを待たずに KeyStore が照会される。Notifier は任意で、設定するには PollInterval が必要になる。
+If a KeyNotifier is set as the Notifier of EngineConfig, the KeyStore is queried when a change of a key set is notified, without waiting for the next poll. The Notifier is optional and requires PollInterval.
 
-- 通知は KeyStore の照会を早めるだけで、状態の適用と Lease の延長には使われない。照会結果は、定期確認の結果と同じ規則で扱われる。
-- 通知が重複、欠落、停止しても、定期確認と期限判定は継続する。
-- 通知を受けてから 50〜100 ミリ秒後に照会が始まる。この間に届いた通知は 1 回の照会にまとめられる。同時に通知を受けた複数のプロセスの照会は、この待ち時間で分散する。
-- 通知は照会を早めるだけで、遅らせない。通知前に予定していた定期確認の時刻が先に来る場合は、その時刻に照会が始まる。
-- 照会が失敗している間は、通知で次の照会は早まらない。失敗後の待ち時間が終わってから照会が始まる。通知が続いても、障害中の管理ストアへの照会は増えない。
-- KeyNotifier は、購読を開始するたびに 1 回通知する。購読開始より前の変更は通知されないためである。
-- 購読が終了すると、再度購読が開始される。待ち時間は 100 ミリ秒から PollInterval まで伸び、購読が PollInterval 以上続いた後に 100 ミリ秒へ戻る。開始直後に切れる購読が繰り返されても、購読開始時の通知による照会は増えない。
-- Close すると購読は終了する。
+- A notification only makes the query of the KeyStore earlier; it is not used to apply a state or to extend a lease. The result of the query is handled by the same rules as the result of a periodic confirmation.
+- Periodic confirmation and the check of deadlines continue when notifications are duplicated, lost or stopped.
+- The query starts 50 to 100 milliseconds after a notification. Notifications that arrive in this time are combined into one query. The wait also spreads the queries of several processes that were notified at the same time.
+- A notification only makes a query earlier, never later. If a periodic confirmation planned before the notification comes first, the query starts at that time.
+- While queries fail, a notification does not make the next query earlier. The query starts after the wait that follows the failure. Continued notifications do not increase the queries to a management store that is failing.
+- A KeyNotifier notifies once whenever it starts a subscription, because changes before the start of the subscription are not notified.
+- When a subscription ends, a new one is started. The wait grows from 100 milliseconds to PollInterval and returns to 100 milliseconds after a subscription lasted at least PollInterval. Subscriptions that repeatedly break right after they start do not increase the queries through their initial notifications.
+- Close ends the subscription.
 
-PostgreSQL LISTEN / NOTIFY や Redis Pub/Sub を使う実装は、コアと managed の外に置く。
+Implementations that use PostgreSQL LISTEN / NOTIFY or Redis Pub/Sub are placed outside the core and managed.
 
-contrib/postgres は通知を送るトリガーとチャネル名を提供し、別モジュール contrib/postgres/pgxnotifier の Notifier が PostgreSQL の LISTEN で通知を受ける。LISTEN には pgx/v5 の接続が必要なため、Notifier を別のモジュールに置く。contrib/postgres 自体は database/sql だけを使い、pgx を require しない。
+contrib/postgres provides the trigger that sends the notifications and the channel name, and the Notifier of the separate module contrib/postgres/pgxnotifier receives them with LISTEN of PostgreSQL. LISTEN needs a pgx/v5 connection, so the Notifier is in a separate module. contrib/postgres itself uses only database/sql and does not require pgx.
 
-- 鍵集合の表に、文単位のトリガーを追加する。鍵集合の行を追加または更新する文がコミットされると、チャネル `reseal_key_sets` に通知が送られる。世代の変更は鍵集合の Revision を増やすため、同じく通知される。ロールバックされた変更は通知されない。
-- 通知にペイロードはない。鍵集合名や実鍵 ID は通知に含まれない。
-- Notifier は Engine ごとに専用の接続を 1 本使う。接続はプライマリに向ける。スタンバイは LISTEN を拒否する。
-- 通知が 30 秒届かないと、接続の応答が確認される。応答がなければ購読は終了し、Engine が再度購読を開始する。
+- A statement-level trigger is added to the table of key sets. When a statement that adds or updates rows of key sets is committed, a notification is sent to the channel `reseal_key_sets`. A change of a generation increases the Revision of the key set, so it is notified as well. A change that is rolled back is not notified.
+- A notification has no payload. It contains neither key set names nor real key IDs.
+- The Notifier uses one dedicated connection per Engine. The connection goes to the primary. A standby refuses LISTEN.
+- If no notification arrives for 30 seconds, it is checked whether the connection responds. If it does not, the subscription ends and the Engine starts a new one.
 
-### 6.7 AWS 連携
+### 6.7 AWS integration
 
-- **AWS の簡易構成**　Secrets Manager 等で保護したアプリ鍵を起動時に取得する。DB アクセスごとの KMS 通信を避けられる一方、プロセスに長期鍵が存在する。
-- **実鍵を KMS で包む構成**　別モジュール contrib/awskms の KeyProvider を使う。KMS が生成して暗号化した実鍵（暗号化済み実鍵）だけを保存し、平文の実鍵は保存しない。保存場所は利用側が決める。KeyProvider は実鍵 ID ごとに暗号化済み実鍵を読み、KMS の Decrypt で実鍵を得て、キャッシュ期間（既定 5 分）だけメモリに保持する。KMS の呼び出しは実鍵 ID とキャッシュ期間ごとに 1 回で、値の件数に比例しない。保存形式 v1、使用枠、Key Lease は変わらない。
+- **Simple configuration on AWS:** Fetch an application key protected by Secrets Manager or a similar service at startup. This avoids communication with KMS at every database access, but a long-lived key exists in the process.
+- **Wrapping the real keys with KMS:** Use the KeyProvider of the separate module contrib/awskms. Only the real key that KMS generated and encrypted (the encrypted real key) is stored; the plaintext real key is not. The user decides where it is stored. The KeyProvider reads the encrypted real key per real key ID, obtains the real key with Decrypt of KMS and keeps it in memory only for the cache period (5 minutes by default). KMS is called once per real key ID and cache period, not in proportion to the number of values. The storage format v1, the slots and the Key Lease do not change.
 
-  | 保証 | 仕組み |
+  | Guarantee | Mechanism |
   |---|---|
-  | 暗号化済み実鍵を別の実鍵 ID 用に差し替えられない | EncryptionContext に reseal:key_id として実鍵 ID を含める。生成時と異なる実鍵 ID で復号を求めると KMS が拒否する |
-  | 許可していない KMS 鍵で包まれた実鍵を使わない | Decrypt の要求で KMS 鍵を指定する |
-  | KMS 鍵の無効化が全プロセスに及ぶ | キャッシュ期間は KMS への要求を送る前の時刻から数える。期間を過ぎた実鍵は使わず、KMS が拒否すればメモリから消去する |
-  | KMS の障害時に要求が集中しない | 同じ実鍵 ID への同時の要求を 1 件にまとめる。失敗後 1 秒間は KMS を呼ばずに失敗を返す |
-  | 管理者の端末に平文の実鍵が渡らない | 実鍵の生成に GenerateDataKeyWithoutPlaintext を使う |
-  | AWS のエラー内容が外部に出ない | 失敗は 1 種類のエラーとして返し、原因は利用側が設定した通知先だけに渡す |
+  | An encrypted real key cannot be swapped into the place of another real key ID | The EncryptionContext contains the real key ID as reseal:key_id. KMS refuses a decryption with a real key ID other than the one at generation |
+  | A real key wrapped with a KMS key that is not permitted is not used | The Decrypt request specifies the KMS key |
+  | Disabling a KMS key reaches all processes | The cache period counts from the time before the request to KMS is sent. A real key past the period is not used, and it is erased from memory if KMS refuses |
+  | Requests do not pile up while KMS fails | Simultaneous requests for the same real key ID are combined into one. For 1 second after a failure, a failure is returned without calling KMS |
+  | The plaintext real key does not reach the administrator's machine | GenerateDataKeyWithoutPlaintext is used to generate a real key |
+  | The content of an AWS error does not leave the module | A failure is returned as a single kind of error, and the cause is passed only to the destination the user configured |
 
-  KMS 鍵と実鍵は別々に切り替える。実鍵の切替は §6.3 の世代切替で行い、値の再暗号化を伴う。KMS 鍵の切替では実鍵が変わらないため、値の暗号文、鍵世代、使用枠の記録は変わらない。
+  KMS keys and real keys are switched separately. Real keys are switched with the switch of generations of §6.3, which involves re-encrypting the values. A switch of the KMS key does not change the real key, so the ciphertexts of the values, the key generation and the record of the slots stay the same.
 
-  | KMS 鍵の切替 | 手順 |
+  | Switch of the KMS key | Procedure |
   |---|---|
-  | KMS によるローテーション（自動または手動の指示） | 作業は不要。KMS 鍵の ID は変わらず、KMS が以前の鍵素材を保持するため、既存の暗号化済み実鍵をそのまま復号できる |
-  | 別の KMS 鍵への移行 | ① 全プロセスに、移行先を主の KMS 鍵、移行元を「以前の KMS 鍵」として設定する。KeyProvider は主の KMS 鍵で復号を求め、復号できなかった場合は以前の KMS 鍵で求め直す。② 管理者が KMS の ReEncrypt で暗号化済み実鍵を 1 件ずつ包み直し、保存先を置き換える。平文の実鍵は KMS の外に出ない。③ すべて置き換えた後、設定から移行元を外す |
+  | Rotation by KMS (automatic or by manual instruction) | Nothing to do. The ID of the KMS key does not change and KMS keeps the earlier key material, so existing encrypted real keys can be decrypted as they are |
+  | Migration to another KMS key | (1) Configure all processes with the destination as the main KMS key and the source as a "previous KMS key". The KeyProvider requests decryption with the main KMS key and, if that fails, again with the previous KMS keys. (2) An administrator rewraps the encrypted real keys one by one with ReEncrypt of KMS and replaces them in the store. The plaintext real key does not leave KMS. (3) After all are replaced, remove the source from the configuration |
 
-- **値ごとに DEK を使う拡張**　別モジュールで GenerateDataKey により取得した DEK でローカル暗号化し、暗号化済み DEK だけを保存する。読み取り時は許可済み KMS 鍵と同じ非機密の EncryptionContext を指定して復号する。平文 DEK の保持を最小化する。初期案は値単位なので N 行 × M 列で最大 N×M 回の復号呼び出しが生じ得る。コスト、遅延、レート制限、障害時の挙動を計測してから導入する。
-- **粒度の制限**　この API は列値単位。kms_encrypted のように一行で DEK を共有するには、行単位のライフサイクル、部分 UPDATE、追加の鍵列の読み書きを扱う別契約が要る。暗黙のグローバルキャッシュでは代替しない。
+- **Extension with a DEK per value:** A separate module encrypts locally with a DEK obtained by GenerateDataKey and stores only the encrypted DEK. A read decrypts it with a permitted KMS key and the same non-secret EncryptionContext. The plaintext DEK is held as briefly as possible. The initial proposal works per value, so N rows × M columns can cause up to N×M decryption calls. Measure the cost, latency, rate limits and behavior on failures before introducing it.
+- **Limit of the granularity:** This API works per column value. Sharing a DEK within one row, as kms_encrypted does, needs a separate contract that covers the life cycle of a row, partial UPDATEs and the reading and writing of an additional key column. An implicit global cache is no substitute.
 
-値ごとに異なる DEK を使う実装に共通の Block Allocation を強制しない。固定ヘッダーで扱う場合は方式 0x01 と別の ID、認証対象、暗号文上限、再ラップ時の互換性を RFC で定義する。
+The common block allocation is not imposed on an implementation that uses a different DEK per value. To handle it with the fixed header, an RFC defines an ID other than scheme 0x01, what is authenticated, the limit of the ciphertext and the compatibility of rewrapping.
 
-## 7. 将来の検索支援
+## 7. Future support for searching
 
-別 RFC として専用の検索鍵による完全一致トークン生成を検討する。暗号鍵と検索鍵は分離する。正規化、漏洩する一致関係、検索鍵更新時の二重書き込みを利用側と合意するまで API を固定しない。検索 SQL、索引、ページングは保存先の責務とする。
+A separate RFC considers the generation of exact-match tokens with a dedicated search key. Encryption keys and search keys are separate. The API is not fixed until normalization, the equality relations that leak and the double writes during a renewal of the search key are agreed with the users. Search SQL, indexes and paging are the responsibility of the storage.
 
-## 8. 実装計画と受け入れ条件
+## 8. Implementation plan and acceptance criteria
 
-| PR | 合格条件 |
+| PR | Acceptance criteria |
 |---|---|
-| 1. 形式と暗号化 | §3 の AAD バイト一致（世代 1、256、0x01020304、0xFFFFFFFF のヘッダーと AAD）、独立に生成した固定暗号文の復号、空値・任意バイト・上限値の往復、1 バイト超過と切り詰めを拒否。ヘッダー、タグ、Scope の変更を検出し、デコーダを fuzz |
-| 2. 静的な世代管理 | 鍵世代 1 と 2 の共存、暗号化期限の直前・ちょうど・超過と期限後の再起動での復号継続、同一構成の重複拒否と配備時の履歴検査、旧鍵で新規暗号化を行わないこと、再暗号化後の旧鍵除去、復元試験 |
-| 3. 使用上限と公開 API | N 回目と N+1 回目、失敗後の未返却、並行消費、台帳差し替え時の予算共有、§5 のローカル型適合。go test -race と既存暗号文の互換試験を実施 |
+| 1. Format and encryption | The AAD bytes of §3 match (header and AAD for the generations 1, 256, 0x01020304 and 0xFFFFFFFF), fixed ciphertexts that were generated independently are decrypted, empty values, arbitrary bytes and values at the limit make the round trip, one byte too many and truncation are refused. Changes of the header, the tag and the Scope are detected, and the decoder is fuzzed |
+| 2. Static management of generations | Key generations 1 and 2 coexist; decryption continues just before, exactly at and after the encryption expiry and after a restart past it; duplicates within one configuration are refused and the history is inspected at deployment; no new encryption uses the old key; the old key can be removed after re-encryption; restoration is tested |
+| 3. Usage limit and public API | Use N and use N+1, no return of slots after a failure, concurrent consumption, a shared budget when the ledger is replaced, conformance to the local types of §5. Run go test -race and the compatibility test with existing ciphertexts |
 
-PR 1〜3 が MVP。管理サービスなしで実行し、Release ごとに過去の暗号文を復号できるテストデータを維持する。テスト専用鍵のみを使い、本番鍵は記録しない。
+PRs 1 to 3 are the MVP. It runs without a management service, and test data that shows that past ciphertexts can be decrypted is maintained for every release. Only test keys are used, and production keys are not recorded.
 
-台帳入力を構築後に変更しても選択が変わらないこと、読み取り専用構成、同じ実鍵を使う複数 Scope の合算、Consume 待機中の期限切れ、認証失敗時の消費ゼロを試す。再起動時の割当と旧世代の履歴検査は配備側で試験する。期限境界の試験では Engine ごとに保持する非公開の時計を差し替え、公開 API とパッケージ変数には時計を加えない。
+Test that changing the ledger input after construction does not change the selection, a read-only configuration, the summation over several Scopes that use the same real key, an expiry while waiting in Consume, and zero consumption when authentication fails. The allocation at a restart and the inspection of the history of old generations are tested on the deployment side. Tests of the expiry boundary replace a private clock held per Engine; no clock is added to the public API or to package variables.
 
-Core の検証には次の手法を使う。
+The Core is verified with the following methods.
 
-| 手法 | 対象 |
+| Method | What it covers |
 |---|---|
-| fuzz | デコーダと 4 操作が、任意の入力で panic、部分的な平文の返却、入力の変更、枠の消費を起こさないこと |
-| 参照モデルとの全数比較 | 2 世代の台帳の全組み合わせで、NewStatic と 4 操作の結果およびエラー分類が、独立に書いた仕様と一致すること |
-| 性質ベース試験 | AAD の符号化が単射であること、ヘッダーの往復 |
-| ミューテーション試験 | 期限の再確認、AAD、長さ検査などを 1 か所ずつ壊した実装をテストが検出すること |
-| 静的解析 | go vet、staticcheck、govulncheck |
-| Quint モデル（spec/budget.qnt） | UsageBudget と割当元の組で、応答の消失、再起動、退役を挟んでも、使用済みの枠とメモリ上の枠の合計 ≤ 記録済みの割当 ≤ 上限を保つこと。割当元と異なる上限を宣言した呼び出しが、ブロックを取得できず、メモリ上の枠も使えないこと。同じ応答を 2 回加算するモデルと、宣言上限を比較しないモデルが違反を検出することも確認する |
-| Quint モデル（spec/lease.qnt） | managed の Engine と管理ストアの組で、照会の遅延・失敗・古い Revision の応答、待機中の切替と失効を挟んでも、適用中でない状態や暗号化を許可しない状態で Seal しないこと、ストアを読んだ時点から Lease 期間以上たって Seal しないこと、適用済みの Revision が逆行しないこと、適用中の状態と矛盾する Revision を適用せず、それより新しい Revision が届くまで Seal しないこと、適用中の Revision が別の内容で返された後も同じく Seal しないこと。Engine が最初に読む状態には比較する相手がないため、そのまま適用される。待機後の再検査を外したモデル、応答時点から Lease を数えるモデル、古い Revision を適用するモデル、拒否した Revision を記録しないモデルが違反を検出することも確認する |
-| Quint モデル（spec/managed.qnt） | 1 つの鍵集合を 2 つの実鍵で書く 2 プロセスについて、Engine と UsageBudget を組み合わせて検査する。各プロセスは自分の Engine と使用枠を持ち、1 つの割当元を共有する。照会の遅延・失敗・古い Revision の応答、応答の消失、プロセスの再起動、待機中の実鍵の切替を挟んでも、2 プロセスの合計で使用済みの枠とメモリ上の枠の合計 ≤ 記録済みの割当 ≤ 上限を保つこと、Seal に使う実鍵が取得した枠の実鍵と一致すること、適用中でない状態・暗号化を許可しない状態で Seal しないこと、適用中の状態を確認した照会の開始から Lease 期間が過ぎた後に Seal しないこと。小さい構成は到達できる全状態を検査し、大きい構成はシミュレーションで検査する。Seal 前の再検査を外したモデル、切替後に前の実鍵の枠を使い回すモデル、割当元が記録を上書きするモデル、Lease を応答の時点から数えるモデルが違反を検出することも確認する |
-| モデルベーステスト（spec/lease.qnt と managed.Engine） | Quint が出力したモデルの実行経路を、テストが制御する管理ストア・時計・使用枠の取得元を使って Engine に 1 ステップずつ実行させ、各ステップの後で Engine の状態（適用中の Revision、観測済みの最大 Revision、Lease の期限、矛盾の有無、照会とライターの進行状況）がモデルの状態と一致すること、モデルが Seal するステップで暗号化が成功し、モデルが中止するステップで暗号化が成功しないこと。リポジトリに固定の実行経路を置き、CI では毎回新しい実行経路も生成して再生する |
-| モデルベーステスト（spec/budget.qnt と managed.UsageBudget） | 同じ方法で、テストが制御する割当元と時計を使って UsageBudget にモデルの実行経路を実行させ、各ステップの後でメモリ上の枠の数、使用済みの枠の数、結び付いた上限がモデルと一致すること、モデルが枠を消費するステップで Consume が成功すること、UsageBudget が自分から始めた要求が、モデルで要求を送れる状態でだけ始まること、結び付いた上限と異なる上限を宣言した呼び出しが枠を得られないこと |
-| Quint モデル（spec/seal.qnt） | 同じ実鍵を使う複数ライターで、期限確認・Consume・Seal の間に時間経過と中断を挟んでも、Seal 回数 ≤ 付与済みの枠 ≤ 割当数を保ち、期限以降に Seal しないこと。Consume 後の期限再確認を外したモデルが違反を検出することも確認する |
+| Fuzzing | For any input, the decoder and the four operations do not panic, return a partial plaintext, change the input or consume a slot |
+| Exhaustive comparison with a reference model | For all combinations of a ledger with two generations, the results and the error classes of NewStatic and the four operations match a specification written independently |
+| Property-based tests | The encoding of the AAD is injective; the header makes the round trip |
+| Mutation tests | The tests detect implementations in which one place is broken, such as the second check of the expiry, the AAD or the check of a length |
+| Static analysis | go vet, staticcheck, govulncheck |
+| Quint model (spec/budget.qnt) | For UsageBudget together with an allocator, used slots plus slots in memory ≤ recorded allocation ≤ limit holds across lost responses, restarts and retirement. A call that declares a limit other than the allocator's can neither obtain a block nor use slots in memory. It is also checked that a model that adds the same response twice and a model that does not compare the declared limit are found to violate this |
+| Quint model (spec/lease.qnt) | For the Engine of managed together with a management store, across delayed and failed queries, responses with an old Revision, and switches and revocations during a wait: no Seal in a state that is not applied or does not permit encryption; no Seal once the lease period or more has passed since the store was read; the applied Revision does not go backwards; a Revision that contradicts the applied state is not applied, and there is no Seal until a newer Revision arrives; likewise no Seal after the applied Revision was returned with different content. The state the Engine reads first has nothing to be compared with, so it is applied as it is. It is also checked that a model without the second check after a wait, a model that counts the lease from the response, a model that applies an old Revision and a model that does not record a refused Revision are found to violate this |
+| Quint model (spec/managed.qnt) | Checks the Engine and the UsageBudget combined, for two processes that write one key set with two real keys. Each process has its own Engine and slots, and they share one allocator. Across delayed and failed queries, responses with an old Revision, lost responses, restarts of a process and switches of the real key during a wait: used slots plus slots in memory, summed over both processes, ≤ recorded allocation ≤ limit; the real key used for Seal is the one the obtained slot belongs to; no Seal in a state that is not applied or does not permit encryption; no Seal after the lease period has passed since the start of the query that confirmed the applied state. All reachable states of a small configuration are explored, and a larger configuration is simulated. It is also checked that a model without the second check before Seal, a model that reuses slots of the previous real key after a switch, a model whose allocator overwrites its record and a model that counts the lease from the response are found to violate this |
+| Model-based tests (spec/lease.qnt and managed.Engine) | The Engine executes traces of the model produced by Quint one step at a time, with a management store, a clock and a source of slots that the test controls. After each step, the state of the Engine (the applied Revision, the highest Revision seen, the deadline of the lease, whether there is a contradiction, the progress of the query and the writers) matches the state of the model; encryption succeeds in a step in which the model performs a Seal and does not succeed in a step in which the model aborts. Fixed traces are kept in the repository, and CI also generates and replays new traces every time |
+| Model-based tests (spec/budget.qnt and managed.UsageBudget) | In the same way, UsageBudget executes traces of the model with an allocator and a clock that the test controls. After each step, the number of slots in memory, the number of used slots and the bound limit match the model; Consume succeeds in a step in which the model consumes a slot; a request UsageBudget starts on its own begins only in a state in which the model can send a request; a call that declares a limit other than the bound one obtains no slot |
+| Quint model (spec/seal.qnt) | For several writers that use the same real key, number of Seals ≤ granted slots ≤ allocation holds and there is no Seal at or after the expiry, even if time passes and operations are interrupted between the check of the expiry, Consume and Seal. It is also checked that a model without the second check of the expiry after Consume is found to violate this |
 
-### 後続モジュールの試験
+### Tests of later modules
 
-世代管理の受け入れ条件は各機能の導入 PR で検証する。
+The acceptance criteria for the management of generations are verified in the PR that introduces each feature.
 
-- 偽時計で期限直前・期限ちょうど・期限超過、使用回数 N−1・N・N+1 を検査する。先に達した使用上限で新規暗号化が止まり、許可済みの復号は継続できる。
-- 残り 1 回に複数ライターとバッチが同時に要求しても成功は最大 1 回。別名、再起動、枠配布後の障害、SQL 失敗、ロールバックで予算が増えない。
-- 手動切替の重複、配布遅延、緊急失効、使用枠の確認不能を注入する。二重切替が起きず、安全性を確認できない書き込みの Seal がゼロになる。
+- Check just before, exactly at and after the expiry and the uses N−1, N and N+1 with a fake clock. New encryptions stop at the usage limit that is reached first, and permitted decryption continues.
+- When several writers and a batch request the last use at the same time, at most one succeeds. Aliases, restarts, failures after slots were handed out, SQL failures and rollbacks do not increase the budget.
+- Inject duplicate manual switches, delayed distribution, an emergency revocation and slots that cannot be confirmed. No double switch happens, and there are zero Seals for writes whose safety cannot be confirmed.
 
-- v1 と v2 の混在時に両方を読める。切替後の書き込みは v2。未知世代・別鍵集合・失効済みキャッシュは拒否する。
-- キャッシュから追い出した世代の再取得、期限切れ、並行取得、ストア障害を偽時計と偽ストアで検証する。
+- While v1 and v2 are mixed, both can be read. Writes after the switch use v2. An unknown generation, another key set and a revoked cache entry are refused.
+- Verify fetching a generation again after its eviction from the cache, an expiry, concurrent fetching and a store failure with a fake clock and a fake store.
 
-- 目標 3 世代を一時的に超えても新鍵を配布でき、切り戻し後も v4 を読める。既存の復号権限を自動削除しない。
+- A new key can be distributed even while the target of 3 generations is temporarily exceeded, and v4 can be read after a rollback. An existing decryption permission is not removed automatically.
 
-分散使用枠の受け入れ条件
+Acceptance criteria for distributed usage slots
 
-- Quint で少数のワーカー・小さな予算をモデル化し、配分・応答消失・先読み・クラッシュ・鍵切替を交互に実行して §6.5 の不変条件を検査する。
-- 各 Allocator の実 DB で 8 並行接続、上限 23、要求 10 の配分が 10、10、3 の順に確定し、その後は取得できないことを確認する。未コミットの枠や結果不明の枠は使用しない。
-- SQLite の業務 DB で書き込みトランザクションを開いたまま、別ファイルで使用枠を確保する。業務側のロールバックと管理 DB の再オープン後も確定済み割当が残ることを確認する。
-- SQLite の同一ファイル指定、管理ファイルの消失、管理 DB 自体のロック競合、MySQL のデッドロックを検査する。再試行による過剰配分や未確定枠の消費を許さない。
-- Go の並行性テストと race detector で、最終 1 枠、先読み中の枯渇、待機キャンセル、失効後の遅延応答を検査する。補充は同時に 1 件以下、使用回数は確定済み枠以内とする。
-- 偽ストアで残量が閾値より多い区間の割当呼び出しが 0 件であることを検査する。毎回取得とブロック取得で、要求数、スループット、p99 遅延、再起動時の未使用枠を比較する。
+- Model a few workers and a small budget in Quint, interleave allocation, lost responses, prefetching, crashes and key switches, and check the invariants of §6.5.
+- With the real database of each Allocator, confirm that with 8 concurrent connections, a limit of 23 and requests of 10, allocations of 10, 10 and 3 are committed in this order and nothing can be obtained after that. Slots that are not committed or whose outcome is unknown are not used.
+- Secure slots in the separate file while a write transaction is open in the SQLite business database. Confirm that the committed allocation remains after the business side rolls back and the management database is reopened.
+- Check the same file given twice for SQLite, a lost management file, lock contention in the management database itself and a MySQL deadlock. Neither an excessive allocation through retries nor the consumption of uncommitted slots is permitted.
+- With Go concurrency tests and the race detector, check the last slot, exhaustion during a prefetch, a cancelled wait and a late response after a revocation. There is at most one refill at a time, and the number of uses stays within the committed slots.
+- With a fake store, check that there are 0 allocation calls while the remaining count is above the threshold. Compare allocation per use with allocation per block by the number of requests, the throughput, the p99 latency and the unused slots at a restart.
 
-鍵の同期と Lease の受け入れ条件
+Acceptance criteria for key synchronization and the lease
 
-- 偽時計で残枠あり・通信断を再現し、期限直前と期限ちょうどを区別する。遅延応答・失敗・旧 Revision による期限延長を拒否する。読み取り専用の失効、書き込み期限のみの超過、読み取り許可の鮮度切れを別々に検査する。
-- 偽の KeyMetadataStore と PostgreSQL の両方で、使用枠の補充や業務 SQL の実行がなくても次の正常な定期照会で切り替わることを確認する。
-- 初回取得失敗、Jitter の範囲、一括取得時の一部欠落、同期ループ停止、期限切れ後の再接続を検査する。通常の暗号化ごとに照会が発生しないことを呼び出し回数で確認する。
-- 順序逆転、重複、意図した切り戻し、新鍵取得失敗、先読みと切替の競合を注入する。並行テストで旧状態の閉鎖後に旧鍵で Seal が開始されないこと、同じ許可の更新で残量が増えないことを検査する。
-- Quint では失効を適用した世代の再使用禁止と、通信回復後に管理状態が安定し再試行が成功する前提での収束を検証する。外部遮断なしの即時失効は保証対象にしない。
+- Reproduce remaining slots with lost communication with a fake clock and distinguish just before from exactly at the deadline. Refuse an extension of the deadline by a late response, a failure or an old Revision. Check a revocation of reading only, an exceeded write expiry only and a stale read permission separately.
+- With both a fake KeyMetadataStore and PostgreSQL, confirm that the switch happens at the next successful periodic query even without a refill of slots or business SQL.
+- Check a failed first fetch, the range of the jitter, a set missing from a combined fetch, a stopped synchronization loop and a reconnection after the deadline. Confirm by the number of calls that ordinary encryption causes no query.
+- Inject reordering, duplicates, an intended rollback, a failure to obtain a new key and a race between a prefetch and a switch. With concurrency tests, check that no Seal with the old key starts after the old state is closed and that renewing the same permission does not increase the remaining count.
+- In Quint, verify that a generation whose revocation was applied is not used again, and that the writers converge on the assumption that, after communication recovers, the management state is stable and a retry succeeds. Immediate revocation without blocking from outside is not guaranteed.
 
-**PR 4**　UsageAllocator、PostgresAllocator、UsageBudget、非同期先読み、配分用 DDL と障害試験。上限保証と復旧条件を検証する。
+**PR 4:** UsageAllocator, PostgresAllocator, UsageBudget, asynchronous prefetching, the DDL for allocation and failure tests. Verify the guarantee of the limit and the conditions of recovery.
 
-**PR 5（運用拡張の同期機能）**　KeyMetadataStore の PostgreSQL 実装、Jitter 付き Polling、Key Lease、Revision と切替競合のテスト。PR 4 と合わせて分散運用の前提と緊急遮断手順を文書化する。
+**PR 5 (synchronization of the operational extension):** The PostgreSQL implementation of KeyMetadataStore, polling with jitter, Key Lease, and tests of the Revision and of races with a switch. Together with PR 4, document the assumptions of distributed operation and the procedure for an emergency block.
 
-## 9. 参考資料
+## 9. References
 
-- [Go crypto/cipher](https://pkg.go.dev/crypto/cipher#NewGCMWithRandomNonce) — AEAD、ランダム nonce の上限と Go バージョン
-- [AWS KMS GenerateDataKey](https://docs.aws.amazon.com/kms/latest/APIReference/API_GenerateDataKey.html) / [Encryption context](https://docs.aws.amazon.com/kms/latest/developerguide/encrypt_context.html) — DEK と非機密の認証コンテキスト
+- [Go crypto/cipher](https://pkg.go.dev/crypto/cipher#NewGCMWithRandomNonce): AEAD, the limit for random nonces and the Go version
+- [AWS KMS GenerateDataKey](https://docs.aws.amazon.com/kms/latest/APIReference/API_GenerateDataKey.html) / [Encryption context](https://docs.aws.amazon.com/kms/latest/developerguide/encrypt_context.html): DEKs and the non-secret authenticated context
 
-- [OWASP Cryptographic Storage Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Cryptographic_Storage_Cheat_Sheet.html) — 鍵のローテーションと旧データの扱い
+- [OWASP Cryptographic Storage Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Cryptographic_Storage_Cheat_Sheet.html): key rotation and the handling of old data
 
-- PostgreSQL [トランザクション分離](https://www.postgresql.org/docs/current/transaction-iso.html) / [UPDATE](https://www.postgresql.org/docs/current/sql-update.html) — 競合する割当処理と結果の取得
-- 後続機能に関する PostgreSQL [LISTEN](https://www.postgresql.org/docs/current/sql-listen.html) / [NOTIFY](https://www.postgresql.org/docs/current/sql-notify.html) — 購読開始、コミット、通知と再同期の順序
+- PostgreSQL [transaction isolation](https://www.postgresql.org/docs/current/transaction-iso.html) / [UPDATE](https://www.postgresql.org/docs/current/sql-update.html): competing allocations and obtaining the result
+- PostgreSQL [LISTEN](https://www.postgresql.org/docs/current/sql-listen.html) / [NOTIFY](https://www.postgresql.org/docs/current/sql-notify.html), for later features: the order of the start of a subscription, a commit, a notification and a resynchronization
 
-- [MySQL InnoDB のロック読み取り](https://dev.mysql.com/doc/refman/8.4/en/innodb-locking-reads.html) / [SQLite のトランザクション](https://sqlite.org/lang_transaction.html) / [Go のトランザクション管理](https://go.dev/doc/database/execute-transactions) — 使用枠確保時の排他制御と接続管理
+- [MySQL InnoDB locking reads](https://dev.mysql.com/doc/refman/8.4/en/innodb-locking-reads.html) / [SQLite transactions](https://sqlite.org/lang_transaction.html) / [Go transaction management](https://go.dev/doc/database/execute-transactions): locking and connection management when slots are secured
