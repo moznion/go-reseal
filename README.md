@@ -2,7 +2,7 @@
 
 `reseal` encrypts byte strings per purpose and keeps old values readable
 across key rotations. It converts one value at a time and is independent of
-where the value is stored: database columns, caches, queues or files. The core depends only on the Go standard library (Go 1.24 or later).
+where the value is stored: database columns, caches, queues or files. The core depends only on the Go standard library (Go 1.25 or later).
 
 > **Status: before the first release.** No version is tagged and the API
 > can still change. The design and the code have not been reviewed by
