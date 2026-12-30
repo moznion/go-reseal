@@ -58,3 +58,67 @@ func (s Scope) BoundTo(parts ...string) (Scope, error) {
 	}
 	return Scope{ID: id.String(), KeyName: s.KeyName}, nil
 }
+
+// Bound reports whether BoundTo built the ID of s: a purpose and one or
+// more parts, each with its length.
+func (s Scope) Bound() bool {
+	rest, ok := strings.CutPrefix(s.ID, boundPrefix)
+	if !ok {
+		return false
+	}
+	fields := 0
+	for rest != "" {
+		digits, after, ok := strings.Cut(rest, ":")
+		if !ok || digits == "" || (len(digits) > 1 && digits[0] == '0') {
+			return false
+		}
+		n, err := strconv.Atoi(digits)
+		// Atoi accepts a sign; a length BoundTo wrote has none.
+		if err != nil || digits[0] < '0' || digits[0] > '9' || n >= len(after) || after[n] != ',' {
+			return false
+		}
+		rest = after[n+1:]
+		fields++
+	}
+	// The purpose, which is not empty, and at least one part.
+	return fields >= 2 && !strings.HasPrefix(s.ID, boundPrefix+"0:")
+}
+
+// UnboundScopes says what an Engine does with a Scope that BoundTo did not
+// build. With such a Scope every record of a purpose shares one binding:
+// whoever can write the storage can copy the stored value of one record to
+// another record of the same purpose, and it decrypts there.
+type UnboundScopes int
+
+const (
+	// RefuseUnbound refuses every operation with a Scope that BoundTo did
+	// not build, with ErrInvalidScope. It is the zero value.
+	RefuseUnbound UnboundScopes = iota
+	// DecryptUnbound lets Decrypt and NeedsRotation use such a Scope, and
+	// refuses Encrypt and Reencrypt: for reading the values that were
+	// stored without a binding while they are encrypted again under a
+	// Scope of BoundTo.
+	DecryptUnbound
+	// AllowUnbound allows such a Scope everywhere: for values that belong
+	// to no record, and for callers that bind the record in the ID
+	// themselves.
+	AllowUnbound
+)
+
+// Allows reports whether the policy lets an operation use scope; sealing
+// says whether the operation encrypts. It serves the Engines of this
+// module.
+func (u UnboundScopes) Allows(scope Scope, sealing bool) bool {
+	switch {
+	case scope.Bound():
+		return true
+	case u == AllowUnbound:
+		return true
+	case u == DecryptUnbound:
+		return !sealing
+	}
+	return false
+}
+
+// Valid reports whether u is one of the three policies.
+func (u UnboundScopes) Valid() bool { return u >= RefuseUnbound && u <= AllowUnbound }

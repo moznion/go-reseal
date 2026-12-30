@@ -54,7 +54,12 @@ if err != nil {
 	return err
 }
 
-email, err := engine.For(reseal.Scope{ID: "account.email.v1", KeyName: "pii"})
+// The Scope names the purpose and is bound to the record of the value.
+scope, err := reseal.Scope{ID: "account.email.v1", KeyName: "pii"}.BoundTo(tenantID, userID)
+if err != nil {
+	return err
+}
+email, err := engine.For(scope)
 if err != nil {
 	return err
 }
@@ -68,10 +73,13 @@ if err != nil {
 }
 ```
 
-Register each `Scope` in trusted application code and never take it from input
+Register each purpose in trusted application code and never take it from input
 data. `ID` is independent of table and column names, so renaming the storage
 location keeps values readable. To change `ID` or `KeyName`, decrypt with the
 old `Scope` and encrypt with the new one.
+
+An Engine refuses a `Scope` that `BoundTo` did not build, with
+`ErrInvalidScope`; see "Binding a value to its record".
 
 A key set without a `CanEncrypt` row is read-only: `Decrypt` works, `Encrypt`
 and `Reencrypt` fail with `ErrKeyUnavailable`. A fully read-only configuration
@@ -392,12 +400,31 @@ engine, err := managed.NewEngine(ctx, managed.EngineConfig{
 	LeaseDuration: 120 * time.Second,
 	LoadTimeout:   5 * time.Second,
 	PollInterval:  30 * time.Second,
+	// The Revision each key set had reached in the last run, or 1 for a
+	// key set that was never read; see "Revisions across restarts".
+	MinRevisions: map[string]uint64{"pii": lastRevision},
 })
 if err != nil {
 	return err
 }
 defer engine.Close()
 ```
+
+### Revisions across restarts
+
+An Engine remembers the Revisions it has seen only while it runs. A process
+that starts after the store was restored to an older state would accept
+that state, with the generations and permissions of that time.
+`NewEngine` therefore requires in `MinRevisions`, for every key set of
+`KeyNames`, the lowest Revision the Engine accepts:
+
+- Keep the Revision that `Status` reports in a place a restore of the store
+  does not set back, and pass it at the next start. A store below it is
+  refused: `NewEngine` fails with `ErrStoreUnavailable`.
+- Pass 1 for a key set that no process has read yet.
+- `NoMinRevisions: true` accepts every Revision at the start and gives the
+  check up. `NewEngine` fails with `ErrInvalidConfig` when a key set has no
+  entry and `NoMinRevisions` is not set, and when both are given.
 
 - The store returns, per key set, a `Revision` and the rows of the ledger.
   The administrator increases the `Revision` with every change, including
@@ -781,7 +808,7 @@ Classify errors with `errors.Is`:
 | Error | Meaning |
 |---|---|
 | `ErrInvalidConfig` | `NewStatic` rejected the configuration. |
-| `ErrInvalidScope` | Malformed `ID` or `KeyName`, or a `KeyName` not in the ledger. |
+| `ErrInvalidScope` | Malformed `ID` or `KeyName`, a `KeyName` not in the ledger, or a `Scope` that is not bound to a record where the Engine requires it. |
 | `ErrInvalidFormat` | Unknown format version or scheme, generation 0, or a scheme other than the one of the generation. |
 | `ErrInvalidLength` | Plaintext above 1 MiB, or an impossible ciphertext length. |
 | `ErrKeyUnavailable` | Read-only key set, unknown generation, decryption not allowed, or the `KeyProvider` failed. |
@@ -817,8 +844,8 @@ application or key store.
 
 With a `Scope.ID` that names only the purpose, whoever can write the
 storage can copy the stored value of one record to another record of the
-same purpose, and it decrypts there. To prevent that, bind the `Scope` to
-the record with `BoundTo`:
+same purpose, and it decrypts there. An Engine therefore accepts only a
+`Scope` that is bound to its record with `BoundTo`:
 
 ```go
 purpose := reseal.Scope{ID: "account.email.v1", KeyName: "pii"}
@@ -837,6 +864,22 @@ supplies them again.
 An older stored value of the same record still decrypts. To detect a
 roll-back, add a part that the storage cannot set back, such as a counter
 of the record that is kept elsewhere.
+
+`StaticConfig.Unbound` and `EngineConfig.Unbound` say what an Engine does
+with a `Scope` that `BoundTo` did not build:
+
+| Policy | `Decrypt`, `NeedsRotation` | `Encrypt`, `Reencrypt` |
+|---|---|---|
+| `RefuseUnbound` (the zero value) | `ErrInvalidScope` | `ErrInvalidScope` |
+| `DecryptUnbound` | allowed | `ErrInvalidScope` |
+| `AllowUnbound` | allowed | allowed |
+
+- `DecryptUnbound` serves while values that were stored without a binding
+  are read under their old `Scope` and encrypted again under the `Scope` of
+  their record.
+- `AllowUnbound` serves for values that belong to no record, and for
+  callers that put the record into the `ID` themselves.
+- A refused call takes no usage slot and asks for no key.
 
 ### Permissions and retirement
 

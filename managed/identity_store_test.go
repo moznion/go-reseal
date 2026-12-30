@@ -83,6 +83,7 @@ func identityEngine(t *testing.T, ids managed.KeyIdentityStore, keys *mapKeys, g
 	}
 	slots := newCounter(map[string]int{"k1": 100, "k2": 100})
 	e, err := managed.NewEngineWithClock(ctx, managed.EngineConfig{
+		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
 		Store: newStore(state), Keys: keys, Consume: slots.Consume, KeyNames: []string{"pii"},
 		LeaseDuration: lease, LoadTimeout: bound, Identities: ids,
 	}, newClock().Now)

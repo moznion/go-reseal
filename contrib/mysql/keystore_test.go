@@ -554,6 +554,7 @@ func TestRandomAdministration(t *testing.T) {
 func acceptedByEngine(t *testing.T, s *mysql.KeyStore) bool {
 	t.Helper()
 	e, err := managed.NewEngine(context.Background(), managed.EngineConfig{
+		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
 		Store: s, Keys: noKeys{}, KeyNames: []string{"pii"},
 		Consume:       func(context.Context, reseal.UsageRequest) error { return errors.New("unused") },
 		LeaseDuration: time.Hour, LoadTimeout: time.Minute,

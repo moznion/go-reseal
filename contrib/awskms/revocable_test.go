@@ -116,6 +116,7 @@ func TestEngineDoesNotSealAfterUseWithin(t *testing.T) {
 		x := newFixture(t, func(c *awskms.Config) { c.CacheDuration = -1 }, "k1")
 		slots := 0
 		e, err := reseal.NewStatic(reseal.StaticConfig{
+			Unbound:  reseal.AllowUnbound,
 			Metadata: []reseal.KeyMetadata{{KeyName: "pii", Version: 1, KeyID: "k1", CanEncrypt: true, CanDecrypt: true, MaxEncryptions: 20, ExpiresAt: time.Now().Add(time.Hour)}},
 			Keys:     x.p,
 			Consume: func(context.Context, reseal.UsageRequest) error {
@@ -153,6 +154,7 @@ func TestEngineDoesNotSealAfterTheCachePeriod(t *testing.T) {
 		x := newFixture(t, func(c *awskms.Config) { c.CacheDuration = time.Minute }, "k1")
 		slots := 0
 		e, err := reseal.NewStatic(reseal.StaticConfig{
+			Unbound:  reseal.AllowUnbound,
 			Metadata: []reseal.KeyMetadata{{KeyName: "pii", Version: 1, KeyID: "k1", CanEncrypt: true, CanDecrypt: true, MaxEncryptions: 20, ExpiresAt: time.Now().Add(time.Hour)}},
 			Keys:     x.p,
 			Consume: func(context.Context, reseal.UsageRequest) error {

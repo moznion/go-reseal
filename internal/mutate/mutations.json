@@ -537,5 +537,82 @@
     "old": "\t// Resolve may have waited: check again before spending a slot.\n\tif _, _, err := e.check(ctx, set, state); err != nil {\n\t\treturn nil, err\n\t}\n",
     "new": "",
     "run": "TestStateChangeWhileResolvingTheKey|TestCloseWhileResolvingTheKey"
+  },
+  {
+    "name": "core: an unbound Scope seals by default",
+    "module": ".",
+    "file": "engine.go",
+    "old": "\tif !e.unbound.Allows(scope, sealing) {",
+    "new": "\tif !sealing && !e.unbound.Allows(scope, sealing) {"
+  },
+  {
+    "name": "core: an unbound Scope decrypts by default",
+    "module": ".",
+    "file": "engine.go",
+    "old": "\tif !e.unbound.Allows(scope, sealing) {",
+    "new": "\tif sealing && !e.unbound.Allows(scope, sealing) {"
+  },
+  {
+    "name": "core: DecryptUnbound seals",
+    "module": ".",
+    "file": "binding.go",
+    "old": "\tcase u == DecryptUnbound:\n\t\treturn !sealing",
+    "new": "\tcase u == DecryptUnbound:\n\t\treturn true"
+  },
+  {
+    "name": "core: Reencrypt counts as reading for an unbound Scope",
+    "module": ".",
+    "file": "engine.go",
+    "old": "func (e *Engine) Reencrypt(ctx context.Context, scope Scope, ciphertext []byte) ([]byte, error) {\n\tset, err := e.lookup(scope, true)",
+    "new": "func (e *Engine) Reencrypt(ctx context.Context, scope Scope, ciphertext []byte) ([]byte, error) {\n\tset, err := e.lookup(scope, false)"
+  },
+  {
+    "name": "core: an ID with the prefix alone counts as bound",
+    "module": ".",
+    "file": "binding.go",
+    "old": "\treturn fields >= 2 && !strings.HasPrefix(s.ID, boundPrefix+\"0:\")",
+    "new": "\treturn true"
+  },
+  {
+    "name": "core: a length beyond the ID counts as bound",
+    "module": ".",
+    "file": "binding.go",
+    "old": "n >= len(after) || after[n] != ','",
+    "new": "n >= len(after)"
+  },
+  {
+    "name": "core: an unknown policy for unbound scopes is accepted",
+    "module": ".",
+    "file": "static.go",
+    "old": "\tif !cfg.Unbound.Valid() {",
+    "new": "\tif false && !cfg.Unbound.Valid() {"
+  },
+  {
+    "name": "managed: an unbound Scope is accepted by default",
+    "module": ".",
+    "file": "managed/engine.go",
+    "old": "\tif !e.cfg.Unbound.Allows(scope, sealing) {",
+    "new": "\tif false && !e.cfg.Unbound.Allows(scope, sealing) {"
+  },
+  {
+    "name": "managed: Reencrypt counts as reading for an unbound Scope",
+    "module": ".",
+    "file": "managed/engine.go",
+    "old": "func (e *Engine) Reencrypt(ctx context.Context, scope reseal.Scope, ciphertext []byte) ([]byte, error) {\n\tset, err := e.lookup(scope, true)",
+    "new": "func (e *Engine) Reencrypt(ctx context.Context, scope reseal.Scope, ciphertext []byte) ([]byte, error) {\n\tset, err := e.lookup(scope, false)"
+  },
+  {
+    "name": "managed: a lowest Revision of 0 is accepted",
+    "module": ".",
+    "file": "managed/engine.go",
+    "old": "\t\tcase floor == 0:\n",
+    "new": "\t\tcase floor == 0 && false:\n"
+  },
+  {
+    "name": "managed: NoMinRevisions goes together with a lowest Revision",
+    "module": ".",
+    "file": "managed/engine.go",
+    "old": "\tcase cfg.NoMinRevisions && len(cfg.MinRevisions) > 0:",
+    "new": "\tcase false && cfg.NoMinRevisions && len(cfg.MinRevisions) > 0:"
   }
 ]
