@@ -37,6 +37,13 @@ jobs:
         run: go vet ./...
       - name: Tests with the race detector
         run: go test -count=1 -race ./...
+      # The race detector changes what the runtime allocates, so the tests
+      # of allocations are built without it only. The step fails when the
+      # test did not run.
+      - name: Tests of allocations, without the race detector
+        run: |
+          go test -count=1 -run '^TestBoundToAllocations$' -v . | tee "$RUNNER_TEMP/allocations.out"
+          grep -q '^--- PASS: TestBoundToAllocations' "$RUNNER_TEMP/allocations.out"
 
   lint:
     name: lint

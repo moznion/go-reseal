@@ -2,6 +2,7 @@ package reseal_test
 
 import (
 	"context"
+	"errors"
 	"strconv"
 	"strings"
 	"testing"
@@ -101,11 +102,15 @@ func TestBoundValueDoesNotMoveToAnotherRecord(t *testing.T) {
 // boundReference is the encoding of BoundTo written the plain way: every
 // field as its length, a colon, its bytes and a comma.
 func boundReference(purpose string, parts []string) string {
-	id := "reseal/bound/v1:"
+	var id strings.Builder
+	id.WriteString("reseal/bound/v1:")
 	for _, field := range append([]string{purpose}, parts...) {
-		id += strconv.Itoa(len(field)) + ":" + field + ","
+		id.WriteString(strconv.Itoa(len(field)))
+		id.WriteString(":")
+		id.WriteString(field)
+		id.WriteString(",")
 	}
-	return id
+	return id.String()
 }
 
 // BoundTo gives the reference encoding for lists of every shape up to the
@@ -170,36 +175,27 @@ func oversized() []string {
 	return parts
 }
 
-// A list that is refused costs the error and nothing that grows with the
-// list, and a list that is accepted one buffer of the size of its ID.
-func TestBoundToAllocations(t *testing.T) {
-	purpose := reseal.Scope{ID: "account.email.v1", KeyName: "pii"}
-	for name, parts := range map[string][]string{
+// refusedLists are lists of parts that BoundTo refuses, most of them far
+// larger than an ID may be.
+func refusedLists() map[string][]string {
+	return map[string][]string{
 		"too long":       oversized(),
 		"all empty":      make([]string, 4096),
 		"invalid UTF-8":  {strings.Repeat("a", 60000), "\xff"},
 		"one huge part":  {strings.Repeat("a", 1<<20)},
 		"too long late":  append(make([]string, 30000), "a"),
 		"too long early": append([]string{strings.Repeat("a", 70000)}, oversized()...),
-	} {
-		small := testing.AllocsPerRun(20, func() { _, _ = purpose.BoundTo("\xff") })
-		got := testing.AllocsPerRun(20, func() {
-			if _, err := purpose.BoundTo(parts...); err == nil {
-				t.Fatalf("%s: accepted", name)
-			}
-		})
-		// The error of a short list that is refused costs as much.
-		if got > small {
-			t.Errorf("%s: %v allocations, a short list that is refused takes %v", name, got, small)
-		}
 	}
-	parts := []string{strings.Repeat("a", 20000), "", strings.Repeat("b", 20000)}
-	if got := testing.AllocsPerRun(20, func() {
-		if _, err := purpose.BoundTo(parts...); err != nil {
-			t.Fatal(err)
+}
+
+// BoundTo refuses each of the lists with ErrInvalidScope and no Scope.
+func TestBoundToRefusesLargeLists(t *testing.T) {
+	purpose := reseal.Scope{ID: "account.email.v1", KeyName: "pii"}
+	for name, parts := range refusedLists() {
+		scope, err := purpose.BoundTo(parts...)
+		if !errors.Is(err, reseal.ErrInvalidScope) || scope != (reseal.Scope{}) {
+			t.Errorf("%s: got %.40q, %v", name, scope.ID, err)
 		}
-	}); got != 1 {
-		t.Errorf("an accepted list takes %v allocations, want 1", got)
 	}
 }
 
