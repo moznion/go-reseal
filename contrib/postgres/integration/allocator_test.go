@@ -251,23 +251,42 @@ func TestDeclaredLimitMustMatchTheRecord(t *testing.T) {
 	if n, err := a.Allocate(ctx, "k", 100, 10); err != nil || n != 10 {
 		t.Fatalf("got %d, %v", n, err)
 	}
-	// Also after slots were granted, and after the administrator changed
-	// the recorded limit: the old declaration no longer matches.
+	// Also after slots were granted. The recorded limit cannot be changed
+	// to match another declaration.
 	if n, err := a.Allocate(ctx, "k", 4, 10); !errors.Is(err, postgres.ErrNotGranted) || n != 0 {
 		t.Fatalf("got %d, %v", n, err)
 	}
-	if _, err := db.Exec("UPDATE encryption_key_usage SET max_encryptions = 50 WHERE key_id = 'k'"); err != nil {
-		t.Fatal(err)
+	refused(t, db, "lower the limit", "UPDATE encryption_key_usage SET max_encryptions = 50 WHERE key_id = 'k'")
+	refused(t, db, "raise the limit", "UPDATE encryption_key_usage SET max_encryptions = 101 WHERE key_id = 'k'")
+	if n, err := a.Allocate(ctx, "k", 100, 100); err != nil || n != 90 {
+		t.Fatalf("got %d, %v, want the 90 that are left", n, err)
 	}
-	if n, err := a.Allocate(ctx, "k", 100, 10); !errors.Is(err, postgres.ErrNotGranted) || n != 0 {
-		t.Fatalf("got %d, %v", n, err)
+	if allocated(t, db, "k") != 100 {
+		t.Fatalf("allocated %d, want 100", allocated(t, db, "k"))
 	}
-	if n, err := a.Allocate(ctx, "k", 50, 100); err != nil || n != 40 {
-		t.Fatalf("got %d, %v, want the 40 that are left", n, err)
+}
+
+// The limit of a usage record is the one the key was created with.
+func TestLimitOfARecordCannotChange(t *testing.T) {
+	db := openDB(t)
+	addKey(t, db, "k", 10)
+	for name, stmt := range map[string]string{
+		"raise":           "UPDATE encryption_key_usage SET max_encryptions = 11 WHERE key_id = 'k'",
+		"raise to 2^32":   "UPDATE encryption_key_usage SET max_encryptions = 4294967296 WHERE key_id = 'k'",
+		"lower":           "UPDATE encryption_key_usage SET max_encryptions = 9 WHERE key_id = 'k'",
+		"raise all":       "UPDATE encryption_key_usage SET max_encryptions = max_encryptions + 1",
+		"with allocated":  "UPDATE encryption_key_usage SET max_encryptions = 20, allocated = 5 WHERE key_id = 'k'",
+		"upsert":          "INSERT INTO encryption_key_usage (key_id, max_encryptions) VALUES ('k', 20) ON CONFLICT (key_id) DO UPDATE SET max_encryptions = 20",
+		"insert a second": "INSERT INTO encryption_key_usage (key_id, max_encryptions) VALUES ('k', 20)",
+	} {
+		refused(t, db, name, stmt)
 	}
-	if allocated(t, db, "k") != 50 {
-		t.Fatalf("allocated %d, want 50", allocated(t, db, "k"))
+	var limit int64
+	if err := db.QueryRow("SELECT max_encryptions FROM encryption_key_usage WHERE key_id = 'k'").Scan(&limit); err != nil || limit != 10 {
+		t.Fatalf("limit %d, %v, want 10", limit, err)
 	}
+	// The same value is no change.
+	exec(t, db, "UPDATE encryption_key_usage SET max_encryptions = 10, enabled = false WHERE key_id = 'k'")
 }
 
 // While another transaction holds the row, a request waits. When its context

@@ -114,9 +114,9 @@
 // component trusted with the usage record.
 //
 // The triggers of [Schema] refuse the statements that would hand out slots
-// a second time by mistake: lowering allocated, changing the key ID of a
-// row, deleting a row, and inserting a row for a key that has one, also
-// with OR REPLACE. They guard against mistakes, not against a process that
+// a second time by mistake: lowering allocated, changing the key ID or the
+// limit of a row, deleting a row, and inserting a row for a key that has
+// one, also with OR REPLACE. They guard against mistakes, not against a process that
 // may change the schema of the file.
 //
 // # Errors
