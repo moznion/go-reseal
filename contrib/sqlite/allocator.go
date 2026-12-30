@@ -324,6 +324,51 @@ func (a *Allocator) checkConn(ctx context.Context, conn *sql.Conn) error {
 	return nil
 }
 
+// durable makes the connection write its commits through to disk, and
+// fails when it cannot or when the file has no journal on disk. The caller
+// runs it before its transaction: the settings belong to the connection
+// and cannot change inside one.
+func durable(ctx context.Context, conn *sql.Conn) error {
+	// A commit must be on disk before what it records is used. EXTRA also
+	// syncs the directory after a journal was deleted: with FULL, a loss of
+	// power can bring the journal back and undo the commit. The setting
+	// belongs to the connection and cannot change inside a transaction.
+	if _, err := conn.ExecContext(ctx, "PRAGMA synchronous = EXTRA"); err != nil {
+		return fmt.Errorf("reseal/sqlite: set synchronous: %w", err)
+	}
+	var synchronous int
+	if err := conn.QueryRowContext(ctx, "PRAGMA synchronous").Scan(&synchronous); err != nil {
+		return fmt.Errorf("reseal/sqlite: read synchronous: %w", err)
+	}
+	if synchronous != synchronousExtra {
+		return errors.New("reseal/sqlite: the connection does not write commits through to disk: synchronous must be EXTRA")
+	}
+	// On macOS fsync leaves the data in the drive's cache; F_FULLFSYNC,
+	// which this setting selects, does not. Elsewhere it has no effect.
+	if _, err := conn.ExecContext(ctx, "PRAGMA fullfsync = ON"); err != nil {
+		return fmt.Errorf("reseal/sqlite: set fullfsync: %w", err)
+	}
+	var fullfsync int
+	if err := conn.QueryRowContext(ctx, "PRAGMA fullfsync").Scan(&fullfsync); err != nil {
+		return fmt.Errorf("reseal/sqlite: read fullfsync: %w", err)
+	}
+	if fullfsync != 1 {
+		return errors.New("reseal/sqlite: the connection does not write commits through to disk: fullfsync must be on")
+	}
+	// Without a journal on disk a commit is not atomic, and a crash in
+	// the middle of one can leave the record corrupt.
+	var journal string
+	if err := conn.QueryRowContext(ctx, "PRAGMA main.journal_mode").Scan(&journal); err != nil {
+		return fmt.Errorf("reseal/sqlite: read journal_mode: %w", err)
+	}
+	switch strings.ToLower(journal) {
+	case "delete", "truncate", "persist", "wal":
+	default:
+		return errors.New("reseal/sqlite: the connection keeps no journal on disk: journal_mode must be DELETE, TRUNCATE, PERSIST or WAL")
+	}
+	return nil
+}
+
 // Allocate records up to size more slots for keyID and returns the number
 // recorded, which is at least 1 and at most size. It grants only when
 // maxEncryptions, the limit the caller's ledger declares, equals the limit
@@ -361,42 +406,8 @@ func (a *Allocator) Allocate(ctx context.Context, keyID string, maxEncryptions, 
 	if err := a.checkConn(ctx, conn); err != nil {
 		return 0, err
 	}
-	// A commit must be on disk before its slots are used. EXTRA also
-	// syncs the directory after a journal was deleted: with FULL, a loss of
-	// power can bring the journal back and undo the commit. The setting
-	// belongs to the connection and cannot change inside a transaction.
-	if _, err := conn.ExecContext(ctx, "PRAGMA synchronous = EXTRA"); err != nil {
-		return 0, fmt.Errorf("reseal/sqlite: set synchronous: %w", err)
-	}
-	var synchronous int
-	if err := conn.QueryRowContext(ctx, "PRAGMA synchronous").Scan(&synchronous); err != nil {
-		return 0, fmt.Errorf("reseal/sqlite: read synchronous: %w", err)
-	}
-	if synchronous != synchronousExtra {
-		return 0, errors.New("reseal/sqlite: the connection does not write commits through to disk: synchronous must be EXTRA")
-	}
-	// On macOS fsync leaves the data in the drive's cache; F_FULLFSYNC,
-	// which this setting selects, does not. Elsewhere it has no effect.
-	if _, err := conn.ExecContext(ctx, "PRAGMA fullfsync = ON"); err != nil {
-		return 0, fmt.Errorf("reseal/sqlite: set fullfsync: %w", err)
-	}
-	var fullfsync int
-	if err := conn.QueryRowContext(ctx, "PRAGMA fullfsync").Scan(&fullfsync); err != nil {
-		return 0, fmt.Errorf("reseal/sqlite: read fullfsync: %w", err)
-	}
-	if fullfsync != 1 {
-		return 0, errors.New("reseal/sqlite: the connection does not write commits through to disk: fullfsync must be on")
-	}
-	// Without a journal on disk a commit is not atomic, and a crash in
-	// the middle of one can leave the record corrupt.
-	var journal string
-	if err := conn.QueryRowContext(ctx, "PRAGMA main.journal_mode").Scan(&journal); err != nil {
-		return 0, fmt.Errorf("reseal/sqlite: read journal_mode: %w", err)
-	}
-	switch strings.ToLower(journal) {
-	case "delete", "truncate", "persist", "wal":
-	default:
-		return 0, errors.New("reseal/sqlite: the connection keeps no journal on disk: journal_mode must be DELETE, TRUNCATE, PERSIST or WAL")
+	if err := durable(ctx, conn); err != nil {
+		return 0, err
 	}
 
 	// The transaction is the connection's, so BEGIN, the statements and
