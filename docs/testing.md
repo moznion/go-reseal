@@ -164,3 +164,20 @@ in CI. It has not run against AWS itself. To run it:
 `docker run --rm -p 127.0.0.1:4566:4566 floci/floci`, then
 `RESEAL_TEST_KMS_ENDPOINT=http://127.0.0.1:4566 go test ./...` in
 `contrib/awskms`.
+
+## Benchmarks
+
+`BenchmarkEncrypt` and `BenchmarkDecrypt` measure a `Cipher` with values of
+32 bytes to 1 MiB; `BenchmarkEncryptParallel` and `BenchmarkDecryptParallel`
+measure 32-byte values from several goroutines. The key provider answers from
+memory, so the results contain the work the Engine repeats for every call but
+not the time a real provider takes. CI does not run them.
+
+```sh
+go test -run '^$' -bench 'Encrypt|Decrypt' -count 10 .
+go test -run '^$' -bench Parallel -cpu 1,4,8 .
+```
+
+Measure on the platform the service runs on: `Encrypt` reads a random nonce
+from the operating system for every value, and its cost, above all in
+parallel, differs between systems.
