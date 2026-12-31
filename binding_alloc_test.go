@@ -3,6 +3,7 @@
 package reseal_test
 
 import (
+	"math"
 	"runtime"
 	"strings"
 	"testing"
@@ -14,19 +15,28 @@ import (
 // for the formatting of an error, from one run to the next. The numbers
 // below hold without it; CI runs this test in a step of its own.
 
-// memoryPerCall runs f some times and returns the allocations and the
-// bytes one call took.
+// memoryPerCall returns the allocations and the bytes one call of f takes.
+//
+// The runtime counts what the whole process allocates, and the garbage
+// collector and other goroutines allocate as well. That can only add to what
+// f takes, so f is measured in several rounds and the lowest numbers count.
+// What f itself allocates in every call is in every round.
 func memoryPerCall(f func()) (allocations, bytes float64) {
-	const runs = 200
+	const rounds, runs = 20, 10
 	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
 	f() // what the first call sets up does not count
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	for range runs {
-		f()
+	allocations, bytes = math.Inf(1), math.Inf(1)
+	for range rounds {
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		for range runs {
+			f()
+		}
+		runtime.ReadMemStats(&after)
+		allocations = min(allocations, float64(after.Mallocs-before.Mallocs)/runs)
+		bytes = min(bytes, float64(after.TotalAlloc-before.TotalAlloc)/runs)
 	}
-	runtime.ReadMemStats(&after)
-	return float64(after.Mallocs-before.Mallocs) / runs, float64(after.TotalAlloc-before.TotalAlloc) / runs
+	return allocations, bytes
 }
 
 // A list that is refused costs its error and nothing that grows with the
