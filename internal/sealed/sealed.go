@@ -1,8 +1,7 @@
 // Package sealed implements the stored format v1, XAES-256-GCM with a random
 // 192-bit nonce: the header, the additional authenticated data, sealing and
-// opening. It decides nothing about which key to use, when
-// writing is allowed or how often a key may be used; that is the business of
-// the packages that call it.
+// opening. It decides nothing about which key to use or when writing is
+// allowed; that is the business of the packages that call it.
 //
 // The format is specified in FORMAT.md. Keep both in step.
 package sealed
