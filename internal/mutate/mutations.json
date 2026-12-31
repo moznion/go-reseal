@@ -597,5 +597,54 @@
     "file": "managed/rotation.go",
     "old": "\tactivatedAt, now = activatedAt.Round(0), now.Round(0)\n",
     "new": "\t_ = now.Round(0)\n"
+  },
+  {
+    "name": "wasm: the request with the key is not overwritten",
+    "module": ".",
+    "file": "internal/wasmabi/wasmabi.go",
+    "old": "\tclear(m.request)\n",
+    "new": ""
+  },
+  {
+    "name": "wasm: an unbound value takes the identifiers of a record",
+    "module": ".",
+    "file": "internal/wasmabi/wasmabi.go",
+    "old": "\tif len(in.record) > 0 {",
+    "new": "\tif false {"
+  },
+  {
+    "name": "wasm: a value without a record is sealed unbound",
+    "module": ".",
+    "file": "internal/wasmabi/wasmabi.go",
+    "old": "\tif binding == Bound {",
+    "new": "\tif binding == Bound && len(in.record) > 0 {"
+  },
+  {
+    "name": "wasm: generation 0 is sealed",
+    "module": ".",
+    "file": "internal/wasmabi/wasmabi.go",
+    "old": "\tif generation == 0 {",
+    "new": "\tif false {"
+  },
+  {
+    "name": "wasm: a key of another length is accepted",
+    "module": ".",
+    "file": "internal/wasmabi/wasmabi.go",
+    "old": "\tif len(in.key) != sealed.KeySize {",
+    "new": "\tif len(in.key) < sealed.KeySize {"
+  },
+  {
+    "name": "wasm: the all-zero key seals",
+    "module": ".",
+    "file": "internal/wasmabi/wasmabi.go",
+    "old": "sealed.NewSealingAEAD(",
+    "new": "sealed.NewAEAD("
+  },
+  {
+    "name": "wasm: an operation runs without a request",
+    "module": ".",
+    "file": "internal/wasmabi/wasmabi.go",
+    "old": "\tif m.request != nil {",
+    "new": "\tif true {"
   }
 ]

@@ -43,6 +43,7 @@ or retain their inputs, and return no partial result on failure.
 | [docs/managed.md](docs/managed.md) | Key sets that are switched and revoked while processes run, a store on a database of your own, the rotation policy |
 | [docs/postgresql.md](docs/postgresql.md) | Stores for key sets and wrapped keys on PostgreSQL |
 | [docs/aws-kms.md](docs/aws-kms.md) | Real keys wrapped by AWS KMS |
+| [docs/wasm.md](docs/wasm.md) | The WebAssembly module, which reads and writes the values from other languages |
 | [docs/testing.md](docs/testing.md) | How the repository is tested |
 | [FORMAT.md](FORMAT.md) | The stored format, byte by byte |
 | [go-encryption-library-design.md](go-encryption-library-design.md) | The design and its reasons |

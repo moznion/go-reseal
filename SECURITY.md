@@ -54,6 +54,10 @@ actions of the workflows, which are pinned to commits.
 The standard library provides the cryptography of reseal. Build with a Go
 release that receives security fixes, at its latest patch release.
 
+The WebAssembly module of a release holds the standard library of the Go
+release that built it. A later fix in Go reaches it only with a new release
+of reseal, and a host program only when it replaces the file.
+
 ## Releases
 
 A release is published by the `Release` workflow from a tag on `main`:
@@ -63,9 +67,12 @@ A release is published by the `Release` workflow from a tag on `main`:
 - the source of the module (`.tar.gz`),
 - its SBOM in CycloneDX format (`.cdx.json`), which lists the modules it
   depends on and the standard library,
-- the SHA-256 sums of both (`.sha256`).
+- for the root module, the WebAssembly module (`.wasm`) of
+  [docs/wasm.md](docs/wasm.md), and the licenses of the code in it
+  (`.wasm.licenses.txt`),
+- the SHA-256 sums of these files (`.sha256`).
 
-The source and the SBOM carry an attestation: a statement, signed through
+Each file but the sums carries an attestation: a statement, signed through
 Sigstore with the identity of the workflow, of the commit and the workflow
 run that produced them (SLSA provenance). A second attestation binds the
 SBOM to the source archive. Verify a downloaded file with the GitHub CLI:
