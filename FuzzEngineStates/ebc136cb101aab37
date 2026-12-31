@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("c!c1c1cxc8cac7c1c2c1cZc\"c.c1c1c1c1c.'0'0c1c&c1ccc!c1c8c1cxcCc1c19\"")

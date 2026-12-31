@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("(x0.8A x(Cx98a8!0CX9188988011208092701XZ1z8280")

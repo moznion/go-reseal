@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("200\xff10c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1")

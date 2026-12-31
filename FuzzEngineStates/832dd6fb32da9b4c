@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("C0\xdb2\xdbZ\xdb\xdb'0\xdbA\xdb%\xdb0\xdbX'0c0\xdb2\xdbZ")

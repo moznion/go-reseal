@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("\x01\x00\x00\x00\x02<\xcf%000007C000*_7&Y\x00@y7zzl00.\xc4\xdd2v0<0000000")

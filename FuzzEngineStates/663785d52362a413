@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("czc%\x00\x00\xffy0c0.000!*c)c$")

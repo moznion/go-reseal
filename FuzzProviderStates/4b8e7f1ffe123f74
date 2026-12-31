@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("0,0X09\x1bZ 21az8(28$!aXA c0y07\"\"8axY 0 ((28( 8'1a0108B02X18Z88X70BB2A00z80\"(0a $ Y879a\x00BA1x!0XA1X987X)(0 B0.c08c0 0B0111x0A1(c87X&")
