@@ -59,7 +59,9 @@ jobs:
           GOEXPERIMENT: boringcrypto
           CGO_ENABLED: "1"
         run: |
-          go test -count=1 ./...
+          # The test of allocations does not depend on the AES in use, and the
+          # job "test" runs it.
+          go test -count=1 -skip '^TestBoundToAllocations$' ./...
           go test -count=1 -run '^TestBoringCryptoIsUsed$' -v . | tee "$RUNNER_TEMP/boring.out"
           grep -q '^--- PASS: TestBoringCryptoIsUsed' "$RUNNER_TEMP/boring.out"
       # Instances of one service can be built differently, so each build

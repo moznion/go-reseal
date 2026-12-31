@@ -85,7 +85,7 @@ For example, the header of generation 1 is 0100000001 in hex. The whole value is
 
 #### Byte specification of v1
 
-The Core targets Go 1.25 or later and manages encryption and decryption in one place. It implements XAES-256-GCM as C2SP specifies it, on top of the standard library: AES-CMAC in counter mode derives a key for the value from the 32-byte real key and the first 12 bytes of the nonce, and AES-256-GCM seals the value under that key and the last 12 bytes. The implementation passes the test vectors of C2SP. An unknown format, generation 0 and an invalid length are refused. The standard library generates the last 12 bytes of the nonce itself (NewGCMWithRandomNonce), so the library also works with GODEBUG=fips140=only, where AES-GCM with a nonce of the caller is refused. A build with GOEXPERIMENT=boringcrypto has no such function for its AES; there the library generates these 12 bytes itself and writes the same format. This is not a claim of FIPS 140-3 compliance: the AES-CMAC key derivation is code of the library, outside the Go Cryptographic Module.
+The Core targets Go 1.25 or later and manages encryption and decryption in one place. It implements XAES-256-GCM as C2SP specifies it, on top of the standard library: AES-CMAC in counter mode derives a key for the value from the 32-byte real key and the first 12 bytes of the nonce, and AES-256-GCM seals the value under that key and the last 12 bytes. The implementation passes the test vectors of C2SP. An unknown format, generation 0 and an invalid length are refused. The library also works with GODEBUG=fips140=only and in a build with GOEXPERIMENT=boringcrypto, and the stored format is the same everywhere. This is not a claim of FIPS 140-3 compliance: the AES-CMAC key derivation is code of the library, outside the Go Cryptographic Module.
 
 The AAD is the concatenation, in this order, of the fixed ASCII string reseal/v1, the length of Scope.ID in UTF-8 bytes (uint16 BE), Scope.ID, the length of the key set name in the same form, the key set name, and the 5-byte header that is stored. The ID and the name are each 1 to 65535 bytes long, are compared as exact UTF-8, have no terminating NUL and are not normalized implicitly. An ID or a name with invalid UTF-8 is refused. The real key ID is not included in the AAD. Everything except the header is built from trusted configuration. A change of only the name of the storage location can keep the same ID, but a change of the ID or the key set name requires reading with the old configuration and re-encrypting with the new one.
 
@@ -466,7 +466,7 @@ Acceptance criteria for key synchronization and the lease
 ## 9. References
 
 - [C2SP XAES-256-GCM](https://c2sp.org/XAES-256-GCM): the scheme, its key derivation and its test vectors
-- [Go crypto/cipher](https://pkg.go.dev/crypto/cipher#NewGCM): AEAD
+- [Go crypto/cipher](https://pkg.go.dev/crypto/cipher): AEAD
 - [AWS KMS GenerateDataKey](https://docs.aws.amazon.com/kms/latest/APIReference/API_GenerateDataKey.html) / [Encryption context](https://docs.aws.amazon.com/kms/latest/developerguide/encrypt_context.html): DEKs and the non-secret authenticated context
 
 - [OWASP Cryptographic Storage Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Cryptographic_Storage_Cheat_Sheet.html): key rotation and the handling of old data
