@@ -15,7 +15,7 @@ var (
 	ErrInvalidConfig = errors.New("reseal: invalid configuration")
 	// ErrInvalidScope reports a Scope whose ID or KeyName is malformed or
 	// whose KeyName is not in the ledger, and a record whose identifiers
-	// are missing, all empty, malformed or not as many as the Cipher takes.
+	// are all empty, malformed or not exactly those the Cipher takes.
 	ErrInvalidScope = errors.New("reseal: invalid scope")
 	// ErrInvalidFormat reports a ciphertext with an unknown format version
 	// or the reserved generation 0.

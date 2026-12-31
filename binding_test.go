@@ -94,7 +94,7 @@ func TestBoundValueDoesNotMoveToAnotherRecord(t *testing.T) {
 	// A Cipher that takes the parts does the same.
 	c, err := e.For(purpose, "tenant", "user")
 	noErr(t, err)
-	if pt, err := c.Decrypt(ctx, stored, "tenant-1", "alice"); err != nil || string(pt) != "alice@example.com" {
+	if pt, err := c.Decrypt(ctx, stored, reseal.ID("tenant", "tenant-1"), reseal.ID("user", "alice")); err != nil || string(pt) != "alice@example.com" {
 		t.Fatalf("%q, %v", pt, err)
 	}
 }

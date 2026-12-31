@@ -42,11 +42,11 @@ func Example() {
 	if err != nil {
 		panic(err)
 	}
-	ciphertext, err := email.Encrypt(ctx, []byte("alice@example.com"), "tenant-7", "user-42")
+	ciphertext, err := email.Encrypt(ctx, []byte("alice@example.com"), reseal.ID("tenant", "tenant-7"), reseal.ID("user", "user-42"))
 	if err != nil {
 		panic(err)
 	}
-	plaintext, err := email.Decrypt(ctx, ciphertext, "tenant-7", "user-42")
+	plaintext, err := email.Decrypt(ctx, ciphertext, reseal.ID("tenant", "tenant-7"), reseal.ID("user", "user-42"))
 	if err != nil {
 		panic(err)
 	}
@@ -58,13 +58,13 @@ func Example() {
 	if err != nil {
 		panic(err)
 	}
-	_, err = phone.Decrypt(ctx, ciphertext, "tenant-7", "user-42")
+	_, err = phone.Decrypt(ctx, ciphertext, reseal.ID("tenant", "tenant-7"), reseal.ID("user", "user-42"))
 	fmt.Println(errors.Is(err, reseal.ErrAuthenticationFailed))
-	_, err = email.Decrypt(ctx, ciphertext, "tenant-7", "user-43")
+	_, err = email.Decrypt(ctx, ciphertext, reseal.ID("tenant", "tenant-7"), reseal.ID("user", "user-43"))
 	fmt.Println(errors.Is(err, reseal.ErrAuthenticationFailed))
 
 	// A call that leaves out a part of the record is refused.
-	_, err = email.Encrypt(ctx, []byte("alice@example.com"), "user-42")
+	_, err = email.Encrypt(ctx, []byte("alice@example.com"), reseal.ID("user", "user-42"))
 	fmt.Println(errors.Is(err, reseal.ErrInvalidScope))
 	// Output:
 	// alice@example.com
@@ -96,7 +96,7 @@ func Example_rotation() {
 	before := build(
 		reseal.KeyMetadata{KeyName: "pii", KeyID: "pii-key-001", Version: 1, Status: reseal.KeyCurrent, ExpiresAt: deadline},
 	)
-	stored, err := before.Encrypt(ctx, []byte("alice@example.com"), "user-42")
+	stored, err := before.Encrypt(ctx, []byte("alice@example.com"), reseal.ID("user", "user-42"))
 	if err != nil {
 		panic(err)
 	}
@@ -118,7 +118,7 @@ func Example_rotation() {
 		panic(err)
 	}
 	if need {
-		candidate, err := after.Reencrypt(ctx, stored, "user-42")
+		candidate, err := after.Reencrypt(ctx, stored, reseal.ID("user", "user-42"))
 		if err != nil {
 			panic(err) // stored is still intact
 		}
@@ -131,7 +131,7 @@ func Example_rotation() {
 	final := build(
 		reseal.KeyMetadata{KeyName: "pii", KeyID: "pii-key-002", Version: 2, Status: reseal.KeyCurrent, ExpiresAt: deadline},
 	)
-	plaintext, err := final.Decrypt(ctx, stored, "user-42")
+	plaintext, err := final.Decrypt(ctx, stored, reseal.ID("user", "user-42"))
 	if err != nil {
 		panic(err)
 	}
@@ -160,7 +160,7 @@ func Example_migrationFailure() {
 	if err != nil {
 		panic(err)
 	}
-	stored, err := writer.Encrypt(ctx, []byte("alice@example.com"), "user-42")
+	stored, err := writer.Encrypt(ctx, []byte("alice@example.com"), reseal.ID("user", "user-42"))
 	if err != nil {
 		panic(err)
 	}
@@ -184,7 +184,7 @@ func Example_migrationFailure() {
 
 	writes := 0
 	migrate := func(stored []byte) error {
-		candidate, err := migrator.Reencrypt(ctx, stored, "user-42")
+		candidate, err := migrator.Reencrypt(ctx, stored, reseal.ID("user", "user-42"))
 		if err != nil {
 			return err // candidate is nil: nothing to write
 		}
@@ -201,7 +201,7 @@ func Example_migrationFailure() {
 	err = migrate(damaged)
 	fmt.Println("authentication failed:", errors.Is(err, reseal.ErrAuthenticationFailed))
 
-	plaintext, err := migrator.Decrypt(ctx, stored, "user-42")
+	plaintext, err := migrator.Decrypt(ctx, stored, reseal.ID("user", "user-42"))
 	if err != nil {
 		panic(err)
 	}
@@ -231,18 +231,18 @@ func Example_binding() {
 	if err != nil {
 		panic(err)
 	}
-	stored, err := email.Encrypt(ctx, []byte("alice@example.com"), "user-1")
+	stored, err := email.Encrypt(ctx, []byte("alice@example.com"), reseal.ID("user", "user-1"))
 	if err != nil {
 		panic(err)
 	}
-	plaintext, err := email.Decrypt(ctx, stored, "user-1")
+	plaintext, err := email.Decrypt(ctx, stored, reseal.ID("user", "user-1"))
 	if err != nil {
 		panic(err)
 	}
 	fmt.Printf("%s\n", plaintext)
-	_, err = email.Decrypt(ctx, stored, "user-2")
+	_, err = email.Decrypt(ctx, stored, reseal.ID("user", "user-2"))
 	fmt.Println("copied to another record:", errors.Is(err, reseal.ErrAuthenticationFailed))
-	_, err = email.Encrypt(ctx, []byte("alice@example.com"), "")
+	_, err = email.Encrypt(ctx, []byte("alice@example.com"), reseal.ID("user", ""))
 	fmt.Println("an identifier that was never set is refused:", errors.Is(err, reseal.ErrInvalidScope))
 
 	// A signing secret of the whole service belongs to no record.

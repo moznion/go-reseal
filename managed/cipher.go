@@ -35,14 +35,15 @@ func (e *Engine) For(purpose reseal.Scope, names ...string) (*Cipher, error) {
 // bind returns the Scope of the record with the given identifiers. After
 // Close it fails with ErrClosed, whatever the identifiers are; lookup checks
 // again, because Close can come in between.
-func (c *Cipher) bind(ids []string) (reseal.Scope, error) {
+func (c *Cipher) bind(ids []reseal.Identifier) (reseal.Scope, error) {
 	if c.engine.closed.Load() {
 		return reseal.Scope{}, ErrClosed
 	}
-	if err := c.names.Check(ids); err != nil {
+	values, err := c.names.Arrange(ids)
+	if err != nil {
 		return reseal.Scope{}, fmt.Errorf("%w: %v", reseal.ErrInvalidScope, err)
 	}
-	return c.purpose.BoundTo(ids...)
+	return c.purpose.BoundTo(values...)
 }
 
 // Encrypt seals plaintext for the record with the current generation of the
@@ -53,7 +54,7 @@ func (c *Cipher) bind(ids []string) (reseal.Scope, error) {
 // resolved.
 //
 // Errors: those of reseal.Cipher.Encrypt, ErrLeaseExpired and ErrClosed.
-func (c *Cipher) Encrypt(ctx context.Context, plaintext []byte, record ...string) ([]byte, error) {
+func (c *Cipher) Encrypt(ctx context.Context, plaintext []byte, record ...reseal.Identifier) ([]byte, error) {
 	scope, err := c.bind(record)
 	if err != nil {
 		return nil, err
@@ -66,7 +67,7 @@ func (c *Cipher) Encrypt(ctx context.Context, plaintext []byte, record ...string
 // the key, but not after the lease has run out.
 //
 // Errors: those of reseal.Cipher.Decrypt, ErrLeaseExpired and ErrClosed.
-func (c *Cipher) Decrypt(ctx context.Context, ciphertext []byte, record ...string) ([]byte, error) {
+func (c *Cipher) Decrypt(ctx context.Context, ciphertext []byte, record ...reseal.Identifier) ([]byte, error) {
 	scope, err := c.bind(record)
 	if err != nil {
 		return nil, err
@@ -88,7 +89,7 @@ func (c *Cipher) NeedsRotation(ctx context.Context, ciphertext []byte) (bool, er
 // again with the current generation, as reseal.Cipher.Reencrypt does.
 //
 // Errors: those of Decrypt and Encrypt.
-func (c *Cipher) Reencrypt(ctx context.Context, ciphertext []byte, record ...string) ([]byte, error) {
+func (c *Cipher) Reencrypt(ctx context.Context, ciphertext []byte, record ...reseal.Identifier) ([]byte, error) {
 	scope, err := c.bind(record)
 	if err != nil {
 		return nil, err

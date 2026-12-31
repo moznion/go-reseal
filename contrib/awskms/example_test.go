@@ -57,11 +57,11 @@ func Example() {
 	if err != nil {
 		panic(err)
 	}
-	ciphertext, err := email.Encrypt(ctx, []byte("alice@example.com"), "user-42")
+	ciphertext, err := email.Encrypt(ctx, []byte("alice@example.com"), reseal.ID("user", "user-42"))
 	if err != nil {
 		panic(err)
 	}
-	plaintext, err := email.Decrypt(ctx, ciphertext, "user-42")
+	plaintext, err := email.Decrypt(ctx, ciphertext, reseal.ID("user", "user-42"))
 	if err != nil {
 		panic(err)
 	}

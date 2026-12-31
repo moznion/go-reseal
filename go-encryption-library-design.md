@@ -25,6 +25,11 @@ type Scope struct {
     KeyName string
 }
 
+// An alias, so that another module can name the type without importing reseal.
+type Identifier = struct{ Name, Value string }
+
+func ID(name, value string) Identifier
+
 // Types for explanation that show the methods of *Engine and *Cipher. They are not added to the public types.
 type Engine interface {
     For(purpose Scope, names ...string) (*Cipher, error)
@@ -32,21 +37,21 @@ type Engine interface {
 }
 
 type Cipher interface {
-    Encrypt(ctx context.Context, plaintext []byte, record ...string) ([]byte, error)
-    Decrypt(ctx context.Context, ciphertext []byte, record ...string) ([]byte, error)
+    Encrypt(ctx context.Context, plaintext []byte, record ...Identifier) ([]byte, error)
+    Decrypt(ctx context.Context, ciphertext []byte, record ...Identifier) ([]byte, error)
     NeedsRotation(ctx context.Context, ciphertext []byte) (bool, error)
-    Reencrypt(ctx context.Context, ciphertext []byte, record ...string) ([]byte, error)
+    Reencrypt(ctx context.Context, ciphertext []byte, record ...Identifier) ([]byte, error)
 }
 ```
 
-NewStatic validates the ledger of §4, the presence of a key source and the permissions, and returns `(*Engine, error)`. It does not fetch key material; keys are resolved per operation. Engine.For fixes the purpose and the names of the identifiers that make up a record; it refuses an invalid ID, an unknown key set and missing, empty or repeated names, and returns `(*Cipher, error)`. Each call of the Cipher takes the identifiers, refuses another number of them, and binds the value to the record with the encoding of Scope.BoundTo. The names are not part of the stored value. NeedsRotation takes no record, because it does not authenticate. Engine.ForUnbound returns an UnboundCipher with the same operations without a record; it serves values that belong to no record, and a Cipher never falls back to it. When a key is temporarily unavailable, the operation that needs it fails.
+NewStatic validates the ledger of §4, the presence of a key source and the permissions, and returns `(*Engine, error)`. It does not fetch key material; keys are resolved per operation. Engine.For fixes the purpose and the names of the identifiers that make up a record; it refuses an invalid ID, an unknown key set and missing, empty or repeated names, and returns `(*Cipher, error)`. Each call of the Cipher takes the identifiers with their names, in any order, refuses missing, repeated and unknown names, and binds the value to the record with the encoding of Scope.BoundTo, in the order of the names given to Engine.For. The names are not part of the stored value. NeedsRotation takes no record, because it does not authenticate. Engine.ForUnbound returns an UnboundCipher with the same operations without a record; it serves values that belong to no record, and a Cipher never falls back to it. When a key is temporarily unavailable, the operation that needs it fails.
 
 ```go
 // e is an initialized *reseal.Engine. The example does not depend on the storage.
 func protect(ctx context.Context, e *reseal.Engine, userID string, data []byte) ([]byte, error) {
     c, err := e.For(reseal.Scope{ID: "account.email.v1", KeyName: "pii"}, "user")
     if err != nil { return nil, err }
-    return c.Encrypt(ctx, data, userID)
+    return c.Encrypt(ctx, data, reseal.ID("user", userID))
 }
 ```
 
@@ -59,7 +64,7 @@ Errors are classified by the following sentinel errors, which the caller tests w
 | Sentinel error | Condition |
 |---|---|
 | ErrInvalidConfig | NewStatic refused the configuration |
-| ErrInvalidScope | The ID or the key set name is invalid, the key set is not in the ledger, or the identifiers of the record are missing, all empty, malformed or not as many as the Cipher takes |
+| ErrInvalidScope | The ID or the key set name is invalid, the key set is not in the ledger, or the identifiers of the record are all empty, malformed or not exactly those the Cipher takes |
 | ErrInvalidFormat | Unknown format, or generation 0 |
 | ErrInvalidLength | The plaintext exceeds the limit, or the length of the ciphertext is impossible for a stored value |
 | ErrKeyUnavailable | The key set has no current generation, the generation is not in the ledger, decryption is not permitted, the key could not be resolved, or AES-GCM is not available to the library (GODEBUG=fips140=only) |
@@ -169,14 +174,14 @@ The user's side declares the following small interface. Neither side imports the
 
 ```go
 type Cipher interface {
-    Encrypt(ctx context.Context, plaintext []byte, record ...string) ([]byte, error)
-    Decrypt(ctx context.Context, ciphertext []byte, record ...string) ([]byte, error)
+    Encrypt(ctx context.Context, plaintext []byte, record ...struct{ Name, Value string }) ([]byte, error)
+    Decrypt(ctx context.Context, ciphertext []byte, record ...struct{ Name, Value string }) ([]byte, error)
 }
 
 type BindCipher func(id, keyName string, record ...string) (Cipher, error)
 ```
 
-The generated code calls BindCipher at initialization with the declared pair of ID and key set name and the names of the columns that identify a record. For email, for example, it passes account.email.v1, pii and user. Each call passes the values of these columns. In the following function of the application, gen is the generated package and `reseal` is the package name of `moznion/go-reseal`. The application uses `import "github.com/moznion/go-reseal"`. The return type of the function is written as gen.Cipher so that the Go types match.
+The generated code calls BindCipher at initialization with the declared pair of ID and key set name and the names of the columns that identify a record. For email, for example, it passes account.email.v1, pii and user. Each call passes the name and the value of each of these columns. The type of an identifier is an unnamed struct, so that both sides refer to the same type without an import. In the following function of the application, gen is the generated package and `reseal` is the package name of `moznion/go-reseal`. The application uses `import "github.com/moznion/go-reseal"`. The return type of the function is written as gen.Cipher so that the Go types match.
 
 ```go
 // e receives only the pairs that were permitted at deployment.
