@@ -41,8 +41,9 @@ docker run --rm -v "$PWD":/src:ro -w /src -e GOEXPERIMENT=boringcrypto golang go
 
 ## Test vectors
 
-`testdata/v1_vectors.json` holds ciphertexts produced independently of this
-implementation (`testdata/gen_vectors.rb`). From the first release on they
+`testdata/v1_vectors.json` holds ciphertexts, of values with and without a
+record, produced independently of this implementation
+(`testdata/gen_vectors.rb`). From the first release on they
 are compatibility data: keep them, add new ones per release, and never
 generate them again. They never come from this code. All keys in this
 repository are test-only.

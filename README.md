@@ -261,6 +261,8 @@ authenticated, not stored: the reader supplies them again.
 - `NeedsRotation` takes no record: it reads the header only, and could not
   tell whether the value belongs to the record.
 - `Scope.BoundTo` returns the `Scope` a `Cipher` builds for a record.
+  [FORMAT.md](FORMAT.md#record-binding) defines its encoding, for a reader in
+  another language.
 
 An older stored value of the same record still decrypts. To detect a
 roll-back, add an identifier that the storage cannot set back, such as a

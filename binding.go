@@ -27,7 +27,7 @@ const boundPrefix = "reseal/bound/v1:"
 // again. The ID of the result holds the purpose and every part with its
 // length, so that no two different lists of parts give the same ID, and
 // begins with "reseal/bound/v1:"; do not begin the ID of a purpose that
-// way.
+// way. FORMAT.md in the repository defines the encoding byte by byte.
 //
 // A binding does not detect an older value of the same record that is put
 // back. To detect that, add a part that the storage cannot set back, such

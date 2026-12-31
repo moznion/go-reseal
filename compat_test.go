@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"os"
+	"strconv"
 	"testing"
 
 	"github.com/moznion/go-reseal"
@@ -67,13 +68,72 @@ func TestDecryptDesignDocumentVector(t *testing.T) {
 }
 
 type vector struct {
-	ID            string `json:"id"`
-	KeyName       string `json:"key_name"`
-	Generation    uint32 `json:"generation"`
-	KeyHex        string `json:"key_hex"`
-	PlaintextHex  string `json:"plaintext_hex"`
-	AADHex        string `json:"aad_hex"`
-	CiphertextHex string `json:"ciphertext_hex"`
+	// Purpose and Record are set when ID is the bound ID of a record.
+	Purpose       string   `json:"purpose"`
+	Record        []string `json:"record"`
+	ID            string   `json:"id"`
+	KeyName       string   `json:"key_name"`
+	Generation    uint32   `json:"generation"`
+	KeyHex        string   `json:"key_hex"`
+	PlaintextHex  string   `json:"plaintext_hex"`
+	AADHex        string   `json:"aad_hex"`
+	CiphertextHex string   `json:"ciphertext_hex"`
+}
+
+// recordVectors returns the vectors of values that are bound to a record.
+func recordVectors(t *testing.T) []vector {
+	t.Helper()
+	raw, err := os.ReadFile("testdata/v1_vectors.json")
+	noErr(t, err)
+	var all, bound []vector
+	noErr(t, json.Unmarshal(raw, &all))
+	for _, v := range all {
+		if v.Purpose != "" {
+			bound = append(bound, v)
+		}
+	}
+	if len(bound) < 5 {
+		t.Fatalf("got %d vectors with a record, want at least 5", len(bound))
+	}
+	return bound
+}
+
+// The Scope of a record is part of the stored format: BoundTo gives the
+// fixed ID, and a Cipher decrypts the fixed value for that record alone.
+func TestRecordBindingFixedVectors(t *testing.T) {
+	ctx := context.Background()
+	for _, v := range recordVectors(t) {
+		purpose := reseal.Scope{ID: v.Purpose, KeyName: v.KeyName}
+		scope, err := purpose.BoundTo(v.Record...)
+		noErr(t, err)
+		if want := (reseal.Scope{ID: v.ID, KeyName: v.KeyName}); scope != want {
+			t.Errorf("record %q: scope %q, want %q", v.Record, scope, want)
+		}
+		var key oneKey
+		copy(key[:], unhex(t, v.KeyHex))
+		e, err := reseal.NewStatic(reseal.StaticConfig{
+			Metadata: []reseal.KeyMetadata{ro(v.KeyName, "vector-key", v.Generation)},
+			Keys:     key,
+		})
+		noErr(t, err)
+		names := make([]string, len(v.Record))
+		ids := make([]reseal.Identifier, len(v.Record))
+		for i, value := range v.Record {
+			names[i] = strconv.Itoa(i + 1)
+			ids[i] = reseal.ID(names[i], value)
+		}
+		c, err := e.For(purpose, names...)
+		noErr(t, err)
+		ct := unhex(t, v.CiphertextHex)
+		pt, err := c.Decrypt(ctx, ct, ids...)
+		noErr(t, err)
+		if !bytes.Equal(pt, unhex(t, v.PlaintextHex)) {
+			t.Errorf("record %q: plaintext %x, want %s", v.Record, pt, v.PlaintextHex)
+		}
+		ids[0].Value += "x"
+		_, err = c.Decrypt(ctx, ct, ids...)
+		wantErr(t, err, reseal.ErrAuthenticationFailed)
+	}
 }
 
 type oneKey [32]byte
