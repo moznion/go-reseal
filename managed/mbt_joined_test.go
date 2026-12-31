@@ -29,7 +29,8 @@ import (
 // The traces are of the sizes managedLarge (one key set) and
 // managedTwoSetsLarge (two key sets that share the real keys). Real keys
 // with a period and a wall clock that is set back are properties of a key
-// provider and a host, and are not replayed here.
+// provider and a host, and are not replayed here. The encryption deadlines
+// of these sizes are never reached.
 
 const (
 	// LEASE of managedLarge and managedTwoSetsLarge.
