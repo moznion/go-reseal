@@ -22,18 +22,19 @@ below.
   cannot compare it with earlier deployments.
 - The same key material always has the same `KeyID`, also under another
   `KeyName`, and every real key is 32 bytes from a cryptographic random
-  source. An Engine refuses to seal with a key that it sealed with under
-  another `KeyID`, and with another key than a `KeyID` sealed with
-  before (`ErrKeyUnavailable`). It compares fingerprints that it keeps in
-  memory, so the check covers one Engine for as long as it lives, and no
-  other process and no earlier run.
+  source. Generate every key anew, and never copy one: a switch to a
+  generation with the same key replaces nothing, and a disclosed key has to
+  be found under every `KeyID` it has. The library does not check this.
+- A `KeyID` never comes with another key. An Engine refuses to seal with
+  another key than the `KeyID` sealed with before (`ErrKeyUnavailable`). It
+  compares fingerprints that it keeps in memory, so the check covers one
+  Engine for as long as it lives, and no other process and no earlier run.
 - Before a process begins to write, it decrypts a stored value of the
   current generation of each key set, once there is one. This finds a
   `KeyID` that comes with another key than in the process that wrote the
   value: `Decrypt` fails with `ErrAuthenticationFailed`. Otherwise the
   generation would hold values of two keys, and those of the wrong key are
-  lost with it. The same key under a new `KeyID` is not found this way:
-  generate every key anew, and never copy one.
+  lost with it.
 - `KeyProvider` returns the same key for the same ID and is safe for
   concurrent use. Nothing is encrypted under a key of 32
   zero bytes, which a provider returns when it reports no error for a key

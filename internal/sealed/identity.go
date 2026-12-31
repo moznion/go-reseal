@@ -7,27 +7,31 @@ import (
 	"sync"
 )
 
-// What a KeyRegistry reports, as errors of the class KeyUnavailable.
-const (
-	// keyReplaced: a real key ID came with another key than it did before.
-	keyReplaced = "the real key ID came with another key than before"
-	// keyShared: a key came under another real key ID than it did before.
-	keyShared = "the key is the key of another real key ID"
-)
+// keyReplaced is what a KeyRegistry reports, as an error of the class
+// KeyUnavailable.
+const keyReplaced = "the real key ID came with another key than before"
 
 // identityLabel separates the fingerprint from every other use of HMAC
 // with a real key.
 const identityLabel = "reseal/v1 real key identity"
 
 // KeyRegistry remembers which key each real key ID sealed with, for as long
-// as the process runs, so that an Engine notices a provider that hands the
-// same key out under two real key IDs, or two keys under one.
+// as its Engine lives, so that the Engine notices a provider that hands out
+// two keys under one ID, for example after a secret was overwritten.
+//
+// Without the check the Engine would seal with both keys under one
+// generation. The header names the generation only, so nothing would tell
+// the values of the two keys apart, and those of the wrong key are lost when
+// the provider returns to the right one.
+//
+// One key under two real key IDs is not refused: the nonces of XAES-256-GCM
+// need no count of the values under a key, and the key set and the
+// generation are authenticated with every value.
 //
 // It keeps a fingerprint, not the key: see fingerprint.
 type KeyRegistry struct {
 	mu     sync.RWMutex
-	prints map[string][sha256.Size]byte   // real key ID to fingerprint
-	owners map[[sha256.Size]byte]struct{} // the fingerprints in prints
+	prints map[string][sha256.Size]byte // real key ID to fingerprint
 }
 
 // Check records that keyID seals with key, or reports that this
@@ -44,22 +48,17 @@ func (r *KeyRegistry) Check(keyID string, key *[KeySize]byte) error {
 	return samePrint(known, print)
 }
 
-// record records a pair, unless another call recorded keyID meanwhile or
-// the key belongs to another real key ID.
+// record records a pair, unless another call recorded keyID meanwhile.
 func (r *KeyRegistry) record(keyID string, print [sha256.Size]byte) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if known, ok := r.prints[keyID]; ok {
 		return samePrint(known, print)
 	}
-	if _, ok := r.owners[print]; ok {
-		return errorf(KeyUnavailable, keyShared)
-	}
 	if r.prints == nil {
 		r.prints = make(map[string][sha256.Size]byte)
-		r.owners = make(map[[sha256.Size]byte]struct{})
 	}
-	r.prints[keyID], r.owners[print] = print, struct{}{}
+	r.prints[keyID] = print
 	return nil
 }
 

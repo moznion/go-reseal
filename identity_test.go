@@ -26,31 +26,23 @@ func (k *mapKeys) set(keyID string, key [32]byte) {
 	k.keys[keyID] = key
 }
 
-// An Engine does not seal with a key that it sealed with under another real
-// key ID.
+// An Engine seals with one key under two real key IDs, and the values of the
+// two key sets stay apart.
 func TestOneKeyUnderTwoRealKeyIDs(t *testing.T) {
 	ctx := context.Background()
-	keys := &mapKeys{keys: map[string][32]byte{"k1": fill(1), "k2": fill(1), "k3": fill(3)}}
-	e := mustEngine(t, newClock(), keys, rw("pii", "k1", 1), rw("logs", "k2", 1), rw("other", "k3", 1))
-	pii, logs, other := reseal.Scope{ID: "a", KeyName: "pii"}, reseal.Scope{ID: "a", KeyName: "logs"}, reseal.Scope{ID: "a", KeyName: "other"}
+	keys := &mapKeys{keys: map[string][32]byte{"k1": fill(1), "k2": fill(1)}}
+	e := mustEngine(t, newClock(), keys, rw("pii", "k1", 1), rw("logs", "k2", 1))
+	pii, logs := reseal.Scope{ID: "a", KeyName: "pii"}, reseal.Scope{ID: "a", KeyName: "logs"}
 
-	out, err := encryptOn(ctx, e, pii, []byte("v"))
-	noErr(t, err)
-	_, err = encryptOn(ctx, e, logs, []byte("v"))
-	wantErr(t, err, reseal.ErrKeyUnavailable)
-	// The others work.
-	_, err = encryptOn(ctx, e, other, []byte("v"))
-	noErr(t, err)
-	_, err = encryptOn(ctx, e, pii, []byte("v"))
-	noErr(t, err)
-	// Reading is not checked: a value of the first ID opens.
-	if pt, err := decryptOn(ctx, e, pii, out); err != nil || string(pt) != "v" {
-		t.Fatalf("%q, %v", pt, err)
+	for _, tt := range []struct{ scope, other reseal.Scope }{{pii, logs}, {logs, pii}} {
+		out, err := encryptOn(ctx, e, tt.scope, []byte("v"))
+		noErr(t, err)
+		if pt, err := decryptOn(ctx, e, tt.scope, out); err != nil || string(pt) != "v" {
+			t.Fatalf("%s: %q, %v", tt.scope.KeyName, pt, err)
+		}
+		_, err = decryptOn(ctx, e, tt.other, out)
+		wantErr(t, err, reseal.ErrAuthenticationFailed)
 	}
-	// With a key of its own the second ID seals.
-	keys.set("k2", fill(2))
-	_, err = encryptOn(ctx, e, logs, []byte("v"))
-	noErr(t, err)
 }
 
 // An Engine does not seal with another key than the one a real key ID

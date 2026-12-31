@@ -30,15 +30,17 @@ type Scope struct {
 // key behind a row or reuse a retired Version. The same key material must
 // always use the same KeyID, also under another KeyName.
 //
-// An Engine checks this for the keys it seals with, for as long as it
-// lives: Encrypt and Reencrypt fail with ErrKeyUnavailable when the
-// KeyProvider returns a key that sealed under another KeyID before, or
-// another key than the KeyID sealed with before. The check does not reach
-// other Engines, other processes or earlier runs, so the rule stays the
-// operator's to keep: decrypt a stored value of the current generation before
-// a process begins to write. Generate every real key as 32 bytes from a
-// cryptographic random source, which makes two equal keys an error of the
-// configuration and not a matter of chance.
+// An Engine checks that a KeyID keeps its key, for the keys it seals with
+// and for as long as it lives: Encrypt and Reencrypt fail with
+// ErrKeyUnavailable when the KeyProvider returns another key than the KeyID
+// sealed with before. Otherwise one generation would hold values of two
+// keys. The check does not reach other Engines, other processes or earlier
+// runs, so the rule stays the operator's to keep: decrypt a stored value of
+// the current generation before a process begins to write.
+//
+// An Engine does not check that a key has one KeyID only. Generate every
+// real key as 32 bytes from a cryptographic random source and never copy
+// one: a switch to a generation with the same key replaces nothing.
 type KeyMetadata struct {
 	// KeyName is the logical key set, 1 to 65535 bytes of valid UTF-8.
 	KeyName string
