@@ -17,7 +17,7 @@ Claude Code implements §2 to §4 and the initial tests of §8 first. §5 is a u
 
 ## 2. Public API and what it protects against
 
-The design addresses a leak of the stored data alone and the confusion of ciphertexts between different purposes, key sets and records. It gives no guarantee about lengths, generations, the swapping of values that were encrypted without a record within one Scope, a rollback to an old value, or a compromised application or key management system. An ID is independent of the name of the storage location, which prevents unintended sharing across purposes and environments.
+The design addresses a leak of the stored data alone and the confusion of ciphertexts between different purposes, key sets and records. It gives no guarantee about lengths, generations, the swapping of values that were encrypted without a record within one Scope, a rollback to an old value, or a compromised application or key management system. XAES-256-GCM is neither nonce misuse-resistant nor key-committing: the design relies on a random number generator that does not repeat its output, and on real keys that no untrusted party chose or knows. An ID is independent of the name of the storage location, which prevents unintended sharing across purposes and environments.
 
 ```go
 type Scope struct {
