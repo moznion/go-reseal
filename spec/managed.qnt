@@ -148,7 +148,7 @@ module managed {
     skew' = skew,
   }
 
-  action keepCounts = all {
+  action keepSeen = all {
     sealedSecond' = sealedSecond,
     sealedSecondSet' = sealedSecondSet,
   }
@@ -164,7 +164,7 @@ module managed {
     now < MAX_TIME,
     now' = now + 1,
     skew' = skew,
-    keepStore, keepEngine, keepWriter, keepCounts, keepFlags,
+    keepStore, keepEngine, keepWriter, keepSeen, keepFlags,
   }
 
   // The wall clock of a host is set back by one unit of time, once.
@@ -173,7 +173,7 @@ module managed {
     skew.get(p) == 0,
     skew' = skew.set(p, -1),
     now' = now,
-    keepStore, keepEngine, keepWriter, keepCounts, keepFlags,
+    keepStore, keepEngine, keepWriter, keepSeen, keepFlags,
   }
 
   // The administrator publishes a new Revision of a key set: it keeps or
@@ -188,7 +188,7 @@ module managed {
       storeRevision' = storeRevision.set(s, following),
       writable' = writable.put((s, following), allow),
       keyOf' = keyOf.put((s, following), key),
-      keepWorld, keepEngine, keepWriter, keepCounts, keepFlags,
+      keepWorld, keepEngine, keepWriter, keepSeen, keepFlags,
     }
   }
 
@@ -202,7 +202,7 @@ module managed {
     leaseUntil' = leaseUntil,
     leaseWall' = leaseWall,
     confirmedAt' = confirmedAt,
-    keepWorld, keepStore, keepWriter, keepCounts, keepFlags,
+    keepWorld, keepStore, keepWriter, keepSeen, keepFlags,
   }
 
   // The store is read: for every key set the current Revision, an older
@@ -225,7 +225,7 @@ module managed {
       // The reference for sealedLate is kept apart from leaseUntil: the
       // store may have changed at any time after the refresh began.
       confirmedAt' = confirmedAt.keys().mapBy(ps => if (ps._1 == p and accept(ps._2)) refreshStart.get(p) else confirmedAt.get(ps)),
-      keepWorld, keepStore, keepWriter, keepCounts, keepFlags,
+      keepWorld, keepStore, keepWriter, keepSeen, keepFlags,
     }
   }
 
@@ -239,7 +239,7 @@ module managed {
     leaseUntil' = leaseUntil,
     leaseWall' = leaseWall,
     confirmedAt' = confirmedAt,
-    keepWorld, keepStore, keepWriter, keepCounts, keepFlags,
+    keepWorld, keepStore, keepWriter, keepSeen, keepFlags,
   }
 
   // The lease of the applied state of a key set has not ended: on the
@@ -272,7 +272,7 @@ module managed {
       wset' = wset.set(p, s),
       checked' = checked.set(p, applied.get((p, s))),
       heldKey' = heldKey,
-      keepWorld, keepStore, keepEngine, keepCounts, keepFlags,
+      keepWorld, keepStore, keepEngine, keepSeen, keepFlags,
     }
   }
 
@@ -285,7 +285,7 @@ module managed {
       heldKey' = heldKey.set(p, key),
       wset' = wset,
       checked' = checked,
-      keepWorld, keepStore, keepEngine, keepCounts, keepFlags,
+      keepWorld, keepStore, keepEngine, keepSeen, keepFlags,
     }
   }
 
@@ -301,7 +301,7 @@ module managed {
       writer' = if (KEEP_KEY) writer else writer.set(p, "wantKey"),
       heldKey' = if (KEEP_KEY) heldKey else heldKey.set(p, 0),
       wset' = wset,
-      keepWorld, keepStore, keepEngine, keepCounts, keepFlags,
+      keepWorld, keepStore, keepEngine, keepSeen, keepFlags,
     }
   }
 
@@ -313,7 +313,7 @@ module managed {
     wset' = wset.set(p, 0),
     checked' = checked.set(p, 0),
     heldKey' = heldKey.set(p, 0),
-    keepWorld, keepStore, keepEngine, keepCounts, keepFlags,
+    keepWorld, keepStore, keepEngine, keepSeen, keepFlags,
   }
 
   // The writer seals one value with the real key it was given.
@@ -352,7 +352,7 @@ module managed {
     wset' = wset.set(p, 0),
     checked' = checked.set(p, 0),
     heldKey' = heldKey.set(p, 0),
-    keepWorld, keepStore, keepCounts, keepFlags,
+    keepWorld, keepStore, keepSeen, keepFlags,
   }
 
   action step = {

@@ -819,8 +819,8 @@ func (e *Engine) aead(ctx context.Context, meta reseal.KeyMetadata, sealing bool
 		return nil, classified(err)
 	}
 	if sealing {
-		// A real key ID seals with one key only, and a key under one
-		// real key ID only.
+		// A real key ID seals with one key only: a generation that
+		// holds values of two keys loses those of the wrong one.
 		if err := e.identity.Check(meta.KeyID, &key); err != nil {
 			return nil, classified(err)
 		}

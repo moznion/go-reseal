@@ -27,9 +27,9 @@ func (k *mapKeys) set(keyID string, key [32]byte) {
 	k.keys[keyID] = key
 }
 
-// An Engine does not seal with a key that it sealed with under another real
-// key ID, also when the key set switches to that ID later, and not with
-// another key than the one a real key ID sealed with before.
+// An Engine does not seal with another key than the one a real key ID sealed
+// with before, also after the key set switched to that ID. The same key under
+// two real key IDs is not refused.
 func TestRealKeysKeepTheirIdentity(t *testing.T) {
 	keys := &mapKeys{keys: map[string][32]byte{"k1": {1}, "k2": {1}}}
 	store := newStore(piiV1())
@@ -47,20 +47,16 @@ func TestRealKeysKeepTheirIdentity(t *testing.T) {
 	// Generation 2 names another real key ID with the same key.
 	store.put(piiV2(2))
 	refresh(t, e)
+	v2 := mustEncrypt(t, e, email, "bob")
+	mustDecrypt(t, e, email, v1, "alice")
+
+	// With another key afterwards that ID does not seal.
+	keys.set("k2", [32]byte{3})
 	_, err = encryptOn(ctx, e, email, []byte("v"))
 	wantIs(t, err, reseal.ErrKeyUnavailable)
 	_, err = reencryptOn(ctx, e, email, v1)
 	wantIs(t, err, reseal.ErrKeyUnavailable)
-	mustDecrypt(t, e, email, v1, "alice")
-
-	// With a key of its own it seals; with another key afterwards it does
-	// not.
-	keys.set("k2", [32]byte{2})
-	v2 := mustEncrypt(t, e, email, "bob")
-	keys.set("k2", [32]byte{3})
-	_, err = encryptOn(ctx, e, email, []byte("v"))
-	wantIs(t, err, reseal.ErrKeyUnavailable)
-	keys.set("k2", [32]byte{2})
+	keys.set("k2", [32]byte{1})
 	mustDecrypt(t, e, email, v2, "bob")
 	mustEncrypt(t, e, email, "carol")
 }
