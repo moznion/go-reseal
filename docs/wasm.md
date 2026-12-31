@@ -27,7 +27,10 @@ It is the Go implementation of this repository, compiled for WASI preview 1.
 It is no second implementation: a mistake in the Go code is in the module
 too.
 
-To build it:
+Each release of the root module has the file `go-reseal-<version>.wasm`; see
+[SECURITY.md](../SECURITY.md#releases) for how to verify it. Pass
+`go-reseal-<version>.wasm.licenses.txt` on together with the module: it has
+the licenses of `reseal` and of the Go code in the module. To build it:
 
 ```sh
 wasm/build.sh reseal.wasm

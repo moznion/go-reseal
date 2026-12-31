@@ -2,7 +2,8 @@ name: Release
 
 # A tag publishes one module: v1.2.3 the root module, contrib/awskms/v1.2.3
 # the module in contrib/awskms. The release holds the source of the module,
-# its SBOM and their SHA-256 sums. The source and the SBOM are attested:
+# its SBOM and their SHA-256 sums, and that of the root module also the
+# WebAssembly module and its licenses. All but the sums are attested:
 # a statement signed through Sigstore with the identity of this workflow
 # says which commit and which run produced them (SLSA provenance).
 #
@@ -66,7 +67,7 @@ jobs:
         working-directory: ${{ steps.tag.outputs.dir }}
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 
-      - name: Build the source archive and the SBOM
+      - name: Build the source archive, the SBOM and the WebAssembly module
         id: assets
         env:
           DIR: ${{ steps.tag.outputs.dir }}
@@ -75,12 +76,27 @@ jobs:
           base=$(.github/scripts/release-assets.sh "$DIR" "$VERSION" dist | tail -n 1)
           echo "base=$base" >> "$GITHUB_OUTPUT"
 
-      - name: Attest the source archive and the SBOM
+      # The file that is published, not another build of it: the Go of this
+      # run can be newer than the one CI tested with.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: steps.tag.outputs.dir == '.'
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - name: Tests of the WebAssembly module
+        if: steps.tag.outputs.dir == '.'
+        env:
+          RESEAL_WASM: dist/${{ steps.assets.outputs.base }}.wasm
+        run: node --test wasm/reseal.test.mjs
+
+      - name: Attest the source archive, the SBOM and the WebAssembly module
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
             dist/${{ steps.assets.outputs.base }}.tar.gz
             dist/${{ steps.assets.outputs.base }}.cdx.json
+            dist/*.wasm
+            dist/*.wasm.licenses.txt
       - name: Attest the SBOM as the contents of the source archive
         uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
         with:

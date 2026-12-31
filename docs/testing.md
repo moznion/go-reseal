@@ -53,7 +53,8 @@ repository are test-only.
 
 The logic behind the exports is in `internal/wasmabi` and is tested by
 `go test`. CI also builds the module and runs it in Node.js through the
-wrapper `wasm/reseal.mjs`, with the test vectors:
+wrapper `wasm/reseal.mjs`, with the test vectors. The `Release` workflow
+runs the same tests on the file it publishes:
 
 ```sh
 wasm/build.sh /tmp/reseal.wasm
