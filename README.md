@@ -210,6 +210,20 @@ Not protected: plaintext length, the generation, swapping the values of an
 `UnboundCipher` within one `Scope`, rolling a value back to an older ciphertext, and a compromised
 application or key store.
 
+Two properties of XAES-256-GCM put conditions on its use:
+
+- **It is not nonce misuse-resistant.** The library generates every nonce
+  itself and accepts none from the caller, so its uniqueness rests on the
+  system's random number generator. If a nonce repeats under one real
+  key, for example because a cloned virtual machine repeats its random
+  bytes, whoever reads both values learns how their plaintexts differ and
+  can forge values with that nonce.
+- **It is not key-committing.** Whoever knows two keys can build one
+  ciphertext that authenticates under both, with different plaintexts. The
+  library selects one key by the generation and never tries another, but it
+  cannot tell where a key came from. Do not let a `KeyProvider` return keys
+  that a party you do not trust chose or knows.
+
 ### Binding a value to its record
 
 If only the purpose were authenticated, whoever can write the storage could
