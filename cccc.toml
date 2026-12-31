@@ -1,0 +1,11 @@
+# The complexity gate, run by the complexity job of ci.yml. See "Complexity"
+# in docs/testing.md.
+languages = ["go"]
+# Tests and fuzz targets walk through many cases and steps in one function.
+exclude = ["**/*_test.go"]
+format = "simple"
+
+# The highest values in the code today. Lower them when the code allows it;
+# do not raise them to let a change pass.
+max-cognitive = 20
+max-cyclomatic = 19

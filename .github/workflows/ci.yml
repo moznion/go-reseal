@@ -64,6 +64,24 @@ jobs:
       - name: govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 
+  complexity:
+    name: complexity
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Fails when a function of any module is over a threshold of
+      # cccc.toml, and lists the functions that are.
+      - uses: moznion/cccc-action@1d5313811f8451953e46a268c61791a01e40b7df # v1.1.2
+        with:
+          # Pinned: a new version can count differently, and that must not
+          # fail a change that did not cause it. mise.toml names the same
+          # version.
+          version: v1.12.0
+          verify-attestation: "true"
+          path: .
+          args: --violations
+
   postgres:
     name: contrib/postgres
     runs-on: ubuntu-latest
