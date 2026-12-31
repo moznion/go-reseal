@@ -18,6 +18,9 @@ import (
 // The mode cannot change while a process runs, so each one is tested in a
 // process of its own.
 func TestFIPSModes(t *testing.T) {
+	if boringBuild {
+		t.Skip("Go refuses GODEBUG=fips140 in a program built with GOEXPERIMENT=boringcrypto")
+	}
 	const child = "RESEAL_TEST_FIPS"
 	if os.Getenv(child) == "" {
 		for _, mode := range []string{"on", "only"} {

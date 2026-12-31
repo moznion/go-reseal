@@ -45,6 +45,36 @@ jobs:
           go test -count=1 -run '^TestBoundToAllocations$' -v . | tee "$RUNNER_TEMP/allocations.out"
           grep -q '^--- PASS: TestBoundToAllocations' "$RUNNER_TEMP/allocations.out"
 
+  boringcrypto:
+    name: test (GOEXPERIMENT=boringcrypto)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+      - name: Tests with BoringCrypto
+        env:
+          GOEXPERIMENT: boringcrypto
+          CGO_ENABLED: "1"
+        run: |
+          go test -count=1 ./...
+          go test -count=1 -run '^TestBoringCryptoIsUsed$' -v . | tee "$RUNNER_TEMP/boring.out"
+          grep -q '^--- PASS: TestBoringCryptoIsUsed' "$RUNNER_TEMP/boring.out"
+      # Instances of one service can be built differently, so each build
+      # reads what the other one wrote.
+      - name: Values pass between a build with BoringCrypto and one without
+        env:
+          CGO_ENABLED: "1"
+        run: |
+          write() { RESEAL_TEST_VALUES_OUT="$RUNNER_TEMP/$1" go test -count=1 -run '^TestValuesOfAnotherBuild$' .; }
+          read_() { RESEAL_TEST_VALUES_IN="$RUNNER_TEMP/$1" go test -count=1 -run '^TestValuesOfAnotherBuild$' .; }
+          write standard.json
+          GOEXPERIMENT=boringcrypto write boring.json
+          read_ boring.json
+          GOEXPERIMENT=boringcrypto read_ standard.json
+
   lint:
     name: lint
     runs-on: ubuntu-latest

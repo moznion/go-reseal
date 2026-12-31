@@ -27,6 +27,9 @@ type AEAD struct {
 	block cipher.Block // AES-256 under the key
 	// k1 is the subkey of CMAC for a message of whole blocks.
 	k1 [aes.BlockSize]byte
+	// gcm builds the AES-GCM of a derived key. It is newGCM, except in the
+	// tests of its failure.
+	gcm func(cipher.Block) (cipher.AEAD, error)
 }
 
 // NewAEAD builds the AEAD of key. It keeps no reference to key; the caller
@@ -36,7 +39,7 @@ func NewAEAD(key *[KeySize]byte) (*AEAD, error) {
 	if err != nil {
 		return nil, errorf(KeyUnavailable, "cannot initialize AES")
 	}
-	x := &AEAD{block: block}
+	x := &AEAD{block: block, gcm: newGCM}
 	// K1 = L * x in GF(2^128), with L = AES(0^128).
 	var l [aes.BlockSize]byte
 	block.Encrypt(l[:], l[:])
@@ -69,11 +72,8 @@ func (x *AEAD) valueKey(key *[KeySize]byte, keyNonce []byte) {
 }
 
 // derive returns AES-256-GCM under the key of the values whose nonce begins
-// with keyNonce. It generates the rest of the nonce itself and keeps it in
-// front of the ciphertext, which is where the format has it. The AES-GCM
-// that takes a nonce from its caller is not available with
-// GODEBUG=fips140=only. A non-nil error is an *Error of the class
-// KeyUnavailable.
+// with keyNonce, as newGCM builds it. A non-nil error is an *Error of the
+// class KeyUnavailable.
 func (x *AEAD) derive(keyNonce []byte) (cipher.AEAD, error) {
 	var key [KeySize]byte
 	defer clear(key[:])
@@ -82,20 +82,69 @@ func (x *AEAD) derive(keyNonce []byte) (cipher.AEAD, error) {
 	if err != nil {
 		return nil, errorf(KeyUnavailable, "cannot initialize AES")
 	}
-	gcm, err := cipher.NewGCMWithRandomNonce(block)
+	gcm, err := x.gcm(block)
 	if err != nil {
 		return nil, errorf(KeyUnavailable, "cannot initialize AES-GCM")
 	}
 	return gcm, nil
 }
 
+// newGCM returns AES-GCM that generates its 12-byte nonce itself and keeps it
+// in front of the ciphertext, which is where the format has the second half
+// of the nonce of XAES-256-GCM. The nonce argument of its methods is nil.
+//
+// The standard library has it as NewGCMWithRandomNonce, the only AES-GCM that
+// works with GODEBUG=fips140=only, but not for a block that brings its own
+// AES-GCM, as that of GOEXPERIMENT=boringcrypto does. For such a block
+// ownGCM does the same. The type of the block alone decides, which is the
+// same for every key and value of a program; an error never does.
+func newGCM(block cipher.Block) (cipher.AEAD, error) {
+	if _, own := block.(interface {
+		NewGCM(nonceSize, tagSize int) (cipher.AEAD, error)
+	}); !own {
+		return cipher.NewGCMWithRandomNonce(block)
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	return ownGCM{gcm}, nil
+}
+
+// ownGCM makes AES-GCM that takes a nonce of its caller behave like that of
+// NewGCMWithRandomNonce: both write and read the same bytes.
+type ownGCM struct{ gcm cipher.AEAD }
+
+func (g ownGCM) NonceSize() int { return 0 }
+
+func (g ownGCM) Overhead() int { return g.gcm.NonceSize() + g.gcm.Overhead() }
+
+func (g ownGCM) Seal(dst, _, plaintext, additionalData []byte) []byte {
+	nonce := make([]byte, g.gcm.NonceSize())
+	readRandom(nonce)
+	return g.gcm.Seal(append(dst, nonce...), nonce, plaintext, additionalData)
+}
+
+func (g ownGCM) Open(dst, _, ciphertext, additionalData []byte) ([]byte, error) {
+	if len(ciphertext) < g.Overhead() {
+		return nil, errNotAuthentic
+	}
+	n := g.gcm.NonceSize()
+	return g.gcm.Open(dst, ciphertext[:n], ciphertext[n:], additionalData)
+}
+
+// readRandom fills b with random bytes. It does not fail: without random
+// bytes the process ends.
+func readRandom(b []byte) {
+	if _, err := rand.Read(b); err != nil {
+		panic("sealed: no random bytes")
+	}
+}
+
 // seal appends the nonce, the ciphertext and the tag to dst.
 func (x *AEAD) seal(dst, plaintext, additionalData []byte) ([]byte, error) {
 	var keyNonce [keyNonceSize]byte
-	// Read does not fail: without random bytes the process ends.
-	if _, err := rand.Read(keyNonce[:]); err != nil {
-		panic("sealed: no random bytes")
-	}
+	readRandom(keyNonce[:])
 	gcm, err := x.derive(keyNonce[:])
 	if err != nil {
 		return nil, err

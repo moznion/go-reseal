@@ -97,6 +97,9 @@ The library works with `GODEBUG=fips140=on` and `GODEBUG=fips140=only`. This
 is not a claim of FIPS 140-3 compliance: the library derives the key of each
 value with AES-CMAC code of its own, outside the Go Cryptographic Module.
 
+It also works in programs built with `GOEXPERIMENT=boringcrypto`. Programs
+built with and without it read each other's values.
+
 A key set without a `KeyCurrent` row is read-only: `Decrypt` works, `Encrypt`
 and `Reencrypt` fail with `ErrKeyUnavailable`.
 

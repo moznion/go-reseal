@@ -12,6 +12,7 @@ steps that run at the same time, and seeded bugs that test the tests.
 |---|---|
 | `go test -race ./...` | broken behaviour of one module, data races |
 | Test vectors | a stored format or a scheme that differs from its definition |
+| BoringCrypto build | code that works only with the AES of the standard library |
 | Fuzz targets | inputs and orders of steps nobody thought of |
 | Quint models in `spec/` | an order of concurrent steps that breaks a rule of the design |
 | Replay of model traces | code that differs from its model |
@@ -24,6 +25,18 @@ go test -race ./...
 go test -run '^$' -fuzz FuzzDecoder -fuzztime 30s .
 npx @informalsystems/quint run spec/seal.qnt --main=sealMVP --invariant=safety
 mise exec -- npx @informalsystems/quint verify spec/seal.qnt --main=sealMVP --invariant=safety --max-steps=20
+```
+
+## BoringCrypto build
+
+A program built with `GOEXPERIMENT=boringcrypto` gets another AES
+implementation from the standard library, and with it another path through
+the code. CI runs the tests of the root module in such a build, and checks
+that it reads the values of a normal build and the other way round. The
+build needs Linux on amd64 or arm64 and cgo; elsewhere, use a container:
+
+```sh
+docker run --rm -v "$PWD":/src:ro -w /src -e GOEXPERIMENT=boringcrypto golang go test ./...
 ```
 
 ## Test vectors
