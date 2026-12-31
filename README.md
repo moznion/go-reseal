@@ -222,16 +222,19 @@ stored, err := email.Encrypt(ctx, plaintext, reseal.ID("tenant", tenantID), rese
 
 The value then decrypts only for the same purpose and the same identifiers;
 anywhere else `Decrypt` fails with `ErrAuthenticationFailed`. Every
-identifier is authenticated with its length, so that `("ab", "c")` and `("a", "bc")` are different records. Use
-identifiers that never change; with the purpose and the lengths they are at
-most 65535 bytes. They are authenticated, not stored: the reader supplies
-them again.
+identifier is authenticated with its length, so that `("ab", "c")` and
+`("a", "bc")` are different records. Use identifiers that never change; with
+the purpose and the lengths they are at most 65535 bytes. They are
+authenticated, not stored: the reader supplies them again.
 
 - A call may give the identifiers in any order. One that leaves out a name,
   repeats one or has an unknown one fails with `ErrInvalidScope`.
-- The names appear in errors and are not part of the stored value, so they
-  can be changed. Changing the number or the order of the names given to
-  `Engine.For` makes stored values unreadable.
+- Never reorder, add or remove the names given to `Engine.For` once values
+  are stored. The values are bound in that order: after a reordering every
+  call is still accepted, but `Decrypt` fails with `ErrAuthenticationFailed`
+  for the values stored before.
+- The names appear in errors and are not part of the stored value. A name can
+  be changed, in `Engine.For` and in every call at the same time.
 - A value given under the wrong name, as in `reseal.ID("tenant", userID)`,
   cannot be noticed when it is written. Keep the calls of one purpose in one
   place, in functions that take a type of its own for each identifier.

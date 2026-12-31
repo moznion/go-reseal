@@ -43,8 +43,11 @@ func ID(name, value string) Identifier { return Identifier{Name: name, Value: va
 //
 // The names fix which identifiers every call takes and appear in its errors.
 // Their order here, not the one of a call, is the order in which the values
-// are bound. The names are not part of the stored value: a name can be
-// changed, the number and the order of the names cannot.
+// are bound. Never reorder, add or remove names once values are stored:
+// after a reordering every call is still accepted, but Decrypt fails with
+// ErrAuthenticationFailed for the values stored before. The names are not
+// part of the stored value: a name can be changed, here and in every call at
+// the same time.
 //
 // It fails with ErrInvalidScope when the ID or KeyName of purpose is
 // malformed or the KeyName is not in the ledger, and when names is empty,

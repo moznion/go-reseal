@@ -11,8 +11,8 @@
 // Build an [Engine] with [NewStatic] from a key ledger ([KeyMetadata]) and a
 // [KeyProvider]. Create one [Cipher] per purpose with [Engine.For], and pass
 // the identifiers of the record, each built with [ID], with every call of
-// [Cipher.Encrypt] and [Cipher.Decrypt]. [Engine.ForUnbound] serves values that belong to no
-// record.
+// [Cipher.Encrypt] and [Cipher.Decrypt]. [Engine.ForUnbound] serves values
+// that belong to no record.
 //
 // # Stored format v1
 //
