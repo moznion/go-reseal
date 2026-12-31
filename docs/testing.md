@@ -13,6 +13,7 @@ steps that run at the same time, and seeded bugs that test the tests.
 | `go test -race ./...` | broken behaviour of one module, data races |
 | Test vectors | a stored format or a scheme that differs from its definition |
 | BoringCrypto build | code that works only with the AES of the standard library |
+| WebAssembly module | an interface that differs from its specification, a module that does not run |
 | Fuzz targets | inputs and orders of steps nobody thought of |
 | Quint models in `spec/` | an order of concurrent steps that breaks a rule of the design |
 | Replay of model traces | code that differs from its model |
@@ -47,6 +48,17 @@ record, produced independently of this implementation
 are compatibility data: keep them, add new ones per release, and never
 generate them again. They never come from this code. All keys in this
 repository are test-only.
+
+## WebAssembly module
+
+The logic behind the exports is in `internal/wasmabi` and is tested by
+`go test`. CI also builds the module and runs it in Node.js through the
+wrapper `wasm/reseal.mjs`, with the test vectors:
+
+```sh
+wasm/build.sh /tmp/reseal.wasm
+RESEAL_WASM=/tmp/reseal.wasm node --test wasm/reseal.test.mjs
+```
 
 ## Fuzz targets
 

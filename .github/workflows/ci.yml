@@ -114,6 +114,41 @@ jobs:
           path: .
           args: --violations
 
+  wasm:
+    name: wasm
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      # The other jobs leave out the files that are built for WebAssembly
+      # only.
+      - name: Vet
+        run: GOOS=wasip1 GOARCH=wasm go vet ./wasm
+      # U1000 reports functions nobody calls; it does not know that
+      # go:wasmexport functions are called by the host.
+      - name: staticcheck
+        run: |
+          go install honnef.co/go/tools/cmd/staticcheck@v0.8.2
+          GOOS=wasip1 GOARCH=wasm "$(go env GOPATH)/bin/staticcheck" -checks all,-U1000 ./wasm
+      - name: Build
+        run: wasm/build.sh "$RUNNER_TEMP/reseal.wasm"
+      - name: The environment does not change the file
+        run: |
+          printf 'go 1.27\nuse %s\n' "$PWD" > "$RUNNER_TEMP/go.work"
+          GOWORK="$RUNNER_TEMP/go.work" CGO_ENABLED=1 GOFLAGS=-tags=x GOEXPERIMENT=synctest GOFIPS140=latest GOWASM=satconv \
+            wasm/build.sh "$RUNNER_TEMP/again.wasm"
+          cmp "$RUNNER_TEMP/reseal.wasm" "$RUNNER_TEMP/again.wasm"
+      - name: Tests of the built module
+        env:
+          RESEAL_WASM: ${{ runner.temp }}/reseal.wasm
+        run: node --test wasm/reseal.test.mjs
+
   postgres:
     name: contrib/postgres
     runs-on: ubuntu-latest
