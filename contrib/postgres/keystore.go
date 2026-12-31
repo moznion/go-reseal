@@ -79,10 +79,8 @@ func (s *KeyStore) Load(ctx context.Context, keyNames []string) ([]managed.KeySe
 	if len(keyNames) == 0 {
 		return nil, nil
 	}
-	for _, name := range keyNames {
-		if name == "" || !utf8.ValidString(name) || strings.ContainsRune(name, 0) {
-			return nil, fmt.Errorf("%w: a key set name must be non-empty UTF-8 without NUL", ErrInvalidArgument)
-		}
+	if err := checkKeyNames(keyNames); err != nil {
+		return nil, err
 	}
 	names, err := json.Marshal(keyNames)
 	if err != nil {
@@ -94,18 +92,45 @@ func (s *KeyStore) Load(ctx context.Context, keyNames []string) ([]managed.KeySe
 	}
 	defer func() { _ = rows.Close() }()
 
-	var (
-		states []managed.KeySetState
-		bad    = map[string]bool{}
-	)
+	states, bad, err := readKeySets(rows)
+	if err != nil {
+		return nil, err
+	}
+	if len(bad) == 0 {
+		return states, nil
+	}
+	kept := states[:0]
+	for _, st := range states {
+		if !bad[st.KeyName] {
+			kept = append(kept, st)
+		}
+	}
+	return kept, nil
+}
+
+// checkKeyNames refuses the names that PostgreSQL cannot store.
+func checkKeyNames(keyNames []string) error {
+	for _, name := range keyNames {
+		if name == "" || !utf8.ValidString(name) || strings.ContainsRune(name, 0) {
+			return fmt.Errorf("%w: a key set name must be non-empty UTF-8 without NUL", ErrInvalidArgument)
+		}
+	}
+	return nil
+}
+
+// readKeySets reads the rows of loadKeySets, in which the rows of a key set
+// follow each other. bad names the key sets that have a row with a value
+// outside its range: their states are incomplete and must not be used.
+func readKeySets(rows *sql.Rows) (states []managed.KeySetState, bad map[string]bool, err error) {
+	bad = map[string]bool{}
 	for rows.Next() {
 		var r keySetRow
 		if err := rows.Scan(&r.recovery, &r.keyName, &r.revision, &r.lease,
 			&r.version, &r.keyID, &r.status, &r.expiresAt); err != nil {
-			return nil, fmt.Errorf("reseal/postgres: load key sets: %w", err)
+			return nil, nil, fmt.Errorf("reseal/postgres: load key sets: %w", err)
 		}
 		if r.recovery {
-			return nil, ErrNotPrimary
+			return nil, nil, ErrNotPrimary
 		}
 		st, ok := r.state()
 		if !ok {
@@ -126,18 +151,9 @@ func (s *KeyStore) Load(ctx context.Context, keyNames []string) ([]managed.KeySe
 		set.Versions = append(set.Versions, meta)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("reseal/postgres: load key sets: %w", err)
+		return nil, nil, fmt.Errorf("reseal/postgres: load key sets: %w", err)
 	}
-	if len(bad) == 0 {
-		return states, nil
-	}
-	kept := states[:0]
-	for _, st := range states {
-		if !bad[st.KeyName] {
-			kept = append(kept, st)
-		}
-	}
-	return kept, nil
+	return states, bad, nil
 }
 
 // keySetRow is one row of loadKeySets.

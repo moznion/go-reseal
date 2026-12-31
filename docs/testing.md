@@ -17,6 +17,7 @@ steps that run at the same time, and seeded bugs that test the tests.
 | Replay of model traces | code that differs from its model |
 | Linearizability | results that no order of the calls explains |
 | Mutations | violations of the library's guarantees that the tests fail to detect |
+| Complexity gate | functions that are too complex to review with confidence |
 
 ```sh
 go test -race ./...
@@ -140,6 +141,18 @@ test, or when the tests a bug selects do not pass on the unchanged source:
 
 ```sh
 go run ./internal/mutate -module .
+```
+
+## Complexity
+
+[`cccc`](https://github.com/moznion/cccc) measures the cognitive and the
+cyclomatic complexity of every Go function in all modules, except in
+`_test.go` files. CI fails when a function is over one of the two thresholds
+in `cccc.toml`. Split such a function; do not raise the threshold.
+
+```sh
+mise exec -- cccc --violations .        # what CI runs: lists the functions over a threshold
+mise exec -- cccc --top-cognitive 10 .  # the most complex functions
 ```
 
 ## AWS KMS
