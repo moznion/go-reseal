@@ -2,10 +2,113 @@ package sealed
 
 import (
 	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/sha3"
 	"encoding/hex"
+	"errors"
 	"testing"
 )
+
+// sealWithNonce seals with a given nonce, which AEAD.seal does not accept. It
+// uses the key derivation of AEAD and the AES-GCM that takes a nonce.
+func sealWithNonce(x *AEAD, nonce *[nonceSize]byte, plaintext, additionalData []byte) ([]byte, error) {
+	var key [KeySize]byte
+	x.valueKey(&key, nonce[:keyNonceSize])
+	block, err := aes.NewCipher(key[:])
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	return gcm.Seal(bytes.Clone(nonce[:]), nonce[keyNonceSize:], plaintext, additionalData), nil
+}
+
+// blockWithGCM is a block that brings its own AES-GCM, as the one of
+// GOEXPERIMENT=boringcrypto does. NewGCMWithRandomNonce refuses it.
+type blockWithGCM struct {
+	cipher.Block
+	err error
+}
+
+func (b blockWithGCM) NewGCM(nonceSize, tagSize int) (cipher.AEAD, error) {
+	if b.err != nil {
+		return nil, b.err
+	}
+	return cipher.NewGCM(b.Block)
+}
+
+// A block with its own AES-GCM writes and reads the same format as the block
+// of the standard library, with a new nonce for every value in both halves.
+func TestBlockWithItsOwnGCM(t *testing.T) {
+	key := [KeySize]byte{1}
+	standard, err := NewAEAD(&key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	own, err := NewAEAD(&key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	own.gcm = func(b cipher.Block) (cipher.AEAD, error) { return newGCM(blockWithGCM{Block: b}) }
+
+	aad := []byte("aad")
+	halves := map[string]bool{}
+	for _, tc := range []struct {
+		name         string
+		sealer, open *AEAD
+	}{{"own to standard", own, standard}, {"standard to own", standard, own}, {"own to own", own, own}} {
+		value, err := tc.sealer.seal([]byte("header"), []byte("plaintext"), aad)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		value, ok := bytes.CutPrefix(value, []byte("header"))
+		if !ok || len(value) != overhead+len("plaintext") {
+			t.Fatalf("%s: a value of %d bytes, prefix kept: %t", tc.name, len(value), ok)
+		}
+		plaintext, err := tc.open.open(value, aad)
+		if err != nil || string(plaintext) != "plaintext" {
+			t.Fatalf("%s: %q, %v", tc.name, plaintext, err)
+		}
+		for _, half := range [][]byte{value[:keyNonceSize], value[keyNonceSize:nonceSize]} {
+			if halves[string(half)] || bytes.Equal(half, make([]byte, keyNonceSize)) {
+				t.Fatalf("%s: half of a nonce is zero or came before", tc.name)
+			}
+			halves[string(half)] = true
+		}
+		value[len(value)-1] ^= 1
+		if _, err := tc.open.open(value, aad); !errors.Is(err, errNotAuthentic) {
+			t.Fatalf("%s: forged value: %v", tc.name, err)
+		}
+	}
+}
+
+// AES-GCM that cannot be built is reported as an unavailable key. A valid
+// value is not reported as a forged one, and nothing is sealed.
+func TestAESGCMThatIsNotAvailable(t *testing.T) {
+	x, err := NewAEAD(&[KeySize]byte{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	value, err := x.seal(nil, []byte("plaintext"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	x.gcm = func(b cipher.Block) (cipher.AEAD, error) {
+		return newGCM(blockWithGCM{Block: b, err: errors.New("not available")})
+	}
+	unavailable := func(out []byte, err error) {
+		t.Helper()
+		var e *Error
+		if out != nil || !errors.As(err, &e) || e.Class != KeyUnavailable {
+			t.Errorf("got %x, %v", out, err)
+		}
+	}
+	unavailable(x.open(value, nil))
+	unavailable(x.seal(nil, []byte("plaintext"), nil))
+}
 
 // Test vectors with a fixed nonce: the two of the XAES-256-GCM specification
 // (C2SP), which filippo.io/xaes256gcm and tink-go test as well, and the one
@@ -43,7 +146,7 @@ func TestXAESMatchesTheFixedVectors(t *testing.T) {
 			t.Fatalf("%s: a nonce of %d bytes, %v", name, len(decoded), err)
 		}
 		nonce := [nonceSize]byte(decoded)
-		sealedValue, err := x.sealWith(nil, &nonce, []byte(tc.plaintext), []byte(tc.aad))
+		sealedValue, err := sealWithNonce(x, &nonce, []byte(tc.plaintext), []byte(tc.aad))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -131,7 +234,7 @@ func TestXAESMatchesTheAccumulatedVectors(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			sealedValue, err := x.sealWith(nil, &nonce, plaintext, aad)
+			sealedValue, err := sealWithNonce(x, &nonce, plaintext, aad)
 			if err != nil {
 				t.Fatal(err)
 			}

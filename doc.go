@@ -42,11 +42,11 @@
 // The 192-bit nonces need no limit on the number of values under one real
 // key, and the package does not count them.
 //
-// # FIPS 140-only mode
+// # FIPS 140 modes
 //
-// The package cannot be used with GODEBUG=fips140=only: the standard library
-// then refuses AES-GCM with a nonce it did not generate, and every operation
-// that needs a key fails with [ErrKeyUnavailable].
+// The package works with GODEBUG=fips140=on and GODEBUG=fips140=only. This is
+// not a claim of FIPS 140-3 compliance: the package derives the key of each
+// value with AES-CMAC code of its own, outside the Go Cryptographic Module.
 //
 // # Guarantees and non-goals
 //
