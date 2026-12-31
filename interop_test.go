@@ -11,8 +11,8 @@ import (
 // These two types are what a consuming code generator declares on its side.
 // Neither module imports the other; only application wiring sees both.
 type genCipher interface {
-	Encrypt(ctx context.Context, plaintext []byte, record ...string) ([]byte, error)
-	Decrypt(ctx context.Context, ciphertext []byte, record ...string) ([]byte, error)
+	Encrypt(ctx context.Context, plaintext []byte, record ...struct{ Name, Value string }) ([]byte, error)
+	Decrypt(ctx context.Context, ciphertext []byte, record ...struct{ Name, Value string }) ([]byte, error)
 }
 
 type genBindCipher func(id, keyName string, record ...string) (genCipher, error)
@@ -58,13 +58,13 @@ func TestConsumerContract(t *testing.T) {
 	noErr(t, err)
 	direct, err := encryptOn(ctx, e, record, []byte("alice"))
 	noErr(t, err)
-	pt, err := email.Decrypt(ctx, direct, "user-42")
+	pt, err := email.Decrypt(ctx, direct, reseal.ID("user", "user-42"))
 	noErr(t, err)
 	if string(pt) != "alice" {
 		t.Fatalf("got %q", pt)
 	}
 	// And back.
-	bound, err := email.Encrypt(ctx, []byte("bob"), "user-42")
+	bound, err := email.Encrypt(ctx, []byte("bob"), reseal.ID("user", "user-42"))
 	noErr(t, err)
 	if len(bound) == 0 {
 		t.Fatal("ciphertext must not be empty")
@@ -75,9 +75,9 @@ func TestConsumerContract(t *testing.T) {
 		t.Fatalf("got %q", pt)
 	}
 	// Empty plaintext is valid and its ciphertext is not empty.
-	empty, err := email.Encrypt(ctx, nil, "user-42")
+	empty, err := email.Encrypt(ctx, nil, reseal.ID("user", "user-42"))
 	noErr(t, err)
-	pt, err = email.Decrypt(ctx, empty, "user-42")
+	pt, err = email.Decrypt(ctx, empty, reseal.ID("user", "user-42"))
 	noErr(t, err)
 	if len(empty) == 0 || pt == nil || len(pt) != 0 {
 		t.Fatal("empty plaintext must round-trip to an empty, non-nil slice")
@@ -86,11 +86,11 @@ func TestConsumerContract(t *testing.T) {
 	// Another ID or another key set fails.
 	phone, err := b("account.phone.v1", "pii", "user")
 	noErr(t, err)
-	_, err = phone.Decrypt(ctx, bound, "user-42")
+	_, err = phone.Decrypt(ctx, bound, reseal.ID("user", "user-42"))
 	wantErr(t, err, reseal.ErrAuthenticationFailed)
 	billing, err := b("account.email.v1", "billing", "user")
 	noErr(t, err)
-	_, err = billing.Decrypt(ctx, bound, "user-42")
+	_, err = billing.Decrypt(ctx, bound, reseal.ID("user", "user-42"))
 	wantErr(t, err, reseal.ErrAuthenticationFailed)
 	_, err = b("account.email.v1", "unknown", "user")
 	wantErr(t, err, reseal.ErrInvalidScope)
@@ -104,22 +104,22 @@ func TestConsumerContract(t *testing.T) {
 	next := cfg(ro("pii", "k1", 1), live(rw("pii", "k3", 2)))
 	nextEmail, err := next.For(emailScope, "user")
 	noErr(t, err)
-	pt, err = nextEmail.Decrypt(ctx, bound, "user-42")
+	pt, err = nextEmail.Decrypt(ctx, bound, reseal.ID("user", "user-42"))
 	noErr(t, err)
 	if string(pt) != "bob" {
 		t.Fatalf("got %q", pt)
 	}
-	moved, err := nextEmail.Reencrypt(ctx, bound, "user-42")
+	moved, err := nextEmail.Reencrypt(ctx, bound, reseal.ID("user", "user-42"))
 	noErr(t, err)
 	final, err := bind(cfg(live(rw("pii", "k3", 2))))("account.email.v1", "pii", "user")
 	noErr(t, err)
-	pt, err = final.Decrypt(ctx, moved, "user-42")
+	pt, err = final.Decrypt(ctx, moved, reseal.ID("user", "user-42"))
 	noErr(t, err)
 	if string(pt) != "bob" {
 		t.Fatalf("got %q", pt)
 	}
 	// The binding made before the switch still refers to the old Engine.
-	old, err := email.Encrypt(ctx, []byte("late"), "user-42")
+	old, err := email.Encrypt(ctx, []byte("late"), reseal.ID("user", "user-42"))
 	noErr(t, err)
 	if generationOf(old) != 1 {
 		t.Fatalf("generation %d, want 1", generationOf(old))

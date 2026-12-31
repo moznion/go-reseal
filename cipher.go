@@ -10,11 +10,12 @@ import (
 // record. Create it with Engine.For, once per purpose, and keep it.
 //
 // Each operation that reads or writes a value takes the identifiers of its
-// record, in the order of the names given to Engine.For. A value decrypts
-// only with the identifiers it was encrypted with; see Scope.BoundTo for
-// what an identifier may be. A call with another number of identifiers, or
-// with identifiers that are all empty, fails with ErrInvalidScope. The
-// order cannot be checked.
+// record, one for each name given to Engine.For, in any order. A value
+// decrypts only with the identifiers it was encrypted with; see
+// Scope.BoundTo for what the value of an identifier may be. A call that
+// leaves out a name, repeats one or has an unknown one, or whose identifiers
+// are all empty, fails with ErrInvalidScope. A value given under the name of
+// another identifier cannot be noticed.
 //
 // A Cipher keeps referring to the Engine it came from; after a generation
 // switch, build new Ciphers from the new Engine.
@@ -24,15 +25,29 @@ type Cipher struct {
 	names   record.Names
 }
 
+// Identifier is one of the identifiers that make up a record: the name it has
+// in Engine.For, and its value for this record. Build it with ID.
+//
+// It is an alias of an unnamed type, so that a package can declare an
+// interface that Cipher implements without importing this one.
+type Identifier = struct{ Name, Value string }
+
+// ID returns the Identifier with the given name and value.
+func ID(name, value string) Identifier { return Identifier{Name: name, Value: value} }
+
 // For returns a Cipher for the values of purpose. names are the names of the
 // identifiers that make up a record of it, at least one:
 //
 //	email, err := engine.For(reseal.Scope{ID: "account.email.v1", KeyName: "pii"}, "tenant", "user")
-//	stored, err := email.Encrypt(ctx, plaintext, tenantID, userID)
+//	stored, err := email.Encrypt(ctx, plaintext, reseal.ID("tenant", tenantID), reseal.ID("user", userID))
 //
-// The names fix how many identifiers every call takes and appear in its
-// errors. They are not part of the stored value: a name can be changed, the
-// number and the order of the identifiers cannot.
+// The names fix which identifiers every call takes and appear in its errors.
+// Their order here, not the one of a call, is the order in which the values
+// are bound. Never reorder, add or remove names once values are stored:
+// after a reordering every call is still accepted, but Decrypt fails with
+// ErrAuthenticationFailed for the values stored before. The names are not
+// part of the stored value: a name can be changed, here and in every call at
+// the same time.
 //
 // It fails with ErrInvalidScope when the ID or KeyName of purpose is
 // malformed or the KeyName is not in the ledger, and when names is empty,
@@ -49,11 +64,12 @@ func (e *Engine) For(purpose Scope, names ...string) (*Cipher, error) {
 }
 
 // bind returns the Scope of the record with the given identifiers.
-func (c *Cipher) bind(ids []string) (Scope, error) {
-	if err := c.names.Check(ids); err != nil {
+func (c *Cipher) bind(ids []Identifier) (Scope, error) {
+	values, err := c.names.Arrange(ids)
+	if err != nil {
 		return Scope{}, errorf(ErrInvalidScope, "%v", err)
 	}
-	return c.purpose.BoundTo(ids...)
+	return c.purpose.BoundTo(values...)
 }
 
 // Encrypt seals plaintext for the record with the current generation of the
@@ -65,7 +81,7 @@ func (c *Cipher) bind(ids []string) (Scope, error) {
 // Errors: ErrInvalidScope, ErrInvalidLength (plaintext above 1 MiB),
 // ErrKeyUnavailable (read-only key set or KeyProvider failure),
 // ErrEncryptionExpired, context.Canceled and context.DeadlineExceeded.
-func (c *Cipher) Encrypt(ctx context.Context, plaintext []byte, record ...string) ([]byte, error) {
+func (c *Cipher) Encrypt(ctx context.Context, plaintext []byte, record ...Identifier) ([]byte, error) {
 	scope, err := c.bind(record)
 	if err != nil {
 		return nil, err
@@ -84,7 +100,7 @@ func (c *Cipher) Encrypt(ctx context.Context, plaintext []byte, record ...string
 // ErrKeyUnavailable (unknown generation, decryption not allowed or
 // KeyProvider failure), ErrAuthenticationFailed, context.Canceled and
 // context.DeadlineExceeded.
-func (c *Cipher) Decrypt(ctx context.Context, ciphertext []byte, record ...string) ([]byte, error) {
+func (c *Cipher) Decrypt(ctx context.Context, ciphertext []byte, record ...Identifier) ([]byte, error) {
 	scope, err := c.bind(record)
 	if err != nil {
 		return nil, err
@@ -116,7 +132,7 @@ func (c *Cipher) NeedsRotation(ctx context.Context, ciphertext []byte) (bool, er
 // the result with it before storing.
 //
 // Errors: those of Decrypt and Encrypt.
-func (c *Cipher) Reencrypt(ctx context.Context, ciphertext []byte, record ...string) ([]byte, error) {
+func (c *Cipher) Reencrypt(ctx context.Context, ciphertext []byte, record ...Identifier) ([]byte, error) {
 	scope, err := c.bind(record)
 	if err != nil {
 		return nil, err

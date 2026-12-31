@@ -9,6 +9,12 @@ import (
 	"github.com/moznion/go-reseal"
 )
 
+// userRecord returns the identifiers of a record that is made up of a
+// "tenant" and a "user".
+func userRecord(tenant, user string) []reseal.Identifier {
+	return []reseal.Identifier{reseal.ID("tenant", tenant), reseal.ID("user", user)}
+}
+
 // For needs a purpose in the ledger and the names of what makes up a record.
 func TestForNamesTheRecord(t *testing.T) {
 	e, keys := v1Engine(t)
@@ -47,14 +53,18 @@ func TestCipherBindsToTheRecord(t *testing.T) {
 	noErr(t, err)
 	names[0], names[1] = "changed", "changed"
 
-	alice := []string{"tenant-1", "alice"}
-	scope, err := emailScope.BoundTo(alice...)
+	alice := userRecord("tenant-1", "alice")
+	reversed := []reseal.Identifier{alice[1], alice[0]}
+	scope, err := emailScope.BoundTo("tenant-1", "alice")
 	noErr(t, err)
 	open := func(what string, ct []byte) {
 		t.Helper()
 		for name, decrypt := range map[string]func() ([]byte, error){
-			"the Cipher":         func() ([]byte, error) { return c.Decrypt(ctx, ct, alice...) },
-			"other names":        func() ([]byte, error) { return renamed.Decrypt(ctx, ct, alice...) },
+			"the Cipher":    func() ([]byte, error) { return c.Decrypt(ctx, ct, alice...) },
+			"another order": func() ([]byte, error) { return c.Decrypt(ctx, ct, reversed...) },
+			"other names": func() ([]byte, error) {
+				return renamed.Decrypt(ctx, ct, reseal.ID("organization", "tenant-1"), reseal.ID("member", "alice"))
+			},
 			"the Scope directly": func() ([]byte, error) { return decryptOn(ctx, e, scope, ct) },
 		} {
 			if pt, err := decrypt(); err != nil || string(pt) != "v" {
@@ -62,7 +72,9 @@ func TestCipherBindsToTheRecord(t *testing.T) {
 			}
 		}
 		// No other record and no Scope without a record reads or moves it.
-		for _, other := range [][]string{{"tenant-1", "bob"}, {"tenant-2", "alice"}, {"alice", "tenant-1"}, {"tenant-1", ""}} {
+		for _, other := range [][]reseal.Identifier{
+			userRecord("tenant-1", "bob"), userRecord("tenant-2", "alice"), userRecord("alice", "tenant-1"), userRecord("tenant-1", ""),
+		} {
 			pt, err := c.Decrypt(ctx, ct, other...)
 			wantErr(t, err, reseal.ErrAuthenticationFailed)
 			out, rerr := c.Reencrypt(ctx, ct, other...)
@@ -80,10 +92,16 @@ func TestCipherBindsToTheRecord(t *testing.T) {
 	again, err := c.Reencrypt(ctx, ct, alice...)
 	noErr(t, err)
 	open("Reencrypt", again)
+	ct, err = c.Encrypt(ctx, []byte("v"), reversed...)
+	noErr(t, err)
+	open("Encrypt in another order", ct)
+	again, err = c.Reencrypt(ctx, ct, reversed...)
+	noErr(t, err)
+	open("Reencrypt in another order", again)
 	direct, err := encryptOn(ctx, e, scope, []byte("v"))
 	noErr(t, err)
 	open("a bound Scope", direct)
-	if !slices.Equal(alice, []string{"tenant-1", "alice"}) {
+	if !slices.Equal(alice, userRecord("tenant-1", "alice")) || !slices.Equal(reversed, []reseal.Identifier{alice[1], alice[0]}) {
 		t.Fatal("the identifiers were changed")
 	}
 
@@ -108,19 +126,21 @@ func TestCipherRefusesAnotherRecord(t *testing.T) {
 	e, keys := v1Engine(t)
 	c, err := e.For(emailScope, "tenant", "user")
 	noErr(t, err)
-	ct, err := c.Encrypt(ctx, []byte("v"), "secret-1", "secret-2")
+	ct, err := c.Encrypt(ctx, []byte("v"), userRecord("secret-1", "secret-2")...)
 	noErr(t, err)
 	before := keys.TotalCalls()
 	for name, tc := range map[string]struct {
-		record []string
-		count  bool // the number is wrong
+		record []reseal.Identifier
+		names  bool // the names are wrong
 	}{
 		"none":          {nil, true},
-		"one missing":   {[]string{"secret-1"}, true},
-		"one too many":  {[]string{"secret-1", "secret-2", "secret-3"}, true},
-		"all empty":     {[]string{"", ""}, false},
-		"invalid UTF-8": {[]string{"secret-1", "secret-\xff"}, false},
-		"too long":      {[]string{"secret-1", strings.Repeat("secret-", 10000)}, false},
+		"one missing":   {userRecord("secret-1", "")[:1], true},
+		"one too many":  {append(userRecord("secret-1", "secret-2"), reseal.ID("secret-3", "secret-3")), true},
+		"unknown name":  {[]reseal.Identifier{reseal.ID("tenant", "secret-1"), reseal.ID("secret-2", "user")}, true},
+		"repeated name": {[]reseal.Identifier{reseal.ID("user", "secret-1"), reseal.ID("user", "secret-2")}, true},
+		"all empty":     {userRecord("", ""), false},
+		"invalid UTF-8": {userRecord("secret-1", "secret-\xff"), false},
+		"too long":      {userRecord("secret-1", strings.Repeat("secret-", 10000)), false},
 	} {
 		for op, run := range map[string]func() ([]byte, error){
 			"Encrypt":   func() ([]byte, error) { return c.Encrypt(ctx, []byte("v"), tc.record...) },
@@ -132,7 +152,7 @@ func TestCipherRefusesAnotherRecord(t *testing.T) {
 			if out != nil {
 				t.Errorf("%s, %s: partial result", name, op)
 			}
-			if strings.Contains(err.Error(), "secret-") || tc.count != strings.Contains(err.Error(), "tenant, user") {
+			if strings.Contains(err.Error(), "secret-") || tc.names != strings.Contains(err.Error(), "tenant, user") {
 				t.Errorf("%s, %s: %v", name, op, err)
 			}
 		}

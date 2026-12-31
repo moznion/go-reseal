@@ -307,18 +307,39 @@
     "new": "\tif len(record) == 0 {"
   },
   {
+    "name": "record: the identifiers are bound in the order of the call",
+    "module": ".",
+    "file": "internal/record/record.go",
+    "old": "\t\tvalues[at], given[at] = id.Value, true",
+    "new": "\t\tvalues[i], given[at] = id.Value, true"
+  },
+  {
+    "name": "record: an identifier given twice is accepted",
+    "module": ".",
+    "file": "internal/record/record.go",
+    "old": "\t\tif given[at] {",
+    "new": "\t\tif false {"
+  },
+  {
+    "name": "record: an unknown name is taken by its position",
+    "module": ".",
+    "file": "internal/record/record.go",
+    "old": "\t\t\treturn nil, fmt.Errorf(\"record identifier %d has an unknown name, want: %s\", i+1, n)",
+    "new": "\t\t\tat = i"
+  },
+  {
     "name": "core: a Cipher ignores the record",
     "module": ".",
     "file": "cipher.go",
-    "old": "\treturn c.purpose.BoundTo(ids...)",
-    "new": "\treturn c.purpose, nil"
+    "old": "\treturn c.purpose.BoundTo(values...)",
+    "new": "\t_ = values\n\treturn c.purpose, nil"
   },
   {
     "name": "managed: a Cipher ignores the record",
     "module": ".",
     "file": "managed/cipher.go",
-    "old": "\treturn c.purpose.BoundTo(ids...)",
-    "new": "\treturn c.purpose, nil"
+    "old": "\treturn c.purpose.BoundTo(values...)",
+    "new": "\t_ = values\n\treturn c.purpose, nil"
   },
   {
     "name": "managed: a closed Engine is reported after the record",

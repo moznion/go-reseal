@@ -121,8 +121,12 @@ func decryptOps(e *reseal.Engine) []ctOp {
 		{"UnboundCipher.Decrypt", unbound.Decrypt},
 		{"UnboundCipher.Reencrypt", unbound.Reencrypt},
 		{"UnboundCipher.NeedsRotation", rotation(unbound.NeedsRotation)},
-		{"Cipher.Decrypt", func(ctx context.Context, ct []byte) ([]byte, error) { return c.Decrypt(ctx, ct, "user-42") }},
-		{"Cipher.Reencrypt", func(ctx context.Context, ct []byte) ([]byte, error) { return c.Reencrypt(ctx, ct, "user-42") }},
+		{"Cipher.Decrypt", func(ctx context.Context, ct []byte) ([]byte, error) {
+			return c.Decrypt(ctx, ct, reseal.ID("user", "user-42"))
+		}},
+		{"Cipher.Reencrypt", func(ctx context.Context, ct []byte) ([]byte, error) {
+			return c.Reencrypt(ctx, ct, reseal.ID("user", "user-42"))
+		}},
 		{"Cipher.NeedsRotation", rotation(c.NeedsRotation)},
 	}
 }

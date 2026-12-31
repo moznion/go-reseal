@@ -74,12 +74,12 @@ if err != nil {
 	return err
 }
 
-// For every value: the identifiers of its record, in the same order.
-ciphertext, err := email.Encrypt(ctx, []byte("alice@example.com"), tenantID, userID)
+// For every value: the identifiers of its record, by name.
+ciphertext, err := email.Encrypt(ctx, []byte("alice@example.com"), reseal.ID("tenant", tenantID), reseal.ID("user", userID))
 if err != nil {
 	return err // nothing was sealed; ciphertext is nil
 }
-plaintext, err := email.Decrypt(ctx, ciphertext, tenantID, userID)
+plaintext, err := email.Decrypt(ctx, ciphertext, reseal.ID("tenant", tenantID), reseal.ID("user", userID))
 if err != nil {
 	return err // plaintext is nil
 }
@@ -90,7 +90,8 @@ data. `ID` is independent of table and column names, so renaming the storage
 location keeps values readable. To change `ID` or `KeyName`, decrypt with the
 old `Scope` and encrypt with the new one.
 
-A call with another number of identifiers fails with `ErrInvalidScope`; see
+A call that does not give every named identifier exactly once fails with
+`ErrInvalidScope`; see
 [Binding a value to its record](#binding-a-value-to-its-record).
 
 The library cannot be used with `GODEBUG=fips140=only`. XAES-256-GCM needs
@@ -126,7 +127,7 @@ if err != nil {
 if !need {
 	return nil
 }
-candidate, err := c.Reencrypt(ctx, stored, tenantID, userID)
+candidate, err := c.Reencrypt(ctx, stored, reseal.ID("tenant", tenantID), reseal.ID("user", userID))
 if err != nil {
 	return err // candidate is nil; keep the stored value and do not write
 }
@@ -177,7 +178,7 @@ Classify errors with `errors.Is`:
 | Error | Meaning |
 |---|---|
 | `ErrInvalidConfig` | `NewStatic` rejected the configuration. |
-| `ErrInvalidScope` | Malformed `ID` or `KeyName`, a `KeyName` not in the ledger, or a record whose identifiers are missing, all empty, malformed or not as many as the `Cipher` takes. |
+| `ErrInvalidScope` | Malformed `ID` or `KeyName`, a `KeyName` not in the ledger, or a record whose identifiers are all empty, malformed or not exactly those the `Cipher` takes. |
 | `ErrInvalidFormat` | Unknown format version, or generation 0. |
 | `ErrInvalidLength` | Plaintext above 1 MiB, or an impossible ciphertext length. |
 | `ErrKeyUnavailable` | Read-only key set, unknown generation, decryption not allowed, the `KeyProvider` failed, or the process runs with `GODEBUG=fips140=only`. |
@@ -212,26 +213,31 @@ application or key store.
 If only the purpose were authenticated, whoever can write the storage could
 copy the stored value of one record to another record of the same purpose,
 and it would decrypt there. `Engine.For` therefore takes the names of the
-identifiers that make up a record, and every call takes their values:
+identifiers that make up a record, and every call takes a value for each:
 
 ```go
 email, err := engine.For(purpose, "tenant", "user")
-stored, err := email.Encrypt(ctx, plaintext, tenantID, userID)
+stored, err := email.Encrypt(ctx, plaintext, reseal.ID("tenant", tenantID), reseal.ID("user", userID))
 ```
 
-The value then decrypts only for the same purpose and the same identifiers
-in the same order; anywhere else `Decrypt` fails with
-`ErrAuthenticationFailed`. Every identifier is authenticated with its
-length, so that `("ab", "c")` and `("a", "bc")` are different records. Use
-identifiers that never change; with the purpose and the lengths they are at
-most 65535 bytes. They are authenticated, not stored: the reader supplies
-them again.
+The value then decrypts only for the same purpose and the same identifiers;
+anywhere else `Decrypt` fails with `ErrAuthenticationFailed`. Every
+identifier is authenticated with its length, so that `("ab", "c")` and
+`("a", "bc")` are different records. Use identifiers that never change; with
+the purpose and the lengths they are at most 65535 bytes. They are
+authenticated, not stored: the reader supplies them again.
 
-- The names fix the number of identifiers and appear in errors. They are not
-  part of the stored value. Changing the number or the order of the
-  identifiers makes stored values unreadable.
-- A wrong order cannot be noticed when a value is written. Keep the calls of
-  one purpose in one place.
+- A call may give the identifiers in any order. One that leaves out a name,
+  repeats one or has an unknown one fails with `ErrInvalidScope`.
+- Never reorder, add or remove the names given to `Engine.For` once values
+  are stored. The values are bound in that order: after a reordering every
+  call is still accepted, but `Decrypt` fails with `ErrAuthenticationFailed`
+  for the values stored before.
+- The names appear in errors and are not part of the stored value. A name can
+  be changed, in `Engine.For` and in every call at the same time.
+- A value given under the wrong name, as in `reseal.ID("tenant", userID)`,
+  cannot be noticed when it is written. Keep the calls of one purpose in one
+  place, in functions that take a type of its own for each identifier.
 - An identifier may be empty when another one is not. When all are empty the
   call fails with `ErrInvalidScope`: an identifier that was never set would
   otherwise bind every such record alike. No other wrong identifier is

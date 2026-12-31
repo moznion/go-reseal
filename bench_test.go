@@ -51,7 +51,7 @@ func BenchmarkEncrypt(b *testing.B) {
 			b.SetBytes(int64(size))
 			b.ReportAllocs()
 			for b.Loop() {
-				if _, err := c.Encrypt(ctx, plaintext, "tenant-7", "user-123456"); err != nil {
+				if _, err := c.Encrypt(ctx, plaintext, reseal.ID("tenant", "tenant-7"), reseal.ID("user", "user-123456")); err != nil {
 					b.Fatal(err)
 				}
 			}
@@ -64,12 +64,12 @@ func BenchmarkDecrypt(b *testing.B) {
 	c := benchCipher(b)
 	for _, size := range benchSizes {
 		b.Run(fmt.Sprintf("size=%d", size), func(b *testing.B) {
-			stored, err := c.Encrypt(ctx, make([]byte, size), "tenant-7", "user-123456")
+			stored, err := c.Encrypt(ctx, make([]byte, size), reseal.ID("tenant", "tenant-7"), reseal.ID("user", "user-123456"))
 			noErr(b, err)
 			b.SetBytes(int64(size))
 			b.ReportAllocs()
 			for b.Loop() {
-				if _, err := c.Decrypt(ctx, stored, "tenant-7", "user-123456"); err != nil {
+				if _, err := c.Decrypt(ctx, stored, reseal.ID("tenant", "tenant-7"), reseal.ID("user", "user-123456")); err != nil {
 					b.Fatal(err)
 				}
 			}
@@ -87,7 +87,7 @@ func BenchmarkEncryptParallel(b *testing.B) {
 	b.ReportAllocs()
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
-			if _, err := c.Encrypt(ctx, plaintext, "tenant-7", "user-123456"); err != nil {
+			if _, err := c.Encrypt(ctx, plaintext, reseal.ID("tenant", "tenant-7"), reseal.ID("user", "user-123456")); err != nil {
 				b.Error(err)
 				return
 			}
@@ -98,12 +98,12 @@ func BenchmarkEncryptParallel(b *testing.B) {
 func BenchmarkDecryptParallel(b *testing.B) {
 	ctx := context.Background()
 	c := benchCipher(b)
-	stored, err := c.Encrypt(ctx, make([]byte, 32), "tenant-7", "user-123456")
+	stored, err := c.Encrypt(ctx, make([]byte, 32), reseal.ID("tenant", "tenant-7"), reseal.ID("user", "user-123456"))
 	noErr(b, err)
 	b.ReportAllocs()
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
-			if _, err := c.Decrypt(ctx, stored, "tenant-7", "user-123456"); err != nil {
+			if _, err := c.Decrypt(ctx, stored, reseal.ID("tenant", "tenant-7"), reseal.ID("user", "user-123456")); err != nil {
 				b.Error(err)
 				return
 			}
