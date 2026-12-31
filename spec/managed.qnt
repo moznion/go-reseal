@@ -10,17 +10,18 @@
 // processes and key sets.
 //
 // The administrator publishes Revisions of each key set; each names the
-// real key of the current generation and may revoke the permission to
-// encrypt. Every process refreshes on its own: it notes the start, reads
-// the store later, for each key set the current Revision, an older one or
-// none, and applies what is not below its applied Revision, with a lease
-// that runs from the start. A process can crash and start again with an
-// empty memory.
+// real key of the current generation and the deadline of its permission to
+// encrypt, and may revoke the permission. Every process refreshes on its
+// own: it notes the start, reads the store later, for each key set the
+// current Revision, an older one or none, and applies what is not below its
+// applied Revision, with a lease that runs from the start. A process can
+// crash and start again with an empty memory.
 //
 // A writer checks the applied state of a key set, waits for the provider to
 // give out its real key, and seals only if the state it checked is still
-// the applied one, still allows encryption and still has a lease. When the
-// state was replaced, it starts over with the new one and its real key.
+// the applied one, still allows encryption, has not reached its encryption
+// deadline and still has a lease. When the state was replaced, it starts
+// over with the new one and its real key.
 //
 // What the environment may do beyond that is chosen by constants, so that
 // each assumption can be checked on its own:
@@ -30,24 +31,30 @@
 //     monotonic clock and on the wall clock, whichever comes first
 //     (BOTH_CLOCKS).
 //   - CRASH: a process can crash and start again.
+//   - DEADLINES: the encryption deadlines a Revision can have. A deadline
+//     above MAX_TIME is never reached. A deadline is an instant of the wall
+//     clock, so it follows a wall clock that is set back: the model does
+//     not promise that nothing is sealed after the deadline by the time
+//     that passed.
 //
 // The module checks, for every real key and over all processes, that
 //   - every seal uses the real key that the state the writer checked names,
 //   - no value is sealed under a state other than the applied one, under a
 //     state that does not allow encryption, or LEASE or more after the
-//     refresh that confirmed the applied state began to read the store.
+//     refresh that confirmed the applied state began to read the store,
+//   - no value is sealed when the wall clock of the host is at or after the
+//     encryption deadline of the state the writer checked.
 //
 // With RECHECK = false the writer seals without its last check; with
 // KEEP_KEY = true a writer that starts over keeps the real key it was given
 // for the previous state; with FROM_START = false a lease runs from the
 // answer of the store and not from the start of the refresh; with
-// BOTH_CLOCKS = false a lease ends on the wall clock alone. Each variant
-// violates one of the properties above.
+// BOTH_CLOCKS = false a lease ends on the wall clock alone; with
+// RECHECK_DEADLINE = false the last check leaves out the encryption
+// deadline. Each variant violates one of the properties above.
 //
-// Not modelled: the encryption deadline of a generation, which is a wall
-// clock instant and follows a wall clock that is set back; a store whose
-// Revisions go back; and the time for which the provider gives out a real
-// key, which spec/keyperiod.qnt covers.
+// Not modelled: a store whose Revisions go back; and the time for which the
+// provider gives out a real key, which spec/keyperiod.qnt covers.
 module managed {
   const LEASE: int
   const MAX_TIME: int
@@ -61,6 +68,9 @@ module managed {
   const CRASH: bool
   const SET_BACK: bool
   const BOTH_CLOCKS: bool
+  // The encryption deadlines a Revision can have.
+  const DEADLINES: Set[int]
+  const RECHECK_DEADLINE: bool
 
   pure val KEYS = Set(1, 2)
 
@@ -70,6 +80,7 @@ module managed {
   var storeRevision: int -> int
   var writable: (int, int) -> bool
   var keyOf: (int, int) -> int
+  var deadlineOf: (int, int) -> int    // when its permission to encrypt ends, on the wall clock
   // The Engine of each process, by process and key set.
   var applied: (int, int) -> int       // applied Revision; 0 before the first refresh
   var leaseUntil: (int, int) -> int    // on the monotonic clock
@@ -93,36 +104,43 @@ module managed {
   var sealedRevoked: bool
   var sealedLate: bool
   var sealedWithOtherKey: bool
+  var sealedAfterDeadline: bool
 
-  action init = all {
-    now' = 0,
-    storeRevision' = SETS.mapBy(_ => 1),
-    writable' = tuples(SETS, Set(1)).mapBy(_ => true),
-    keyOf' = tuples(SETS, Set(1)).mapBy(_ => 1),
-    applied' = tuples(PROCS, SETS).mapBy(_ => 0),
-    leaseUntil' = tuples(PROCS, SETS).mapBy(_ => 0),
-    leaseWall' = tuples(PROCS, SETS).mapBy(_ => 0),
-    confirmedAt' = tuples(PROCS, SETS).mapBy(_ => 0),
-    refreshing' = PROCS.mapBy(_ => false),
-    refreshStart' = PROCS.mapBy(_ => 0),
-    refreshSkew' = PROCS.mapBy(_ => 0),
-    skew' = PROCS.mapBy(_ => 0),
-    writer' = PROCS.mapBy(_ => "idle"),
-    wset' = PROCS.mapBy(_ => 0),
-    checked' = PROCS.mapBy(_ => 0),
-    heldKey' = PROCS.mapBy(_ => 0),
-    sealedSecond' = false,
-    sealedSecondSet' = false,
-    sealedStale' = false,
-    sealedRevoked' = false,
-    sealedLate' = false,
-    sealedWithOtherKey' = false,
+  action init = {
+    nondet deadline = oneOf(DEADLINES)
+    all {
+      now' = 0,
+      storeRevision' = SETS.mapBy(_ => 1),
+      writable' = tuples(SETS, Set(1)).mapBy(_ => true),
+      keyOf' = tuples(SETS, Set(1)).mapBy(_ => 1),
+      deadlineOf' = tuples(SETS, Set(1)).mapBy(_ => deadline),
+      applied' = tuples(PROCS, SETS).mapBy(_ => 0),
+      leaseUntil' = tuples(PROCS, SETS).mapBy(_ => 0),
+      leaseWall' = tuples(PROCS, SETS).mapBy(_ => 0),
+      confirmedAt' = tuples(PROCS, SETS).mapBy(_ => 0),
+      refreshing' = PROCS.mapBy(_ => false),
+      refreshStart' = PROCS.mapBy(_ => 0),
+      refreshSkew' = PROCS.mapBy(_ => 0),
+      skew' = PROCS.mapBy(_ => 0),
+      writer' = PROCS.mapBy(_ => "idle"),
+      wset' = PROCS.mapBy(_ => 0),
+      checked' = PROCS.mapBy(_ => 0),
+      heldKey' = PROCS.mapBy(_ => 0),
+      sealedSecond' = false,
+      sealedSecondSet' = false,
+      sealedStale' = false,
+      sealedRevoked' = false,
+      sealedLate' = false,
+      sealedWithOtherKey' = false,
+      sealedAfterDeadline' = false,
+    }
   }
 
   action keepStore = all {
     storeRevision' = storeRevision,
     writable' = writable,
     keyOf' = keyOf,
+    deadlineOf' = deadlineOf,
   }
 
   action keepEngine = all {
@@ -158,6 +176,7 @@ module managed {
     sealedRevoked' = sealedRevoked,
     sealedLate' = sealedLate,
     sealedWithOtherKey' = sealedWithOtherKey,
+    sealedAfterDeadline' = sealedAfterDeadline,
   }
 
   action tick = all {
@@ -182,12 +201,14 @@ module managed {
     nondet s = oneOf(SETS)
     nondet allow = oneOf(Set(true, false))
     nondet key = oneOf(KEYS)
+    nondet deadline = oneOf(DEADLINES)
     val following = storeRevision.get(s) + 1
     all {
       storeRevision.get(s) < MAX_REVISION,
       storeRevision' = storeRevision.set(s, following),
       writable' = writable.put((s, following), allow),
       keyOf' = keyOf.put((s, following), key),
+      deadlineOf' = deadlineOf.put((s, following), deadline),
       keepWorld, keepEngine, keepWriter, keepSeen, keepFlags,
     }
   }
@@ -249,14 +270,28 @@ module managed {
     if (BOTH_CLOCKS) now < leaseUntil.get((p, s)) and wall else wall
   }
 
-  def usable(p: int, s: int): bool = and {
+  // The wall clock of the host has not reached the encryption deadline of
+  // a Revision.
+  def beforeDeadline(p: int, s: int, revision: int): bool = now + skew.get(p) < deadlineOf.get((s, revision))
+
+  // The applied state allows encryption and has a lease.
+  def permitted(p: int, s: int): bool = and {
     applied.get((p, s)) > 0,
     writable.get((s, applied.get((p, s)))),
     leased(p, s),
   }
 
+  def usable(p: int, s: int): bool = permitted(p, s) and beforeDeadline(p, s, applied.get((p, s)))
+
+  // The last check before the seal.
+  def lastCheck(p: int): bool = and {
+    permitted(p, wset.get(p)),
+    checked.get(p) == applied.get((p, wset.get(p))),
+    RECHECK_DEADLINE implies beforeDeadline(p, wset.get(p), checked.get(p)),
+  }
+
   // The state the writer checked is still the applied one and may be used.
-  def stillGood(p: int): bool = usable(p, wset.get(p)) and checked.get(p) == applied.get((p, wset.get(p)))
+  def stillGood(p: int): bool = lastCheck(p) and beforeDeadline(p, wset.get(p), checked.get(p))
 
   // The real key of the state the writer checked.
   def wanted(p: int): int = keyOf.get((wset.get(p), checked.get(p)))
@@ -322,13 +357,14 @@ module managed {
     val key = heldKey.get(p)
     all {
       writer.get(p) == "ready",
-      RECHECK implies stillGood(p),
+      RECHECK implies lastCheck(p),
       sealedSecond' = (sealedSecond or key == 2),
       sealedSecondSet' = (sealedSecondSet or s != 1),
       sealedStale' = (sealedStale or checked.get(p) != applied.get((p, s))),
       sealedRevoked' = (sealedRevoked or not(writable.get((s, checked.get(p))))),
       sealedLate' = (sealedLate or now >= confirmedAt.get((p, s)) + LEASE),
       sealedWithOtherKey' = (sealedWithOtherKey or key != wanted(p)),
+      sealedAfterDeadline' = (sealedAfterDeadline or now + skew.get(p) >= deadlineOf.get((s, checked.get(p)))),
       writer' = writer.set(p, "idle"),
       wset' = wset.set(p, 0),
       checked' = checked.set(p, 0),
@@ -403,6 +439,10 @@ module managed {
   // that confirmed the applied state began to read the store.
   val sealsUseTheAppliedState = not(sealedStale) and not(sealedRevoked) and not(sealedLate)
 
+  // No value is sealed at or after the encryption deadline of the state the
+  // writer checked, on the wall clock of its host.
+  val sealsBeforeTheDeadline = not(sealedAfterDeadline)
+
   // Not properties of the system: the checker must find runs that violate
   // them, which shows that the model reaches a seal with the second real
   // key and a seal in the second key set, and that the properties above are
@@ -413,66 +453,87 @@ module managed {
   val safety = and {
     sealsUseTheKeyOfTheState,
     sealsUseTheAppliedState,
+    sealsBeforeTheDeadline,
   }
 }
 
 // The size a model checker explores in full: every state that two
 // processes, two Revisions and two real keys can reach.
 module managedMVP {
-  import managed(LEASE = 1, MAX_TIME = 2, MAX_REVISION = 2, RECHECK = true, KEEP_KEY = false, FROM_START = true, PROCS = Set(1, 2), SETS = Set(1), CRASH = true, SET_BACK = false, BOTH_CLOCKS = true).*
+  import managed(LEASE = 1, MAX_TIME = 2, MAX_REVISION = 2, RECHECK = true, KEEP_KEY = false, FROM_START = true, PROCS = Set(1, 2), SETS = Set(1), CRASH = true, SET_BACK = false, BOTH_CLOCKS = true, DEADLINES = Set(3), RECHECK_DEADLINE = true).*
 }
 
 // A larger size for random simulation: longer leases and a roll-back to the
 // first real key.
 module managedLarge {
-  import managed(LEASE = 2, MAX_TIME = 4, MAX_REVISION = 3, RECHECK = true, KEEP_KEY = false, FROM_START = true, PROCS = Set(1, 2), SETS = Set(1), CRASH = true, SET_BACK = false, BOTH_CLOCKS = true).*
+  import managed(LEASE = 2, MAX_TIME = 4, MAX_REVISION = 3, RECHECK = true, KEEP_KEY = false, FROM_START = true, PROCS = Set(1, 2), SETS = Set(1), CRASH = true, SET_BACK = false, BOTH_CLOCKS = true, DEADLINES = Set(5), RECHECK_DEADLINE = true).*
 }
 
 // Deliberately broken variant: the writer does not check again before it
 // seals. Expected to violate sealsUseTheAppliedState.
 module managedWithoutRecheck {
-  import managed(LEASE = 1, MAX_TIME = 2, MAX_REVISION = 2, RECHECK = false, KEEP_KEY = false, FROM_START = true, PROCS = Set(1, 2), SETS = Set(1), CRASH = true, SET_BACK = false, BOTH_CLOCKS = true).*
+  import managed(LEASE = 1, MAX_TIME = 2, MAX_REVISION = 2, RECHECK = false, KEEP_KEY = false, FROM_START = true, PROCS = Set(1, 2), SETS = Set(1), CRASH = true, SET_BACK = false, BOTH_CLOCKS = true, DEADLINES = Set(3), RECHECK_DEADLINE = true).*
 }
 
 // Deliberately broken variant: a writer that starts over with another real
 // key keeps the one it was given for the previous state. Expected to violate
 // sealsUseTheKeyOfTheState.
 module managedKeepsKey {
-  import managed(LEASE = 1, MAX_TIME = 2, MAX_REVISION = 2, RECHECK = true, KEEP_KEY = true, FROM_START = true, PROCS = Set(1, 2), SETS = Set(1), CRASH = true, SET_BACK = false, BOTH_CLOCKS = true).*
+  import managed(LEASE = 1, MAX_TIME = 2, MAX_REVISION = 2, RECHECK = true, KEEP_KEY = true, FROM_START = true, PROCS = Set(1, 2), SETS = Set(1), CRASH = true, SET_BACK = false, BOTH_CLOCKS = true, DEADLINES = Set(3), RECHECK_DEADLINE = true).*
 }
 
 // Deliberately broken variant: a lease runs from the answer of the store.
 // Expected to violate sealsUseTheAppliedState: a value is sealed LEASE or
 // more after the refresh began.
 module managedLeaseFromAnswer {
-  import managed(LEASE = 1, MAX_TIME = 2, MAX_REVISION = 2, RECHECK = true, KEEP_KEY = false, FROM_START = false, PROCS = Set(1, 2), SETS = Set(1), CRASH = true, SET_BACK = false, BOTH_CLOCKS = true).*
+  import managed(LEASE = 1, MAX_TIME = 2, MAX_REVISION = 2, RECHECK = true, KEEP_KEY = false, FROM_START = false, PROCS = Set(1, 2), SETS = Set(1), CRASH = true, SET_BACK = false, BOTH_CLOCKS = true, DEADLINES = Set(3), RECHECK_DEADLINE = true).*
 }
 
 // Two key sets that share the real keys, written by one process: every state it can reach.
 module managedTwoSets {
-  import managed(LEASE = 1, MAX_TIME = 2, MAX_REVISION = 2, RECHECK = true, KEEP_KEY = false, FROM_START = true, PROCS = Set(1), SETS = Set(1, 2), CRASH = true, SET_BACK = false, BOTH_CLOCKS = true).*
+  import managed(LEASE = 1, MAX_TIME = 2, MAX_REVISION = 2, RECHECK = true, KEEP_KEY = false, FROM_START = true, PROCS = Set(1), SETS = Set(1, 2), CRASH = true, SET_BACK = false, BOTH_CLOCKS = true, DEADLINES = Set(3), RECHECK_DEADLINE = true).*
 }
 
 // Two key sets and two processes, for random simulation.
 module managedTwoSetsLarge {
-  import managed(LEASE = 2, MAX_TIME = 4, MAX_REVISION = 2, RECHECK = true, KEEP_KEY = false, FROM_START = true, PROCS = Set(1, 2), SETS = Set(1, 2), CRASH = true, SET_BACK = false, BOTH_CLOCKS = true).*
+  import managed(LEASE = 2, MAX_TIME = 4, MAX_REVISION = 2, RECHECK = true, KEEP_KEY = false, FROM_START = true, PROCS = Set(1, 2), SETS = Set(1, 2), CRASH = true, SET_BACK = false, BOTH_CLOCKS = true, DEADLINES = Set(5), RECHECK_DEADLINE = true).*
 }
 
 // The wall clock of a host can be set back, for one process: every state
 // it can reach. A lease ends on both clocks.
 module managedClock {
-  import managed(LEASE = 1, MAX_TIME = 2, MAX_REVISION = 2, RECHECK = true, KEEP_KEY = false, FROM_START = true, PROCS = Set(1), SETS = Set(1), CRASH = true, SET_BACK = true, BOTH_CLOCKS = true).*
+  import managed(LEASE = 1, MAX_TIME = 2, MAX_REVISION = 2, RECHECK = true, KEEP_KEY = false, FROM_START = true, PROCS = Set(1), SETS = Set(1), CRASH = true, SET_BACK = true, BOTH_CLOCKS = true, DEADLINES = Set(3), RECHECK_DEADLINE = true).*
 }
 
 // Deliberately broken variant: a lease ends on the wall clock alone.
 // Expected to violate sealsUseTheAppliedState: after the clock was set
 // back a value is sealed LEASE or more after the refresh began.
 module managedWallClockOnly {
-  import managed(LEASE = 1, MAX_TIME = 2, MAX_REVISION = 2, RECHECK = true, KEEP_KEY = false, FROM_START = true, PROCS = Set(1), SETS = Set(1), CRASH = true, SET_BACK = true, BOTH_CLOCKS = false).*
+  import managed(LEASE = 1, MAX_TIME = 2, MAX_REVISION = 2, RECHECK = true, KEEP_KEY = false, FROM_START = true, PROCS = Set(1), SETS = Set(1), CRASH = true, SET_BACK = true, BOTH_CLOCKS = false, DEADLINES = Set(3), RECHECK_DEADLINE = true).*
+}
+
+// The encryption deadline can be reached, by two processes: every state
+// they can reach. The lease is longer than the time to the deadline, so
+// that the deadline alone ends the permission to encrypt.
+module managedDeadline {
+  import managed(LEASE = 2, MAX_TIME = 2, MAX_REVISION = 2, RECHECK = true, KEEP_KEY = false, FROM_START = true, PROCS = Set(1, 2), SETS = Set(1), CRASH = true, SET_BACK = false, BOTH_CLOCKS = true, DEADLINES = Set(1, 3), RECHECK_DEADLINE = true).*
+}
+
+// The encryption deadline can be reached and the wall clock of the host can
+// be set back, for one process: every state it can reach.
+module managedDeadlineClock {
+  import managed(LEASE = 2, MAX_TIME = 2, MAX_REVISION = 2, RECHECK = true, KEEP_KEY = false, FROM_START = true, PROCS = Set(1), SETS = Set(1), CRASH = true, SET_BACK = true, BOTH_CLOCKS = true, DEADLINES = Set(1, 3), RECHECK_DEADLINE = true).*
+}
+
+// Deliberately broken variant: the last check before the seal leaves out
+// the encryption deadline. Expected to violate sealsBeforeTheDeadline: the
+// deadline passes while the writer waits for its key.
+module managedDeadlineNotRechecked {
+  import managed(LEASE = 2, MAX_TIME = 2, MAX_REVISION = 2, RECHECK = true, KEEP_KEY = false, FROM_START = true, PROCS = Set(1, 2), SETS = Set(1), CRASH = true, SET_BACK = false, BOTH_CLOCKS = true, DEADLINES = Set(1, 3), RECHECK_DEADLINE = false).*
 }
 
 // Everything at once, for random simulation: two key sets, a wall clock
-// that is set back, and restarts.
+// that is set back, encryption deadlines, and restarts.
 module managedEverything {
-  import managed(LEASE = 2, MAX_TIME = 4, MAX_REVISION = 3, RECHECK = true, KEEP_KEY = false, FROM_START = true, PROCS = Set(1, 2), SETS = Set(1, 2), CRASH = true, SET_BACK = true, BOTH_CLOCKS = true).*
+  import managed(LEASE = 2, MAX_TIME = 4, MAX_REVISION = 3, RECHECK = true, KEEP_KEY = false, FROM_START = true, PROCS = Set(1, 2), SETS = Set(1, 2), CRASH = true, SET_BACK = true, BOTH_CLOCKS = true, DEADLINES = Set(3, 5), RECHECK_DEADLINE = true).*
 }

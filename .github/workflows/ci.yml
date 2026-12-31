@@ -424,13 +424,19 @@ jobs:
       - name: Set the Quint command
         run: echo "QUINT=npx --yes @informalsystems/quint@${QUINT_VERSION}" >> "$GITHUB_ENV"
       # The same model with what the environment may do beyond that, one
-      # assumption at a time: two key sets that share the real keys, and a
-      # wall clock that is set back. TLC explores every reachable state of
-      # each; the simulations cover larger sizes and all of it at once.
+      # assumption at a time: two key sets that share the real keys, a wall
+      # clock that is set back, and an encryption deadline that is reached.
+      # One size has both the deadline and the clock. TLC explores every
+      # reachable state of each; the simulations cover larger sizes and all
+      # of it at once.
       - name: Verify the joined model with two key sets
         run: $QUINT verify spec/managed.qnt --main=managedTwoSets --invariant=safety --backend=tlc
       - name: Verify the joined model with a wall clock that is set back
         run: $QUINT verify spec/managed.qnt --main=managedClock --invariant=safety --backend=tlc
+      - name: Verify the joined model with an encryption deadline
+        run: $QUINT verify spec/managed.qnt --main=managedDeadline --invariant=safety --backend=tlc
+      - name: Verify the joined model with an encryption deadline and a wall clock that is set back
+        run: $QUINT verify spec/managed.qnt --main=managedDeadlineClock --invariant=safety --backend=tlc
       - name: Simulate the joined model with two key sets and two processes
         run: $QUINT run spec/managed.qnt --main=managedTwoSetsLarge --invariant=safety --max-steps=40 --max-samples=200000
       - name: Simulate the joined model with everything at once
@@ -444,3 +450,4 @@ jobs:
         run: |
           spec/expect-violation.sh managedTwoSets neverSealsInTheSecondSet 'sealedSecondSet = TRUE'
           spec/expect-violation.sh managedWallClockOnly sealsUseTheAppliedState 'sealedLate = TRUE'
+          spec/expect-violation.sh managedDeadlineNotRechecked sealsBeforeTheDeadline 'sealedAfterDeadline = TRUE'
