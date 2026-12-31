@@ -283,15 +283,15 @@ module managed {
 
   def usable(p: int, s: int): bool = permitted(p, s) and beforeDeadline(p, s, applied.get((p, s)))
 
-  // The state the writer checked is still the applied one and may be used.
-  def stillGood(p: int): bool = usable(p, wset.get(p)) and checked.get(p) == applied.get((p, wset.get(p)))
-
   // The last check before the seal.
   def lastCheck(p: int): bool = and {
     permitted(p, wset.get(p)),
     checked.get(p) == applied.get((p, wset.get(p))),
     RECHECK_DEADLINE implies beforeDeadline(p, wset.get(p), checked.get(p)),
   }
+
+  // The state the writer checked is still the applied one and may be used.
+  def stillGood(p: int): bool = lastCheck(p) and beforeDeadline(p, wset.get(p), checked.get(p))
 
   // The real key of the state the writer checked.
   def wanted(p: int): int = keyOf.get((wset.get(p), checked.get(p)))
@@ -519,6 +519,12 @@ module managedDeadline {
   import managed(LEASE = 2, MAX_TIME = 2, MAX_REVISION = 2, RECHECK = true, KEEP_KEY = false, FROM_START = true, PROCS = Set(1, 2), SETS = Set(1), CRASH = true, SET_BACK = false, BOTH_CLOCKS = true, DEADLINES = Set(1, 3), RECHECK_DEADLINE = true).*
 }
 
+// The encryption deadline can be reached and the wall clock of the host can
+// be set back, for one process: every state it can reach.
+module managedDeadlineClock {
+  import managed(LEASE = 2, MAX_TIME = 2, MAX_REVISION = 2, RECHECK = true, KEEP_KEY = false, FROM_START = true, PROCS = Set(1), SETS = Set(1), CRASH = true, SET_BACK = true, BOTH_CLOCKS = true, DEADLINES = Set(1, 3), RECHECK_DEADLINE = true).*
+}
+
 // Deliberately broken variant: the last check before the seal leaves out
 // the encryption deadline. Expected to violate sealsBeforeTheDeadline: the
 // deadline passes while the writer waits for its key.
@@ -529,5 +535,5 @@ module managedDeadlineNotRechecked {
 // Everything at once, for random simulation: two key sets, a wall clock
 // that is set back, encryption deadlines, and restarts.
 module managedEverything {
-  import managed(LEASE = 2, MAX_TIME = 4, MAX_REVISION = 3, RECHECK = true, KEEP_KEY = false, FROM_START = true, PROCS = Set(1, 2), SETS = Set(1, 2), CRASH = true, SET_BACK = true, BOTH_CLOCKS = true, DEADLINES = Set(1, 2, 3, 5), RECHECK_DEADLINE = true).*
+  import managed(LEASE = 2, MAX_TIME = 4, MAX_REVISION = 3, RECHECK = true, KEEP_KEY = false, FROM_START = true, PROCS = Set(1, 2), SETS = Set(1, 2), CRASH = true, SET_BACK = true, BOTH_CLOCKS = true, DEADLINES = Set(3, 5), RECHECK_DEADLINE = true).*
 }

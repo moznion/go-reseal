@@ -94,9 +94,10 @@ assumption at a time: two key sets that share the real keys, a wall clock
 that is set back, and an encryption deadline that is reached. They check in
 addition that a lease ends although the wall clock went back, and that
 nothing is sealed when the wall clock is at or after the deadline, also when
-the deadline passes while a writer waits for its key. The model does not
-contain a store whose Revisions go back, or the time for which a provider
-gives out a key; `spec/keyperiod.qnt` covers the last.
+the deadline passes while a writer waits for its key. One size has both the
+deadline and the clock that is set back. The model does not contain a store
+whose Revisions go back, or the time for which a provider gives out a key;
+`spec/keyperiod.qnt` covers the last.
 
 `spec/keyperiod.qnt` models a provider that gives out a real key for a
 period after a key management service allowed it, as `contrib/awskms` does:
