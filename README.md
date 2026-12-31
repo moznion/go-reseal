@@ -213,7 +213,7 @@ Two properties of XAES-256-GCM put conditions on its use:
 
 - **It is not nonce misuse-resistant.** The library generates every nonce
   itself and accepts none from the caller, so its uniqueness rests on the
-  random number generator of the process. If a nonce repeats under one real
+  system's random number generator. If a nonce repeats under one real
   key, for example because a cloned virtual machine repeats its random
   bytes, whoever reads both values learns how their plaintexts differ and
   can forge values with that nonce.

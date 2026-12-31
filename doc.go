@@ -57,8 +57,8 @@
 // compromised application or key store.
 //
 // XAES-256-GCM is neither nonce misuse-resistant nor key-committing. The
-// package generates every nonce itself, so the random number generator of the
-// process must not repeat its output. A [KeyProvider] must not return keys
+// package generates every nonce itself, so the system's random number
+// generator must not repeat its output. A [KeyProvider] must not return keys
 // that an untrusted party chose or knows.
 //
 // All methods are safe for concurrent use. Inputs are neither modified nor
