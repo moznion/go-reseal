@@ -76,6 +76,16 @@ def seal(key, first, id, name, generation, plaintext)
   }
 end
 
+# The Scope.ID of a value that is bound to a record, as FORMAT.md defines it.
+def bound_id(purpose, record)
+  "reseal/bound/v1:" + [purpose, *record].map { |field| "#{field.bytesize}:#{field}," }.join
+end
+
+def seal_bound(key, first, purpose, record, name, generation, plaintext)
+  { "purpose" => purpose, "record" => record }
+    .merge(seal(key, first, bound_id(purpose, record), name, generation, plaintext))
+end
+
 def key_from(first) = (0..31).map { |i| first + i }.pack("C*")
 
 rev = (0..31).map { |i| 255 - i }.pack("C*")
@@ -88,5 +98,10 @@ out = [
   seal(rev, 0x52, "顧客.住所.v1", "pii-日本", 2, "東京都".b),
   seal(key_from(0x40), 0x63, "account.email.v1", "pii", 3, "\xA5".b * 33),
   seal(key_from(0x80), 0x74, "account.note.v1", "pii", 65536, (0..255).to_a.pack("C*") * 4),
+  seal_bound(zero, 0x10, "account.email.v1", ["tenant-7", "user-42"], "pii", 1, "alice".b),
+  seal_bound(key_from(0x00), 0x21, "account.email.v1", ["tenant-7", "", "ユーザー"], "pii", 256, "alice".b),
+  seal_bound(key_from(0x20), 0x31, "顧客.住所.v1", ["東京"], "pii-日本", 2, "東京都".b),
+  seal_bound(rev, 0x41, "account.email.v1", ["a,1:b", "\0", "007"], "pii", 3, "".b),
+  seal_bound(key_from(0x40), 0x52, "p", ["a" * 9, "b" * 10, "c" * 99, "d" * 100], "pii", 4, "alice".b),
 ]
 puts JSON.pretty_generate(out)

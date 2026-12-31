@@ -1,9 +1,10 @@
 # reseal stored format v1
 
 This document is the reference for the bytes `reseal` stores. It defines the
-header, the payload, the additional authenticated data and the length
-limits, and it names the fixed test vectors. Other documents summarize
-it; when they differ, this document applies.
+header, the payload, the additional authenticated data, the encoding that
+binds a value to its record and the length limits, and it gives fixed test
+vectors. Other documents summarize it; when they differ, this document
+applies.
 
 ## Layout
 
@@ -74,7 +75,52 @@ The AAD is the concatenation of:
 The length prefixes make the encoding injective: two different
 (`Scope.ID`, `Scope.KeyName`, header) triples never produce the same AAD.
 
+## Record binding
+
+A value that belongs to a record is bound to it through `Scope.ID`. The
+`Scope.ID` in the AAD is then not the ID of the purpose but a bound ID, built
+from the purpose and the identifiers of the record. `Engine.For` and
+`Scope.BoundTo` build it. A value of `Engine.ForUnbound` has the ID it was
+given, unchanged.
+
+```text
+bound ID = "reseal/bound/v1:" field(purpose) field(identifier 1) ... field(identifier n)
+field(x) = length of x ":" x ","
+```
+
+| Part | Encoding |
+|---|---|
+| Prefix | The 16 ASCII bytes `reseal/bound/v1:` |
+| Length | The number of UTF-8 bytes of `x`, not of characters, in ASCII decimal digits without sign or leading zeros. `0` for an empty `x` |
+| `:` | The byte `0x3a` |
+| `x` | The UTF-8 bytes as they are: nothing is escaped or normalized |
+| `,` | The byte `0x2c`, after every field, also the last one |
+
+- The first field is the ID of the purpose, 1 byte or longer. The
+  identifiers follow in the order of the names given to `Engine.For`, which
+  is not necessarily the order of the call.
+- There is at least one identifier. An identifier can be empty, but not all
+  of them.
+- The purpose and every identifier are valid UTF-8. The identifiers are
+  strings: a number or a UUID is bound as the exact text the writer passed.
+- The whole bound ID is at most 65,535 bytes.
+- The names given to `Engine.For` are not part of the bound ID.
+- `Scope.KeyName` is not changed. It enters the AAD as its own field.
+
+An encoder rejects input that breaks one of these rules. The bound ID is
+then used as `Scope.ID` in the AAD like any other.
+
+The length of each field makes the encoding injective: two different lists
+of purpose and identifiers never produce the same bound ID. The ID of a
+purpose must not begin with `reseal/bound/v1:`, because an unbound value
+could then have the ID of a bound one. The library does not check this.
+
+The stored value holds neither the bound ID nor a sign that it is bound.
+The reader has to know the purpose, the identifiers and their order.
+
 ## Test vectors
+
+### AAD and ciphertext
 
 Expected AAD for `Scope{ID: "account.email.v1", KeyName: "pii"}` (hex):
 
@@ -93,9 +139,41 @@ test-only key of 32 zero bytes and the nonce
 0100000001101316191c1f2225282b2e3134373a3d404346494c4f5255d458a336228f1d86866f22c2446229d9383ccb1d95
 ```
 
-[`testdata/v1_vectors.json`](testdata/v1_vectors.json) holds this and further
-ciphertexts with their nonces, including the generations above and a Scope
-with multi-byte UTF-8. They were produced with Ruby's OpenSSL binding
+### Record binding
+
+Bound IDs, as UTF-8 text:
+
+| Purpose | Identifiers | Bound ID |
+|---|---|---|
+| `account.email.v1` | `tenant-7`, `user-42` | `reseal/bound/v1:16:account.email.v1,8:tenant-7,7:user-42,` |
+| `account.email.v1` | `tenant-7`, empty, `ユーザー` | `reseal/bound/v1:16:account.email.v1,8:tenant-7,0:,12:ユーザー,` |
+| `顧客.住所.v1` | `東京` | `reseal/bound/v1:16:顧客.住所.v1,6:東京,` |
+
+The first row with `KeyName: "pii"`, generation 1, and the key, nonce and
+plaintext of the ciphertext above. The bound ID is 57 bytes (`0039`).
+
+AAD (hex):
+
+```text
+72657365616c2f7631003972657365616c2f626f756e642f76313a31363a6163636f756e742e656d61696c2e76312c383a74656e616e742d372c373a757365722d34322c00037069690100000001
+```
+
+Stored value (hex):
+
+```text
+0100000001101316191c1f2225282b2e3134373a3d404346494c4f5255d458a336226200cfbc49fbce9d642bffe3715166aa
+```
+
+### Vector file
+
+[`testdata/v1_vectors.json`](testdata/v1_vectors.json) holds these and
+further ciphertexts with their nonces, including the generations above, a
+Scope with multi-byte UTF-8, and records whose identifiers hold `:`, `,` or
+a NUL byte or have lengths of one to three digits. `id` is always the
+`Scope.ID` in the AAD. A vector with a record also has `purpose` and
+`record`, from which `id` is built.
+
+The vectors were produced with Ruby's OpenSSL binding
 ([`testdata/gen_vectors.rb`](testdata/gen_vectors.rb)), independently of the
 Go implementation; the generator first checks itself against the test vectors
 of the C2SP document. From the first release on, the vectors are not
