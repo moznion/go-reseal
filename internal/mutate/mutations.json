@@ -366,16 +366,16 @@
     "name": "awskms: a caller that waited uses a key after its period",
     "module": "contrib/awskms",
     "file": "contrib/awskms/provider.go",
-    "old": "\t\t\t\tif !p.within(p.now(), r.until, r.untilWall) {",
-    "new": "\t\t\t\tif false && !p.within(p.now(), r.until, r.untilWall) {",
+    "old": "\t\tif !p.within(p.now(), r.until, r.untilWall) {",
+    "new": "\t\tif false && !p.within(p.now(), r.until, r.untilWall) {",
     "run": "TestWaitingCallerAsksAgainAfterThePeriod"
   },
   {
     "name": "awskms: a caller that waited checks the period only with a cache",
     "module": "contrib/awskms",
     "file": "contrib/awskms/provider.go",
-    "old": "\t\t\t\tif !p.within(p.now(), r.until, r.untilWall) {",
-    "new": "\t\t\t\tif p.cache > 0 && !p.within(p.now(), r.until, r.untilWall) {",
+    "old": "\t\tif !p.within(p.now(), r.until, r.untilWall) {",
+    "new": "\t\tif p.cache > 0 && !p.within(p.now(), r.until, r.untilWall) {",
     "run": "TestWaitingCallerAsksAgainAfterThePeriod"
   },
   {

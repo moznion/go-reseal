@@ -324,69 +324,85 @@ func NewProvider(cfg Config) (*Provider, error) {
 //
 // It fails with [ErrUnavailable], or with the error of ctx when ctx ended.
 func (p *Provider) Resolve(ctx context.Context, keyID string) ([keySize]byte, error) {
-	fail := func(err error) ([keySize]byte, error) { return [keySize]byte{}, err }
 	if keyID == "" || !utf8.ValidString(keyID) {
-		return fail(fmt.Errorf("%w: invalid real key ID", ErrUnavailable))
+		return [keySize]byte{}, fmt.Errorf("%w: invalid real key ID", ErrUnavailable)
 	}
 	for {
 		if err := ctx.Err(); err != nil {
-			return fail(err)
+			return [keySize]byte{}, err
 		}
-		p.mu.Lock()
-		now := p.now()
-		e := p.entries[keyID]
-		if e != nil && e.hasKey && p.within(now, e.until, e.untilWall) {
-			key := e.key
-			p.mu.Unlock()
-			return key, nil
+		key, again, err := p.resolveOnce(ctx, keyID)
+		if !again {
+			return key, err
 		}
-		// What is asked for is not in memory: the time to drop what
-		// nobody may use any more.
-		p.sweep(now)
-		if e = p.entries[keyID]; e == nil {
-			e = &entry{}
-			p.entries[keyID] = e
-		}
-		if r := e.pending; r != nil {
-			// A request from before a purge is not this caller's:
-			// the caller waits until it is over and asks again.
-			purged := r.purges != p.purges || r.dropped
-			p.mu.Unlock()
-			select {
-			case <-r.done:
-			case <-ctx.Done():
-				return fail(ctx.Err())
-			}
-			if purged {
-				continue
-			}
-			switch r.outcome {
-			case succeeded:
-				// The period of the key may have ended while this
-				// caller was on its way here.
-				if !p.within(p.now(), r.until, r.untilWall) {
-					continue
-				}
-				return r.key, nil
-			case failed:
-				return fail(fmt.Errorf("%w: the key could not be unwrapped", ErrUnavailable))
-			}
-			// Its caller gave up, or its answer is not used: ask again.
-			continue
-		}
-		if !e.failedAt.IsZero() && now.Sub(e.failedAt) >= 0 && now.Sub(e.failedAt) < failureHold {
-			p.mu.Unlock()
-			return fail(fmt.Errorf("%w: the last attempt failed", ErrUnavailable))
-		}
-		r := &request{done: make(chan struct{}), purges: p.purges}
-		e.pending = r
-		p.mu.Unlock()
-		key, err := p.lead(ctx, keyID, e, r, now)
-		if errors.Is(err, errOvertaken) {
-			continue
-		}
-		return key, err
 	}
+}
+
+// resolveOnce answers from memory, waits for the request in flight or makes
+// one. It reports again, without a key and an error, when what it waited for
+// or asked for is not to be used and the caller has to ask again.
+func (p *Provider) resolveOnce(ctx context.Context, keyID string) (key [keySize]byte, again bool, err error) {
+	p.mu.Lock()
+	now := p.now()
+	e := p.entries[keyID]
+	if e != nil && e.hasKey && p.within(now, e.until, e.untilWall) {
+		key = e.key
+		p.mu.Unlock()
+		return key, false, nil
+	}
+	// What is asked for is not in memory: the time to drop what
+	// nobody may use any more.
+	p.sweep(now)
+	if e = p.entries[keyID]; e == nil {
+		e = &entry{}
+		p.entries[keyID] = e
+	}
+	if r := e.pending; r != nil {
+		// A request from before a purge is not this caller's:
+		// the caller waits until it is over and asks again.
+		purged := r.purges != p.purges || r.dropped
+		p.mu.Unlock()
+		return p.wait(ctx, r, purged)
+	}
+	if !e.failedAt.IsZero() && now.Sub(e.failedAt) >= 0 && now.Sub(e.failedAt) < failureHold {
+		p.mu.Unlock()
+		return [keySize]byte{}, false, fmt.Errorf("%w: the last attempt failed", ErrUnavailable)
+	}
+	r := &request{done: make(chan struct{}), purges: p.purges}
+	e.pending = r
+	p.mu.Unlock()
+	key, err = p.lead(ctx, keyID, e, r, now)
+	if errors.Is(err, errOvertaken) {
+		return [keySize]byte{}, true, nil
+	}
+	return key, false, err
+}
+
+// wait waits for the request r of another caller and shares its result. It
+// reports again, as resolveOnce does, when the result is not this caller's
+// to use; purged says that this is known before the request is over.
+func (p *Provider) wait(ctx context.Context, r *request, purged bool) (key [keySize]byte, again bool, err error) {
+	select {
+	case <-r.done:
+	case <-ctx.Done():
+		return [keySize]byte{}, false, ctx.Err()
+	}
+	if purged {
+		return [keySize]byte{}, true, nil
+	}
+	switch r.outcome {
+	case succeeded:
+		// The period of the key may have ended while this
+		// caller was on its way here.
+		if !p.within(p.now(), r.until, r.untilWall) {
+			return [keySize]byte{}, true, nil
+		}
+		return r.key, false, nil
+	case failed:
+		return [keySize]byte{}, false, fmt.Errorf("%w: the key could not be unwrapped", ErrUnavailable)
+	}
+	// Its caller gave up, or its answer is not used: ask again.
+	return [keySize]byte{}, true, nil
 }
 
 // lead makes the request r for keyID and settles it: it records the result
