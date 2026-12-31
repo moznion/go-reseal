@@ -84,12 +84,12 @@
     "new": ""
   },
   {
-    "name": "sealed: AES-GCM that is not available is reported as a forged value",
+    "name": "sealed: AES-GCM needs a nonce of the caller, which fips140=only refuses",
     "module": ".",
     "file": "internal/sealed/xaes.go",
-    "old": "\tgcm, err := x.derive(ciphertext[:keyNonceSize])\n\tif err != nil {\n\t\treturn nil, err\n\t}\n",
-    "new": "\tgcm, err := x.derive(ciphertext[:keyNonceSize])\n\tif err != nil {\n\t\treturn nil, errNotAuthentic\n\t}\n",
-    "run": "TestFIPSOnlyModeIsAnError"
+    "old": "\tgcm, err := cipher.NewGCMWithRandomNonce(block)\n",
+    "new": "\tif _, err := cipher.NewGCM(block); err != nil {\n\t\treturn nil, errorf(KeyUnavailable, \"cannot initialize AES-GCM\")\n\t}\n\tgcm, err := cipher.NewGCMWithRandomNonce(block)\n",
+    "run": "TestFIPSModes"
   },
   {
     "name": "sealed: both halves of the derived key are the same",

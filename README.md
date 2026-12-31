@@ -93,10 +93,9 @@ old `Scope` and encrypt with the new one.
 A call with another number of identifiers fails with `ErrInvalidScope`; see
 [Binding a value to its record](#binding-a-value-to-its-record).
 
-The library cannot be used with `GODEBUG=fips140=only`. XAES-256-GCM needs
-AES-GCM with a nonce the standard library did not generate, which Go refuses
-in that mode: every operation that needs a key fails with
-`ErrKeyUnavailable`.
+The library works with `GODEBUG=fips140=on` and `GODEBUG=fips140=only`. This
+is not a claim of FIPS 140-3 compliance: the library derives the key of each
+value with AES-CMAC code of its own, outside the Go Cryptographic Module.
 
 A key set without a `KeyCurrent` row is read-only: `Decrypt` works, `Encrypt`
 and `Reencrypt` fail with `ErrKeyUnavailable`.
@@ -180,7 +179,7 @@ Classify errors with `errors.Is`:
 | `ErrInvalidScope` | Malformed `ID` or `KeyName`, a `KeyName` not in the ledger, or a record whose identifiers are missing, all empty, malformed or not as many as the `Cipher` takes. |
 | `ErrInvalidFormat` | Unknown format version, or generation 0. |
 | `ErrInvalidLength` | Plaintext above 1 MiB, or an impossible ciphertext length. |
-| `ErrKeyUnavailable` | Read-only key set, unknown generation, decryption not allowed, the `KeyProvider` failed, or the process runs with `GODEBUG=fips140=only`. |
+| `ErrKeyUnavailable` | Read-only key set, unknown generation, decryption not allowed, or the `KeyProvider` failed. |
 | `ErrEncryptionExpired` | The encryption deadline of the current key was reached. |
 | `ErrAuthenticationFailed` | The value does not authenticate under this `Scope`, record and generation. |
 | `context.Canceled`, `context.DeadlineExceeded` | The context ended. |

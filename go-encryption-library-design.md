@@ -62,7 +62,7 @@ Errors are classified by the following sentinel errors, which the caller tests w
 | ErrInvalidScope | The ID or the key set name is invalid, the key set is not in the ledger, or the identifiers of the record are missing, all empty, malformed or not as many as the Cipher takes |
 | ErrInvalidFormat | Unknown format, or generation 0 |
 | ErrInvalidLength | The plaintext exceeds the limit, or the length of the ciphertext is impossible for a stored value |
-| ErrKeyUnavailable | The key set has no current generation, the generation is not in the ledger, decryption is not permitted, the key could not be resolved, or AES-GCM is not available to the library (GODEBUG=fips140=only) |
+| ErrKeyUnavailable | The key set has no current generation, the generation is not in the ledger, decryption is not permitted, or the key could not be resolved |
 | ErrEncryptionExpired | The current generation has reached its encryption expiry |
 | ErrAuthenticationFailed | The value cannot be authenticated with the given Scope and generation |
 
@@ -85,7 +85,7 @@ For example, the header of generation 1 is 0100000001 in hex. The whole value is
 
 #### Byte specification of v1
 
-The Core targets Go 1.25 or later and manages encryption and decryption in one place. It implements XAES-256-GCM as C2SP specifies it, on top of the standard library: AES-CMAC in counter mode derives a key for the value from the 32-byte real key and the first 12 bytes of the nonce, and AES-256-GCM seals the value under that key and the last 12 bytes. The implementation passes the test vectors of C2SP. An unknown format, generation 0 and an invalid length are refused. With GODEBUG=fips140=only the standard library refuses AES-GCM with a nonce it did not generate; the library then returns ErrKeyUnavailable and cannot be used.
+The Core targets Go 1.25 or later and manages encryption and decryption in one place. It implements XAES-256-GCM as C2SP specifies it, on top of the standard library: AES-CMAC in counter mode derives a key for the value from the 32-byte real key and the first 12 bytes of the nonce, and AES-256-GCM seals the value under that key and the last 12 bytes. The implementation passes the test vectors of C2SP. An unknown format, generation 0 and an invalid length are refused. The standard library generates the last 12 bytes of the nonce itself (NewGCMWithRandomNonce), so the library also works with GODEBUG=fips140=only, where AES-GCM with a nonce of the caller is refused. This is not a claim of FIPS 140-3 compliance: the AES-CMAC key derivation is code of the library, outside the Go Cryptographic Module.
 
 The AAD is the concatenation, in this order, of the fixed ASCII string reseal/v1, the length of Scope.ID in UTF-8 bytes (uint16 BE), Scope.ID, the length of the key set name in the same form, the key set name, and the 5-byte header that is stored. The ID and the name are each 1 to 65535 bytes long, are compared as exact UTF-8, have no terminating NUL and are not normalized implicitly. An ID or a name with invalid UTF-8 is refused. The real key ID is not included in the AAD. Everything except the header is built from trusted configuration. A change of only the name of the storage location can keep the same ID, but a change of the ID or the key set name requires reading with the old configuration and re-encrypting with the new one.
 

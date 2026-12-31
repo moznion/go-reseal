@@ -2,10 +2,28 @@ package sealed
 
 import (
 	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/sha3"
 	"encoding/hex"
 	"testing"
 )
+
+// sealWithNonce seals with a given nonce, which AEAD.seal does not accept. It
+// uses the key derivation of AEAD and the AES-GCM that takes a nonce.
+func sealWithNonce(x *AEAD, nonce *[nonceSize]byte, plaintext, additionalData []byte) ([]byte, error) {
+	var key [KeySize]byte
+	x.valueKey(&key, nonce[:keyNonceSize])
+	block, err := aes.NewCipher(key[:])
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	return gcm.Seal(bytes.Clone(nonce[:]), nonce[keyNonceSize:], plaintext, additionalData), nil
+}
 
 // Test vectors with a fixed nonce: the two of the XAES-256-GCM specification
 // (C2SP), which filippo.io/xaes256gcm and tink-go test as well, and the one
@@ -43,7 +61,7 @@ func TestXAESMatchesTheFixedVectors(t *testing.T) {
 			t.Fatalf("%s: a nonce of %d bytes, %v", name, len(decoded), err)
 		}
 		nonce := [nonceSize]byte(decoded)
-		sealedValue, err := x.sealWith(nil, &nonce, []byte(tc.plaintext), []byte(tc.aad))
+		sealedValue, err := sealWithNonce(x, &nonce, []byte(tc.plaintext), []byte(tc.aad))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -131,7 +149,7 @@ func TestXAESMatchesTheAccumulatedVectors(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			sealedValue, err := x.sealWith(nil, &nonce, plaintext, aad)
+			sealedValue, err := sealWithNonce(x, &nonce, plaintext, aad)
 			if err != nil {
 				t.Fatal(err)
 			}
