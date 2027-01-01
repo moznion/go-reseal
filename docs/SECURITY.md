@@ -1,0 +1,123 @@
+# Threat model
+
+This document states what `reseal` protects, against whom, on which
+assumptions, and what remains possible for an attacker. To report a
+vulnerability, see the [security policy](../SECURITY.md).
+
+Encryption of stored values moves the protection of many values to the
+protection of a few keys. That helps only against attackers who reach the
+values and not the keys, so the model separates the two.
+
+## Overview
+
+```mermaid
+flowchart LR
+    subgraph untrusted [Not trusted]
+        store[(Stored values, backups, replicas)]
+    end
+    subgraph trusted [Trusted]
+        app[Application process with reseal]
+        ledger[(Key ledger or metadata store)]
+        admin[Key administrator]
+        kms[Source of the real keys, such as a KMS]
+    end
+    app <-->|stored values| store
+    admin -->|generations, permissions| ledger
+    admin -->|creates real keys| kms
+    ledger -->|state| app
+    kms -->|real keys| app
+```
+
+Everything that comes from the store of the values is treated as input of an
+attacker. The ledger and the source of the keys are trusted to be honest, but
+not to be reachable or up to date.
+
+## What is protected
+
+| Asset | Protection |
+|---|---|
+| Plaintext | Secret from everyone without the real key |
+| Binding of a value to its purpose, key set, record and generation | A value opens only where it was written for |
+| Real keys | Never in stored values, errors or the tables of `contrib/postgres` in plaintext |
+| Permissions of a key | Nothing is sealed after the deadline, and a revocation takes effect within a bounded time |
+| Readability of old values | No ordinary operation replaces a key or reuses a generation |
+
+## Assumptions
+
+The protection ends where one of these does not hold:
+
+- **The application process and its machine are trusted.** They hold real
+  keys and plaintexts in memory.
+- **Whoever writes the ledger controls the keys.** They decide which
+  generations exist and what each may be used for.
+- **Real keys are 32 random bytes that no untrusted party chose or knows.**
+  XAES-256-GCM is not key-committing: whoever knows two keys can build a value
+  that opens under both.
+- **The random number generator of the system does not repeat its output.**
+  Repeated nonces under one key reveal how plaintexts differ and permit
+  forgeries.
+- **The wall clock is not set back.** The deadline of a generation is a
+  wall-clock time.
+- **The Go standard library is correct** and kept up to date.
+- **The application passes the right identifiers.** The library cannot tell
+  that a value is written for the wrong record.
+
+[operations.md](operations.md#what-the-operator-guarantees) lists what the
+operator has to do to keep the assumptions about keys true.
+
+## Attackers
+
+### Access to the stored values
+
+| The attacker | Cannot | Still can |
+|---|---|---|
+| reads the store, a backup or a replica | read a plaintext, or tell whether two values of the same length are equal | see the length and the generation of each value, and when it changes |
+| writes the store | change a value, or move it to another purpose, key set or record, without an authentication error | delete a value, put back an older value of the same record, and exchange values of an `UnboundCipher` within one `Scope` |
+| submits values and sees the result | obtain a plaintext that does not authenticate, or have another key tried | learn from different errors whether a generation exists and may decrypt, and cause a request to the `KeyProvider` for every value when it does not cache |
+
+An application can close part of the last column: an identifier that the
+store cannot set back detects an older value, one answer for every failure
+hides the cause, and a `KeyProvider` that caches limits the requests.
+
+### Access to the key management
+
+| The attacker | Cannot | Still can |
+|---|---|---|
+| reads the metadata store | obtain a real key | see the key sets, the real key IDs, the permissions and the deadlines |
+| reads the wrapped keys | obtain a real key without the permission to unwrap it | keep a copy that opens if that permission is ever obtained |
+| cuts a process off from the metadata store or KMS | prolong a permission beyond the lease or the cache period | stop encryption and decryption when that time is over |
+| presents an old state of the metadata store | have a running `managed.Engine` go back to an earlier Revision, or a new one go below `MinRevisions` | have it accepted at the start with `NoMinRevisions` |
+| is another role of the same PostgreSQL database, without write access to the tables | have a function, an operator or, with `InSchema`, a temporary table used instead of the real one | what the privileges of the role permit otherwise |
+| presents the wrapped key of one real key as another one | have AWS KMS unwrap it: the real key ID is bound to it | |
+
+### Access to the process or its surroundings
+
+| The attacker | Effect |
+|---|---|
+| reads the memory, a core dump or the swap space of the process | Obtains real keys and plaintexts. Not protected |
+| measures the time of encryption on the same machine | Learns nothing from AES on processors with AES instructions, where it runs in constant time. Without them, and in the WebAssembly module, the time depends on the key |
+| learned a real key | Reads every value of its generation, backups included, and can forge values. A new generation protects new values only |
+| changes a release on its way to the user | The `go` command checks the module against the checksum database. Release files carry attestations; see [Releases](../SECURITY.md#releases) |
+
+## How long a withdrawn permission lasts
+
+| Configuration | A revocation takes effect |
+|---|---|
+| `reseal.Engine` | when every process runs with the new ledger |
+| `managed.Engine` | with the next successful `Refresh`, and at the latest when the lease ends |
+| `contrib/awskms`, when access to every configured KMS key is withdrawn | at the latest when the cache period ends, or `UseWithin` without a cache |
+
+The times assume that the process is not suspended between its last check and
+the seal. A revocation does not reach a plaintext or a key that was copied out
+of the process. An immediate stop needs a block outside the library, for
+example in the database.
+
+## Outside the model
+
+- Hiding lengths, generations, the number of values or access patterns
+- Detecting that a value was deleted or replaced by an older one
+- Protection from the key administrator, or from a compromised application or
+  key management service
+- Protection after a real key was disclosed
+- Compliance with FIPS 140-3: the library works in the FIPS modes of Go, but
+  derives the key of each value with code of its own

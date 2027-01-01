@@ -37,7 +37,8 @@ and the modules under `contrib`. Examples of what counts:
 - key material or plaintext in an error or a log,
 - a statement that the documented schemas should refuse but accept.
 
-Out of scope are properties the design states as accepted, among them:
+Out of scope are properties the design states as accepted; the
+[threat model](docs/SECURITY.md) lists them. Among them:
 the length of a plaintext is visible from its stored value; whoever
 controls the key ledger, the database or the key management service
 controls the keys; a process that keeps running with a wall clock that was
