@@ -42,3 +42,28 @@ func (p *Provider) Pending(keyID string) bool {
 
 // FailureHold is how long a failure is answered without a request.
 const FailureHold = failureHold
+
+// InFlight returns a channel that is closed when the request in flight for
+// the real key is over, and nil without one.
+func (p *Provider) InFlight(keyID string) <-chan struct{} {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e := p.entries[keyID]
+	if e == nil || e.pending == nil {
+		return nil
+	}
+	return e.pending.done
+}
+
+// SharedKey returns a function that reads the key the request in flight for
+// the real key holds for its callers, also after the request is over.
+func (p *Provider) SharedKey(keyID string) func() [keySize]byte {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	r := p.entries[keyID].pending
+	return func() [keySize]byte {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		return r.key
+	}
+}

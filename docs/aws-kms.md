@@ -46,6 +46,17 @@ Wrapped keys can be kept anywhere the processes can read them;
   at the same time share one request. With the cache off (a negative
   `CacheDuration`) every call asks KMS, and a key is used within
   `UseWithin` (10 seconds by default) of its request.
+- A request belongs to none of its callers. A caller whose context ends
+  returns at once, and the request goes on for at most `RequestTimeout` (10
+  seconds by default, never longer than the cache period or `UseWithin`).
+  Its key serves the callers that still wait and the cache. The limit covers
+  `Wrapped`, every KMS key that is asked and the retries of the client.
+- `Wrapped` receives a context with the values of the context of the caller
+  that started the request, but without its cancellation and deadline. It can
+  run after that caller returned, so it must not use, for example, the
+  caller's database transaction. `Wrapped` and the client must return when
+  their context ends: until they do, no other request for the key begins,
+  and callers wait until their own contexts end.
 - A wrapped key is bound to its real key ID and to the KMS key: KMS refuses
   one that is presented for another real key ID. The binding is the
   encryption context `reseal:key_id`, which appears in CloudTrail; pairs of
@@ -56,7 +67,11 @@ Wrapped keys can be kept anywhere the processes can read them;
   them. Copies that were handed to an Engine are not reached, and Go does
   not promise to overwrite freed memory.
 - Failures are reported as `awskms.ErrUnavailable` without the error of
-  AWS, which `Config.OnError` receives.
+  AWS, which `Config.OnError` receives. A request that reaches
+  `RequestTimeout` has failed, and so has one in which `Wrapped` or the
+  client panicked; a caller that gave up is no failure. After a failed
+  request the Provider fails for a second without asking KMS. `OnError` is
+  called also when no caller waits any more.
 
 ## Taking the keys away
 

@@ -431,6 +431,70 @@
     "new": ""
   },
   {
+    "name": "awskms: a request ends with the context of the caller that started it",
+    "module": "contrib/awskms",
+    "file": "contrib/awskms/provider.go",
+    "old": "go p.run(context.WithoutCancel(ctx), ",
+    "new": "go p.run(ctx, ",
+    "run": "TestAbandoned|TestSlowKMS|TestOutage"
+  },
+  {
+    "name": "awskms: a request has no time limit",
+    "module": "contrib/awskms",
+    "file": "contrib/awskms/provider.go",
+    "old": "ctx, cancel := context.WithTimeout(ctx, p.timeout)",
+    "new": "ctx, cancel := context.WithCancel(ctx)",
+    "run": "TestRequestContext"
+  },
+  {
+    "name": "awskms: a request may take longer than the period",
+    "module": "contrib/awskms",
+    "file": "contrib/awskms/provider.go",
+    "old": "timeout: min(timeout, use)",
+    "new": "timeout: timeout",
+    "run": "TestRequestTimeout"
+  },
+  {
+    "name": "awskms: a failure is not reported when no caller waits",
+    "module": "contrib/awskms",
+    "file": "contrib/awskms/provider.go",
+    "old": "\treturn cause\n}",
+    "new": "\tif r.waiting == 0 {\n\t\treturn nil\n\t}\n\treturn cause\n}",
+    "run": "TestAbandoned|TestOutage"
+  },
+  {
+    "name": "awskms: a request keeps its key although no caller waits",
+    "module": "contrib/awskms",
+    "file": "contrib/awskms/provider.go",
+    "old": "\t\tif r.waiting > 0 {",
+    "new": "\t\tif true {",
+    "run": "TestRequestKeepsNoKeyWithoutACache"
+  },
+  {
+    "name": "awskms: the last caller leaves the key in the request",
+    "module": "contrib/awskms",
+    "file": "contrib/awskms/provider.go",
+    "old": "\tif r.waiting == 0 {",
+    "new": "\tif false {",
+    "run": "TestRequestKeepsNoKeyWithoutACache"
+  },
+  {
+    "name": "awskms: OnError receives the value of a panic",
+    "module": "contrib/awskms",
+    "file": "contrib/awskms/provider.go",
+    "old": "with a value of type %T in %s",
+    "new": "with a value of type %v in %s",
+    "run": "TestPanicDoesNotBlockTheKey"
+  },
+  {
+    "name": "awskms: a request that ends with runtime.Goexit counts as a success",
+    "module": "contrib/awskms",
+    "file": "contrib/awskms/provider.go",
+    "old": "\tcause := errExited\n",
+    "new": "\tvar cause error\n\t_ = errExited\n",
+    "run": "TestPanicDoesNotBlockTheKey"
+  },
+  {
     "name": "managed: a real key ID may come with another key",
     "module": ".",
     "file": "managed/engine.go",
