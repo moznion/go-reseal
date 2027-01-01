@@ -36,13 +36,14 @@ one statement per `Load`.
 
   ```sql
   SELECT key_name, version, status
-  FROM encryption_key_versions
+  FROM reseal.encryption_key_versions -- the schema of the tables
   WHERE key_id = 'pii-key-001'
   ORDER BY key_name, version;
   ```
 
-  The query covers this database only. Check other databases and static
-  ledgers that name the real key as well.
+  The query covers the tables of one schema. Repeat it for every other
+  schema and database that holds such tables, and check static ledgers as
+  well.
 - An `INSERT` of a generation has to name its `status`; there is no default.
   Add a new generation as `decrypt_only`.
 - To switch the current generation, set the `status` of the old row to
