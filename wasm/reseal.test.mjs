@@ -127,22 +127,35 @@ test("no operation changes its inputs", () => {
   assert.ok(Buffer.from(stored).equals(Buffer.from(shared)));
 });
 
-test("without random bytes nothing is sealed, and the instance is not used again", async (t) => {
-  let fail = false;
-  const getImportObject = WASI.prototype.getImportObject;
-  t.mock.method(WASI.prototype, "getImportObject", function () {
-    const { wasi_snapshot_preview1: wasi } = getImportObject.call(this);
-    const random_get = (...args) => (fail ? 52 : wasi.random_get(...args));
-    return { wasi_snapshot_preview1: { ...wasi, random_get } };
+// The module writes a stack trace to stderr and stops with a trap. The Go
+// runtime can run out of its own stack while it does, and then calls itself
+// until the engine ends it with a RangeError. That is rare, so the second case
+// raises the error itself.
+const overflow = "Maximum call stack size exceeded";
+for (const [end, failing] of Object.entries({
+  "a trap": () => 52,
+  "a stack overflow": () => { throw new RangeError(overflow); },
+})) {
+  test(`without random bytes nothing is sealed, and the instance is not used again: ${end}`, async (t) => {
+    let fail = false;
+    const getImportObject = WASI.prototype.getImportObject;
+    t.mock.method(WASI.prototype, "getImportObject", function () {
+      const { wasi_snapshot_preview1: wasi } = getImportObject.call(this);
+      const random_get = (...args) => (fail ? failing() : wasi.random_get(...args));
+      return { wasi_snapshot_preview1: { ...wasi, random_get } };
+    });
+    const broken = await Reseal.load(wasm);
+    const stored = broken.encrypt(scope(), 1, "alice");
+    fail = true;
+    assert.throws(
+      () => broken.encrypt(scope(), 1, "alice"),
+      (error) => error instanceof WebAssembly.RuntimeError || (error instanceof RangeError && error.message === overflow),
+    );
+    fail = false;
+    assert.throws(() => broken.decrypt(scope(), stored), /load it again/);
+    assert.equal(reseal.decrypt(scope(), stored).toString(), "alice");
   });
-  const broken = await Reseal.load(wasm);
-  const stored = broken.encrypt(scope(), 1, "alice");
-  fail = true; // the module now writes a stack trace to stderr and stops
-  assert.throws(() => broken.encrypt(scope(), 1, "alice"), WebAssembly.RuntimeError);
-  fail = false;
-  assert.throws(() => broken.decrypt(scope(), stored), /load it again/);
-  assert.equal(reseal.decrypt(scope(), stored).toString(), "alice");
-});
+}
 
 test("a module with another version of the interface is refused", async (t) => {
   const instantiate = WebAssembly.instantiate;
