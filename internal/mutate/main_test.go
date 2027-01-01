@@ -157,3 +157,47 @@ func TestFine(t *testing.T) {
 		t.Errorf("a list with an invalid selector: %d not killed and no error", failed)
 	}
 }
+
+// The tests of this command fail on every change of a mutated text. They
+// do not count as tests that notice a mutation.
+func TestOwnTestsDoNotKill(t *testing.T) {
+	root := t.TempDir()
+	write := func(name, content string) string {
+		t.Helper()
+		path := filepath.Join(root, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	module, ok := strings.CutSuffix(self, "/internal/mutate")
+	if !ok {
+		t.Fatalf("self is %q", self)
+	}
+	write("go.mod", "module "+module+"\n\ngo 1.25\n")
+	file := write("m.go", "package m\n\nfunc Limit() int { return 3 }\n")
+	write("m_test.go", "package m\n\nimport \"testing\"\n\nfunc TestNothing(t *testing.T) {}\n")
+	write("internal/mutate/main_test.go", `package main
+
+import (
+	"testing"
+
+	m "`+module+`"
+)
+
+func TestApplies(t *testing.T) {
+	if m.Limit() != 3 {
+		t.Fatal("the text was replaced")
+	}
+}
+`)
+	got, detail, err := newRunner(time.Minute).try(t.Context(), mutation{
+		Name: "unnoticed", Module: root, File: file, Old: "return 3", New: "return 4",
+	})
+	if err != nil || got != survived {
+		t.Fatalf("got %q, %v, want %q\n%s", got, err, survived, detail)
+	}
+}

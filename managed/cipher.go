@@ -51,7 +51,8 @@ func (c *Cipher) bind(ids []reseal.Identifier) (reseal.Scope, error) {
 //
 // When a Refresh replaces the state while Encrypt waits for the key, Encrypt
 // starts over with the new state, also when the previous key could not be
-// resolved.
+// resolved. When that happens three times in one call, it fails with
+// reseal.ErrKeyUnavailable.
 //
 // Errors: those of reseal.Cipher.Encrypt, ErrLeaseExpired and ErrClosed.
 func (c *Cipher) Encrypt(ctx context.Context, plaintext []byte, record ...reseal.Identifier) ([]byte, error) {

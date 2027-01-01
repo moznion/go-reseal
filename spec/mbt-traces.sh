@@ -10,7 +10,7 @@
 # Engines).
 #
 # The first form writes <directory>/<model>_<n>.itf.json; replay them with
-#   RESEAL_MBT_DIR=<directory> go test -run 'FollowsThe.*Model' ./managed/
+#   RESEAL_MBT_DIR=<directory> go test -run 'Follows?The.*Model' ./managed/
 # The second form packs the traces of a model in such a directory into the
 # file the tests read by default, managed/testdata/mbt/<model>.json.gz.
 set -eu

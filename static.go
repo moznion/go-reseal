@@ -151,8 +151,8 @@ type Engine struct {
 // a key set has more than one KeyCurrent row. A KeyCurrent row additionally
 // requires a non-zero ExpiresAt.
 //
-// A key set without a KeyCurrent row is read-only: Encrypt and Reencrypt fail
-// with ErrKeyUnavailable. An ExpiresAt in the past is accepted so that a
+// A key set without a KeyCurrent row is read-only: Encrypt, Reencrypt and
+// NeedsRotation fail with ErrKeyUnavailable. An ExpiresAt in the past is accepted so that a
 // process can restart and keep decrypting after the deadline.
 //
 // NewStatic resolves no keys. It cannot verify the ledger against earlier

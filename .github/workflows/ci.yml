@@ -31,6 +31,7 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ matrix.go }}
+      # gofmt takes the files of every module, not only of this one.
       - name: Format check
         run: |
           gofmt -l . | tee /tmp/fmt.out
@@ -191,10 +192,6 @@ jobs:
         with:
           go-version: stable
           cache-dependency-path: contrib/postgres/integration/go.sum
-      - name: Format check
-        run: |
-          gofmt -l . | tee /tmp/fmt.out
-          test ! -s /tmp/fmt.out
       - name: Vet
         run: go vet ./...
       - name: staticcheck
@@ -246,10 +243,6 @@ jobs:
         with:
           go-version: stable
           cache-dependency-path: contrib/awskms/go.sum
-      - name: Format check
-        run: |
-          gofmt -l . | tee /tmp/fmt.out
-          test ! -s /tmp/fmt.out
       - name: Vet
         run: go vet ./...
       - name: staticcheck
@@ -309,12 +302,30 @@ jobs:
             contrib/awskms/testdata/fuzz/
           if-no-files-found: ignore
 
+  # The models are checked in several jobs that run side by side. This job
+  # is the check that branch protection requires: it passes only when
+  # model-checks and model-traces passed.
   model:
     name: Quint model
+    needs: [model-checks, model-traces]
+    # Without always() a failed job would skip this one, and a skipped job
+    # counts as a passed check.
+    if: always()
     runs-on: ubuntu-latest
-    # The models are checked in three jobs that run side by side. The
-    # longest takes about 15 minutes on an ordinary run and about 22 on a
-    # slow runner, so the limit does not end it.
+    timeout-minutes: 5
+    steps:
+      - name: Both jobs passed
+        env:
+          CHECKS: ${{ needs.model-checks.result }}
+          TRACES: ${{ needs.model-traces.result }}
+        run: |
+          echo "model-checks: $CHECKS, model-traces: $TRACES"
+          test "$CHECKS" = success
+          test "$TRACES" = success
+
+  model-checks:
+    name: Quint model (checks)
+    runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
       # The one place of this job that names the Quint version: the command
@@ -388,6 +399,33 @@ jobs:
           spec/expect-violation.sh leaseFromAnswer leaseIsBounded 'leaseUntil: [0-9]+'
           spec/expect-violation.sh leaseAppliesOlder revisionNeverGoesBack 'wentBack: true'
           spec/expect-violation.sh leaseForgetsRefusal contradictionsStop 'sealedInConflict: true'
+
+  model-traces:
+    name: Quint model (traces)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      # The one place of this job that names the Quint version: the command
+      # and the cache key below are both built from it.
+      QUINT_VERSION: "0.35.1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      # Quint downloads its evaluator from GitHub releases into ~/.quint on
+      # first use; the unauthenticated download is rate limited. This job
+      # does not run quint verify, so it never has Apalache and must not
+      # save the cache: the jobs that do would then miss it on every run.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.quint
+          key: quint-${{ env.QUINT_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+      # spec/mbt-traces.sh runs Quint as $QUINT.
+      - name: Set the Quint command
+        run: echo "QUINT=npx --yes @informalsystems/quint@${QUINT_VERSION}" >> "$GITHUB_ENV"
       # Model-based tests: the Engine replays runs of the lease model and
       # must hold the model's state after every step. The repository carries a fixed set
       # of traces for go test; these are new ones on every run.
@@ -484,8 +522,8 @@ jobs:
       # assumption at a time: two key sets that share the real keys, a wall
       # clock that is set back, and an encryption deadline that is reached.
       # One size has both the deadline and the clock. TLC explores every
-      # reachable state of each; the simulations cover larger sizes and all
-      # of it at once.
+      # reachable state of each; the simulation covers a larger size. The job
+      # model-joined-everything simulates all of it at once.
       - name: Verify the joined model with two key sets
         run: $QUINT verify spec/managed.qnt --main=managedTwoSets --invariant=safety --backend=tlc
       - name: Verify the joined model with a wall clock that is set back
@@ -496,8 +534,6 @@ jobs:
         run: $QUINT verify spec/managed.qnt --main=managedDeadlineClock --invariant=safety --backend=tlc
       - name: Simulate the joined model with two key sets and two processes
         run: $QUINT run spec/managed.qnt --main=managedTwoSetsLarge --invariant=safety --max-steps=40 --max-samples=200000
-      - name: Simulate the joined model with everything at once
-        run: $QUINT run spec/managed.qnt --main=managedEverything --invariant=safety --max-steps=40 --max-samples=200000
       # neverSealsInTheSecondSet is no property of the system; its violation
       # shows that the model seals in the second key set.
       - name: The extended joined model reaches its cases, and its variants violate their properties
@@ -508,3 +544,34 @@ jobs:
           spec/expect-violation.sh managedTwoSets neverSealsInTheSecondSet 'sealedSecondSet = TRUE'
           spec/expect-violation.sh managedWallClockOnly sealsUseTheAppliedState 'sealedLate = TRUE'
           spec/expect-violation.sh managedDeadlineNotRechecked sealsBeforeTheDeadline 'sealedAfterDeadline = TRUE'
+
+  # The longest simulation, in a job of its own so that it runs beside
+  # model-joined-extended.
+  model-joined-everything:
+    name: Quint model (joined, everything)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      # The one place of this job that names the Quint version: the command
+      # and the cache key below are both built from it.
+      QUINT_VERSION: "0.35.1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      # Quint downloads its evaluator from GitHub releases into ~/.quint on
+      # first use; the unauthenticated download is rate limited. This job
+      # does not run quint verify, so it never has Apalache and must not
+      # save the cache: the jobs that do would then miss it on every run.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.quint
+          key: quint-${{ env.QUINT_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+      # The step below runs Quint as $QUINT.
+      - name: Set the Quint command
+        run: echo "QUINT=npx --yes @informalsystems/quint@${QUINT_VERSION}" >> "$GITHUB_ENV"
+      - name: Simulate the joined model with everything at once
+        run: $QUINT run spec/managed.qnt --main=managedEverything --invariant=safety --max-steps=40 --max-samples=200000

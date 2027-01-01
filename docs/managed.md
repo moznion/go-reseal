@@ -63,7 +63,7 @@ defer engine.Close()
 - An answer that leaves out a key set extends the lease of the key sets it
   contains and of no other; `Refresh` then returns an error.
 - A state that contradicts the applied one is not applied, and encryption
-  for that key set stops until a still higher `Revision` arrives without a
+  for that key set stops (`reseal.ErrKeyUnavailable`) until a still higher `Revision` arrives without a
   contradiction. That is the applied `Revision` with other content, or a
   higher `Revision` in which a known generation is missing or names
   another real key. A generation keeps its real key and stays in its key
@@ -73,9 +73,11 @@ defer engine.Close()
   `Refresh` and `NewEngine` return an error.
 - With a `PollInterval` the Engine calls `Refresh` in the background. Each
   wait is 90% to 100% of the interval, so that processes started together do
-  not all ask at once. After a failure it tries again sooner, from 100 ms
-  doubling up to the interval, and to 30 seconds at most. When a lease is shorter than that — the store
-  can shorten it — the Engine refreshes `LoadTimeout` before the lease ends,
+  not all ask at once. After a failure it tries again sooner: it
+  takes a random time between half and all of a delay that is 100 ms at first
+  and doubles with every further failure up to 30 seconds, and waits for that
+  time or for the interval, whichever is shorter. When a lease is shorter than that — the store can
+  shorten it — the Engine refreshes `LoadTimeout` before the lease ends,
   also when a `Refresh` by the caller shortened it meanwhile. Keep
   `LoadTimeout` well below the lease: when it is almost as long, the Engine
   asks the store about every 100 ms. With
@@ -87,6 +89,9 @@ defer engine.Close()
   then it keeps sealing with the previous generation, for at most the rest
   of its lease. A revocation that must take effect at once needs a block
   outside the library, for example in the database.
+- `Status` reports the applied `Revision`, the current generation, the end of
+  the lease and whether the store contradicted the applied state, for
+  monitoring.
 - Encrypting and decrypting never call the store. The stored format is the
   one of the core: values written by either Engine are read by the other.
 
@@ -103,7 +108,7 @@ that state, with the generations and permissions of that time.
   refused: `NewEngine` fails with `ErrStoreUnavailable`.
 - Pass 1 for a key set that no process has read yet.
 - `NoMinRevisions: true` accepts every Revision at the start and gives the
-  check up. `NewEngine` fails with `ErrInvalidConfig` when a key set has no
+  check up. `NewEngine` fails with `managed.ErrInvalidConfig` when a key set has no
   entry and `NoMinRevisions` is not set, and when both are given.
 
 ## A store of your own

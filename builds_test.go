@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"os"
 	"testing"
+
+	"github.com/moznion/go-reseal/internal/unboundtest"
 )
 
 // A build with GOEXPERIMENT=boringcrypto and one without it read each
@@ -23,7 +25,7 @@ func TestValuesOfAnotherBuild(t *testing.T) {
 	if out != "" {
 		var values [][]byte
 		for _, plaintext := range plaintexts {
-			value, err := encryptOn(ctx, e, emailScope, plaintext)
+			value, err := unboundtest.Encrypt(ctx, e, emailScope, plaintext)
 			noErr(t, err)
 			values = append(values, value)
 		}
@@ -40,7 +42,7 @@ func TestValuesOfAnotherBuild(t *testing.T) {
 			t.Fatalf("%d values, want %d", len(values), len(plaintexts))
 		}
 		for i, value := range values {
-			plaintext, err := decryptOn(ctx, e, emailScope, value)
+			plaintext, err := unboundtest.Decrypt(ctx, e, emailScope, value)
 			noErr(t, err)
 			if !bytes.Equal(plaintext, plaintexts[i]) {
 				t.Fatalf("value %d: %x", i, plaintext)

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/moznion/go-reseal"
+	"github.com/moznion/go-reseal/internal/unboundtest"
 )
 
 // These two types are what a consuming code generator declares on its side.
@@ -56,7 +57,7 @@ func TestConsumerContract(t *testing.T) {
 	// From a Scope that BoundTo built to the Cipher of the consumer.
 	record, err := emailScope.BoundTo("user-42")
 	noErr(t, err)
-	direct, err := encryptOn(ctx, e, record, []byte("alice"))
+	direct, err := unboundtest.Encrypt(ctx, e, record, []byte("alice"))
 	noErr(t, err)
 	pt, err := email.Decrypt(ctx, direct, reseal.ID("user", "user-42"))
 	noErr(t, err)
@@ -69,7 +70,7 @@ func TestConsumerContract(t *testing.T) {
 	if len(bound) == 0 {
 		t.Fatal("ciphertext must not be empty")
 	}
-	pt, err = decryptOn(ctx, e, record, bound)
+	pt, err = unboundtest.Decrypt(ctx, e, record, bound)
 	noErr(t, err)
 	if string(pt) != "bob" {
 		t.Fatalf("got %q", pt)

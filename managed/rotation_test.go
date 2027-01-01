@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/moznion/go-reseal"
+	"github.com/moznion/go-reseal/internal/unboundtest"
 	"github.com/moznion/go-reseal/managed"
 )
 
@@ -244,7 +245,7 @@ func TestRotationStopAndTheEngine(t *testing.T) {
 	if d := evaluate(t, policy, activated, clock.Now(), 1); d.Action != managed.RotationStop {
 		t.Fatalf("%+v", d)
 	}
-	if _, err := encryptOn(ctx, e, email, []byte("after")); !errors.Is(err, reseal.ErrEncryptionExpired) {
+	if _, err := unboundtest.Encrypt(ctx, e, email, []byte("after")); !errors.Is(err, reseal.ErrEncryptionExpired) {
 		t.Fatalf("after the deadline: %v", err)
 	}
 	mustDecrypt(t, e, email, ct, "before")

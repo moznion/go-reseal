@@ -158,14 +158,7 @@ const permanentWrappedKeys = "(SELECT c.relpersistence OPERATOR(pg_catalog.=) 'p
 // [ErrNotPermanent], and adds nothing, when the table is not a permanent
 // one.
 func (s *WrappedKeyStore) insert(ctx context.Context, what string, none error, query string, args ...any) error {
-	// One connection for the whole transaction. PostgreSQL has no level
-	// that reads uncommitted rows, so the connection needs no check.
-	conn, err := s.db.Conn(ctx)
-	if err != nil {
-		return fmt.Errorf("reseal/postgres: %s: %w", what, err)
-	}
-	defer func() { _ = conn.Close() }()
-	tx, err := conn.BeginTx(ctx, nil)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("reseal/postgres: %s: %w", what, err)
 	}

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/moznion/go-reseal"
+	"github.com/moznion/go-reseal/internal/unboundtest"
 )
 
 // The library works in both FIPS modes of the standard library, "on" and
@@ -42,9 +43,9 @@ func TestFIPSModes(t *testing.T) {
 		Keys:     keysOf(map[string]byte{"k": 1}),
 	})
 	noErr(t, err)
-	stored, err := encryptOn(ctx, e, emailScope, []byte("alice"))
+	stored, err := unboundtest.Encrypt(ctx, e, emailScope, []byte("alice"))
 	noErr(t, err)
-	pt, err := decryptOn(ctx, e, emailScope, stored)
+	pt, err := unboundtest.Decrypt(ctx, e, emailScope, stored)
 	noErr(t, err)
 	if string(pt) != "alice" {
 		t.Fatalf("round trip: %q", pt)
@@ -53,7 +54,7 @@ func TestFIPSModes(t *testing.T) {
 	// A forged value is still told apart from a mode that refuses to work.
 	forged := bytes.Clone(stored)
 	forged[len(forged)-1] ^= 1
-	pt, err = decryptOn(ctx, e, emailScope, forged)
+	pt, err = unboundtest.Decrypt(ctx, e, emailScope, forged)
 	wantErr(t, err, reseal.ErrAuthenticationFailed)
 	if pt != nil {
 		t.Fatal("partial plaintext")
@@ -62,7 +63,7 @@ func TestFIPSModes(t *testing.T) {
 	// A value written elsewhere, with a fixed nonce, is read.
 	e, err = reseal.NewStatic(reseal.StaticConfig{Metadata: []reseal.KeyMetadata{ro("pii", "fixed", 256)}, Keys: fixedKey()})
 	noErr(t, err)
-	pt, err = decryptOn(ctx, e, emailScope, unhex(t, fixedCiphertextHex))
+	pt, err = unboundtest.Decrypt(ctx, e, emailScope, unhex(t, fixedCiphertextHex))
 	noErr(t, err)
 	if string(pt) != "alice" {
 		t.Fatalf("test vector: %q", pt)

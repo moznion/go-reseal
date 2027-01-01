@@ -28,8 +28,9 @@ releases receive no separate fixes.
 
 ## Scope
 
-In scope are the modules of this repository: the root module, `managed`,
-and the modules under `contrib`. Examples of what counts:
+In scope are the modules of this repository: the root module, with the
+package `managed` and the WebAssembly module, and the modules under
+`contrib`. Examples of what counts:
 
 - a stored value that decrypts under another key set, scope or generation
   than the one it was encrypted for,
@@ -93,7 +94,9 @@ released together at one version, from a commit on `main` that
 `.github/scripts/pin-modules.sh` prepared: it requires the modules of the
 repository at that version and has no `replace` directive for them. The
 core is tagged first, since the other modules download it. The `Release`
-workflow refuses a tag on any other kind of commit.
+workflow refuses a tag on a commit that is not on `main` or whose module has
+a `replace` directive. It does not compare the versions the module requires
+with the tag.
 
 The `Supply chain` workflow rehearses this for every change without
 publishing anything (`.github/scripts/release-rehearsal.sh`): it pins a copy

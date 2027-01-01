@@ -53,7 +53,10 @@ one statement per `Load`.
   schema and database that holds such tables, and check static ledgers as
   well.
 - An `INSERT` of a generation has to name its `status`; there is no default.
-  Add a new generation as `decrypt_only`.
+  Add a new generation as `decrypt_only`. A `current` generation needs its
+  encryption deadline in `expires_at`.
+- `lease_seconds` of a key set shortens the lease of its state below
+  `EngineConfig.LeaseDuration`; `NULL` leaves it as it is.
 - To switch the current generation, set the `status` of the old row to
   `decrypt_only` and then that of the new one to `current`, in one
   transaction. To change a key set only if
@@ -107,6 +110,11 @@ wrapped, err = store.Load(ctx, "pii-key-001")            // every process: the n
   the table refuses every UPDATE and DELETE. To destroy a real key, its
   earlier wrapped keys count too: see
   [Destroying a real key](operations.md#destroying-a-real-key).
+- Give the role of the processes `SELECT` on the table and nothing else, and
+  the administrator's role `SELECT` and `INSERT`: `Add`, `Replace` and the
+  trigger read the table as well.
+- The store fails with `postgres.ErrNotPermanent` when the table name resolves
+  to a temporary or an unlogged table.
 - The store does not interpret the bytes and needs no key management
   service. A wrapped key is useless without the service that unwraps it,
   so it may live in the same database as the data and be read from a

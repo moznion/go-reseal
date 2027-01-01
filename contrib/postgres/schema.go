@@ -22,14 +22,14 @@ type options struct {
 // schema of the search_path, cannot stand in for it.
 //
 // The name is used as it is written, also in upper case, as a quoted
-// identifier. It must be non-empty UTF-8 without NUL, quote or backslash
-// characters; the constructor fails with [ErrInvalidArgument] otherwise.
+// identifier. It must be non-empty UTF-8 without NUL, single quote or
+// backslash characters; the constructor fails with [ErrInvalidArgument] otherwise.
 // Create the tables in the same schema: run the DDL with that schema as
 // the only one of the search_path.
 func InSchema(name string) Option {
 	return func(o *options) {
 		if name == "" || !utf8.ValidString(name) || strings.ContainsAny(name, "\x00'\\") {
-			o.err = fmt.Errorf("%w: a schema name must be non-empty UTF-8 without NUL, quote or backslash", ErrInvalidArgument)
+			o.err = fmt.Errorf("%w: a schema name must be non-empty UTF-8 without NUL, single quote or backslash", ErrInvalidArgument)
 			return
 		}
 		o.schema = name

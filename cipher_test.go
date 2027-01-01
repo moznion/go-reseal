@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/moznion/go-reseal"
+	"github.com/moznion/go-reseal/internal/unboundtest"
 )
 
 // userRecord returns the identifiers of a record that is made up of a
@@ -65,7 +66,7 @@ func TestCipherBindsToTheRecord(t *testing.T) {
 			"other names": func() ([]byte, error) {
 				return renamed.Decrypt(ctx, ct, reseal.ID("organization", "tenant-1"), reseal.ID("member", "alice"))
 			},
-			"the Scope directly": func() ([]byte, error) { return decryptOn(ctx, e, scope, ct) },
+			"the Scope directly": func() ([]byte, error) { return unboundtest.Decrypt(ctx, e, scope, ct) },
 		} {
 			if pt, err := decrypt(); err != nil || string(pt) != "v" {
 				t.Fatalf("%s, read with %s: %q, %v", what, name, pt, err)
@@ -83,7 +84,7 @@ func TestCipherBindsToTheRecord(t *testing.T) {
 				t.Fatal("partial result")
 			}
 		}
-		_, err := decryptOn(ctx, e, emailScope, ct)
+		_, err := unboundtest.Decrypt(ctx, e, emailScope, ct)
 		wantErr(t, err, reseal.ErrAuthenticationFailed)
 	}
 	ct, err := c.Encrypt(ctx, []byte("v"), alice...)
@@ -98,7 +99,7 @@ func TestCipherBindsToTheRecord(t *testing.T) {
 	again, err = c.Reencrypt(ctx, ct, reversed...)
 	noErr(t, err)
 	open("Reencrypt in another order", again)
-	direct, err := encryptOn(ctx, e, scope, []byte("v"))
+	direct, err := unboundtest.Encrypt(ctx, e, scope, []byte("v"))
 	noErr(t, err)
 	open("a bound Scope", direct)
 	if !slices.Equal(alice, userRecord("tenant-1", "alice")) || !slices.Equal(reversed, []reseal.Identifier{alice[1], alice[0]}) {
@@ -106,7 +107,7 @@ func TestCipherBindsToTheRecord(t *testing.T) {
 	}
 
 	// A value without a record does not open as the value of one.
-	unbound, err := encryptOn(ctx, e, emailScope, []byte("v"))
+	unbound, err := unboundtest.Encrypt(ctx, e, emailScope, []byte("v"))
 	noErr(t, err)
 	_, err = c.Decrypt(ctx, unbound, alice...)
 	wantErr(t, err, reseal.ErrAuthenticationFailed)

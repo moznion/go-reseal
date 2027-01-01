@@ -102,8 +102,8 @@ value with AES-CMAC code of its own, outside the Go Cryptographic Module.
 It also works in programs built with `GOEXPERIMENT=boringcrypto`. Programs
 built with and without it read each other's values.
 
-A key set without a `KeyCurrent` row is read-only: `Decrypt` works, `Encrypt`
-and `Reencrypt` fail with `ErrKeyUnavailable`.
+A key set without a `KeyCurrent` row is read-only: `Decrypt` works, `Encrypt`,
+`Reencrypt` and `NeedsRotation` fail with `ErrKeyUnavailable`.
 
 Runnable versions of the snippets on this page are in
 [`example_test.go`](example_test.go).
@@ -181,10 +181,10 @@ Classify errors with `errors.Is`:
 | Error | Meaning |
 |---|---|
 | `ErrInvalidConfig` | `NewStatic` rejected the configuration. |
-| `ErrInvalidScope` | Malformed `ID` or `KeyName`, a `KeyName` not in the ledger, or a record whose identifiers are all empty, malformed or not exactly those the `Cipher` takes. |
+| `ErrInvalidScope` | Malformed `ID` or `KeyName`, a `KeyName` not in the ledger, names for `Engine.For` that are missing, empty or repeated, or a record whose identifiers are all empty, malformed or not exactly those the `Cipher` takes. |
 | `ErrInvalidFormat` | Unknown format version, or generation 0. |
 | `ErrInvalidLength` | Plaintext above 1 MiB, or an impossible ciphertext length. |
-| `ErrKeyUnavailable` | Read-only key set, unknown generation, decryption not allowed, or the `KeyProvider` failed or returned a key of 32 zero bytes. |
+| `ErrKeyUnavailable` | Read-only key set, unknown generation, decryption not allowed, or the `KeyProvider` failed, returned a key of 32 zero bytes or, for encryption, another key than the `KeyID` sealed with before. |
 | `ErrEncryptionExpired` | The encryption deadline of the current key was reached. |
 | `ErrAuthenticationFailed` | The value does not authenticate under this `Scope`, record and generation. |
 | `context.Canceled`, `context.DeadlineExceeded` | The context ended. |
@@ -241,7 +241,7 @@ The value then decrypts only for the same purpose and the same identifiers;
 anywhere else `Decrypt` fails with `ErrAuthenticationFailed`. Every
 identifier is authenticated with its length, so that `("ab", "c")` and
 `("a", "bc")` are different records. Use identifiers that never change; with
-the purpose and the lengths they are at most 65535 bytes. They are
+the purpose, the lengths and a fixed prefix they are at most 65535 bytes. They are
 authenticated, not stored: the reader supplies them again.
 
 - A call may give the identifiers in any order. One that leaves out a name,

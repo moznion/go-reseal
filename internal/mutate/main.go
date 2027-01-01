@@ -5,7 +5,9 @@
 // applies the replacement, runs the tests of the module, and restores the
 // file. A mutation is killed when a test fails on it: a test that reports
 // a failure, or one that was running when its test binary ended in a panic
-// or at its time limit. The command fails when
+// or at its time limit. The tests of this command are left out: one of them
+// fails on every change of a mutated text, whether or not a test of the
+// library notices the bug. The command fails when
 //
 //   - the tests pass with a mutation in place (it survived),
 //   - the text to replace is not in the file exactly once, so that a change
@@ -31,6 +33,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -120,27 +123,56 @@ func run(ctx context.Context, list, module string, timeout time.Duration) (faile
 	return failed, nil
 }
 
+// self is the import path of this command.
+const self = "github.com/moznion/go-reseal/internal/mutate"
+
 // runner runs the tests for the mutations of one list.
 type runner struct {
 	timeout time.Duration
+	// packages holds, per module, the packages whose tests run.
+	packages map[string][]string
 	// checked holds, per module and selector, whether the tests pass
 	// without a mutation.
 	checked map[[2]string]error
 }
 
 func newRunner(timeout time.Duration) *runner {
-	return &runner{timeout: timeout, checked: map[[2]string]error{}}
+	return &runner{timeout: timeout, packages: map[string][]string{}, checked: map[[2]string]error{}}
+}
+
+// tested returns the packages of a module without the one of this command,
+// whose tests read the source of the others.
+func (r *runner) tested(ctx context.Context, module string) ([]string, error) {
+	module = filepath.Clean(module)
+	if packages, ok := r.packages[module]; ok {
+		return packages, nil
+	}
+	cmd := exec.CommandContext(ctx, "go", "list", "./...")
+	cmd.Dir = module
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("list the packages of %s: %w\n%s", module, err, indent(stderr.String()))
+	}
+	packages := slices.DeleteFunc(strings.Fields(string(out)), func(path string) bool { return path == self })
+	if len(packages) == 0 {
+		// go test without a package would test the directory instead.
+		return nil, fmt.Errorf("%s has no package to test", module)
+	}
+	r.packages[module] = packages
+	return packages, nil
 }
 
 // baseline runs the tests a mutation selects on the unchanged source. They
 // have to pass, and at least one test has to run: otherwise a failure with
 // the mutation in place would say nothing about the mutation.
-func (r *runner) baseline(ctx context.Context, m mutation) error {
+func (r *runner) baseline(ctx context.Context, m mutation, packages []string) error {
 	key := [2]string{filepath.Clean(m.Module), m.Run}
 	if err, ok := r.checked[key]; ok {
 		return err
 	}
-	res := goTest(ctx, m.Module, r.timeout+time.Minute, r.args(m)...)
+	res := goTest(ctx, m.Module, r.timeout+time.Minute, packages, r.args(m)...)
 	var err error
 	switch {
 	case ctx.Err() != nil:
@@ -178,7 +210,11 @@ func (r *runner) try(ctx context.Context, m mutation) (outcome, detail string, e
 	if n := strings.Count(string(source), m.Old); n != 1 {
 		return stale, fmt.Sprintf("the text to replace occurs %d times in %s", n, m.File), nil
 	}
-	if err := r.baseline(ctx, m); err != nil {
+	packages, err := r.tested(ctx, m.Module)
+	if err != nil {
+		return "", "", err
+	}
+	if err := r.baseline(ctx, m, packages); err != nil {
 		return "", "", err
 	}
 	info, err := os.Stat(m.File)
@@ -196,13 +232,13 @@ func (r *runner) try(ctx context.Context, m mutation) (outcome, detail string, e
 
 	// The mutated source must compile, with its tests: a mutation that
 	// does not is no statement about them. Nothing of it runs here.
-	if res := goTest(ctx, m.Module, r.timeout, "-c", "-o", os.DevNull); res.err != nil {
+	if res := goTest(ctx, m.Module, r.timeout, packages, "-c", "-o", os.DevNull); res.err != nil {
 		if ctx.Err() != nil {
 			return "", "", ctx.Err()
 		}
 		return broken, res.output, nil
 	}
-	res := goTest(ctx, m.Module, r.timeout+time.Minute, r.args(m)...)
+	res := goTest(ctx, m.Module, r.timeout+time.Minute, packages, r.args(m)...)
 	if ctx.Err() != nil {
 		return "", "", ctx.Err()
 	}
@@ -237,10 +273,10 @@ type event struct {
 	Output  string
 }
 
-func goTest(ctx context.Context, dir string, timeout time.Duration, args ...string) result {
+func goTest(ctx context.Context, dir string, timeout time.Duration, packages []string, args ...string) result {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "go", append(append([]string{"test", "-count=1"}, args...), "./...")...)
+	cmd := exec.CommandContext(ctx, "go", slices.Concat([]string{"test", "-count=1"}, args, packages)...)
 	cmd.Dir = dir
 	out, err := cmd.CombinedOutput()
 	res := read(string(out))
