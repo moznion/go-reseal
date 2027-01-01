@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"runtime"
-	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -462,38 +461,6 @@ func TestCallerChecksThePeriodLast(t *testing.T) {
 	})
 }
 
-// hanging is a client that gets no answer for some of the KMS keys.
-type hanging struct {
-	*fakeKMS
-	keys []string
-}
-
-func (h hanging) Decrypt(ctx context.Context, in *kms.DecryptInput, opts ...func(*kms.Options)) (*kms.DecryptOutput, error) {
-	if slices.Contains(h.keys, *in.KeyId) {
-		<-ctx.Done()
-		return nil, ctx.Err()
-	}
-	return h.fakeKMS.Decrypt(ctx, in, opts...)
-}
-
-// A KMS key that does not answer leaves time to ask the ones after it.
-func TestHangingKMSKeyLeavesTimeForTheNext(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		x := liveFixture(t, func(c *awskms.Config) {
-			c.KMSKeyID, c.PreviousKMSKeyIDs, c.RequestTimeout = newKMSKey, []string{"alias/a", kmsKey}, 9*time.Second
-			c.Client = hanging{c.Client.(*fakeKMS), []string{newKMSKey, "alias/a"}}
-		}, "k1")
-		began := time.Now()
-		key, err := x.p.Resolve(context.Background(), "k1")
-		if err != nil || key != x.key("k1") {
-			t.Fatalf("the last KMS key unwraps the key: %v, causes %v", err, x.causes)
-		}
-		if took := time.Since(began); took != 6*time.Second {
-			t.Fatalf("two of three KMS keys took %v of 9s", took)
-		}
-	})
-}
-
 // slow is a client whose answers for one KMS key take a while.
 type slow struct {
 	*fakeKMS
@@ -512,24 +479,50 @@ func (s slow) Decrypt(ctx context.Context, in *kms.DecryptInput, opts ...func(*k
 	return s.fakeKMS.Decrypt(ctx, in, opts...)
 }
 
-// A KMS key that needs more than its share of the time gets what the other
-// KMS keys leave.
-func TestSlowKMSKeyGetsTheTimeThatIsLeft(t *testing.T) {
+// The KMS keys share the time of a request without parts of their own: one
+// that is slow is not cut off for the ones after it.
+func TestSlowKMSKeyIsNotCutOff(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
+		const wait = awskms.DefaultRequestTimeout - time.Second
 		x := liveFixture(t, func(c *awskms.Config) {
-			c.PreviousKMSKeyIDs = []string{"alias/a", "alias/b", "alias/c"}
-			c.Client = slow{c.Client.(*fakeKMS), kmsKey, 3 * time.Second}
+			c.PreviousKMSKeyIDs = []string{"alias/a", "alias/b"}
+			c.Client = slow{c.Client.(*fakeKMS), kmsKey, wait}
 		}, "k1")
 		began := time.Now()
 		key, err := x.p.Resolve(context.Background(), "k1")
 		if err != nil || key != x.key("k1") {
 			t.Fatalf("the slow KMS key unwraps the key: %v, causes %v", err, x.causes)
 		}
-		// A quarter of ten seconds, and then the whole answer.
-		if took, n := time.Since(began), x.kms.calls(); took != 5500*time.Millisecond || n != 4 {
-			t.Fatalf("%v, %d answers", took, n)
+		if took, n := time.Since(began), x.kms.calls(); took != wait || n != 1 {
+			t.Fatalf("%v, %d requests", took, n)
 		}
 	})
+}
+
+// explosive is an error whose text cannot be read.
+type explosive struct{}
+
+func (explosive) Error() string { panic(detail) }
+
+// A panic in the Error method of an error of Wrapped or the client is
+// reported like any other: fmt would put its value into the cause.
+func TestPanicOfAnErrorHidesItsValue(t *testing.T) {
+	for _, name := range []string{"Wrapped", "client"} {
+		x := newFixture(t, func(c *awskms.Config) {
+			if name == "Wrapped" {
+				c.Wrapped = func(context.Context, string) ([]byte, error) { return nil, explosive{} }
+			}
+		}, "k1")
+		x.kms.fail = explosive{}
+		key, err := x.p.Resolve(context.Background(), "k1")
+		unavailable(t, name, key, err)
+		if len(x.causes) != 1 {
+			t.Fatalf("%s: %d causes", name, len(x.causes))
+		}
+		if text := x.causes[0].Error(); strings.Contains(text, detail) || !strings.Contains(text, "panicked") {
+			t.Errorf("%s: the cause is %q", name, text)
+		}
+	}
 }
 
 // The time of a request counts from where the period of its key does, also
