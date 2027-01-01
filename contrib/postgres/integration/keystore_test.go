@@ -3,13 +3,18 @@ package integration_test
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/stdlib"
 
 	"github.com/moznion/go-reseal"
 	"github.com/moznion/go-reseal/contrib/postgres"
@@ -566,5 +571,52 @@ func TestTemporaryTableDoesNotShadowTheKeySets(t *testing.T) {
 	}
 	if states := load(t, s, "pii"); len(states) != 1 || states[0].Revision != 1 {
 		t.Fatalf("without them: got %v", states)
+	}
+}
+
+// recovering opens connections on which the statement of the KeyStore finds
+// the server in recovery: everything else in the answer is PostgreSQL's.
+type recovering struct{ dsn string }
+
+func (r recovering) Driver() driver.Driver { return stdlib.GetDefaultDriver() }
+
+func (r recovering) Connect(context.Context) (driver.Conn, error) {
+	conn, err := r.Driver().Open(r.dsn)
+	if err != nil {
+		return nil, err
+	}
+	return recoveringConn{conn.(*stdlib.Conn)}, nil
+}
+
+type recoveringConn struct{ *stdlib.Conn }
+
+func (c recoveringConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	const function = "pg_catalog.pg_is_in_recovery()"
+	if strings.Count(query, function) != 1 {
+		return nil, fmt.Errorf("the statement does not call %s once: %s", function, query)
+	}
+	return c.Conn.QueryContext(ctx, strings.Replace(query, function, "true", 1), args)
+}
+
+// The statement reports the recovery whether or not it finds a key set.
+func TestRecoveryIsReportedWithoutAKeySet(t *testing.T) {
+	db := openKeyDB(t)
+	exec(t, db, addSet, "empty")
+	exec(t, db, addSet, "pii")
+	exec(t, db, addVersion, "pii", 1, "k1", "current", expiry)
+	var schema string
+	if err := db.QueryRow("SELECT current_schema()").Scan(&schema); err != nil {
+		t.Fatal(err)
+	}
+	standby := sql.OpenDB(recovering{os.Getenv("RESEAL_TEST_POSTGRES_DSN")})
+	t.Cleanup(func() { _ = standby.Close() })
+	s, err := postgres.NewKeyStore(standby, postgres.InSchema(schema))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"missing", "empty", "pii"} {
+		if states, err := s.Load(context.Background(), []string{name}); !errors.Is(err, postgres.ErrNotPrimary) || states != nil {
+			t.Errorf("%s: %+v, %v", name, states, err)
+		}
 	}
 }

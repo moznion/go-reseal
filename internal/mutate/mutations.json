@@ -596,10 +596,17 @@
     "new": "\t\tif false {\n"
   },
   {
+    "name": "postgres key sets: a standby without the key set answers without a row",
+    "module": "contrib/postgres/integration",
+    "file": "contrib/postgres/keystore.go",
+    "old": "LEFT JOIN encryption_key_sets AS s\n",
+    "new": "JOIN encryption_key_sets AS s\n"
+  },
+  {
     "name": "postgres key sets: an invalid row leaves the rest of its key set",
     "module": "contrib/postgres",
     "file": "contrib/postgres/keystore.go",
-    "old": "\t\t\tbad[r.keyName] = true\n\t\t\tcontinue\n",
+    "old": "\t\t\tbad[r.keyName.String] = true\n\t\t\tcontinue\n",
     "new": "\t\t\tcontinue\n"
   },
   {
@@ -697,8 +704,8 @@
     "name": "postgres key sets: the search_path decides which function reports a standby",
     "module": "contrib/postgres/integration",
     "file": "contrib/postgres/keystore.go",
-    "old": "SELECT pg_catalog.pg_is_in_recovery(),",
-    "new": "SELECT pg_is_in_recovery(),"
+    "old": "SELECT pg_catalog.pg_is_in_recovery() AS",
+    "new": "SELECT pg_is_in_recovery() AS"
   },
   {
     "name": "postgres wrapped keys: the search_path decides which operator finds the table",

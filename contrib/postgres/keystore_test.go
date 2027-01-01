@@ -114,18 +114,38 @@ func good(name string, version int64) []driver.Value {
 	return row(false, name, 7, nil, version, fmt.Sprintf("k%d", version), "decrypt_only", nil)
 }
 
-// An answer from a database in recovery confirms nothing.
+// nothing is the row of an answer without a key set.
+func nothing(recovery bool) []driver.Value {
+	return []driver.Value{recovery, nil, nil, nil, nil, nil, nil, nil}
+}
+
+// An answer from a database in recovery confirms nothing, and neither does
+// one that holds none of the named key sets.
 func TestStandbyIsRefused(t *testing.T) {
-	fake := &fakeDB{rows: [][]driver.Value{good("a", 1), row(true, "pii", 7, nil, int64(1), "k1", "current", expiry)}}
-	states, err := newKeyStore(t, sql.OpenDB(fake)).Load(context.Background(), []string{"a", "pii"})
-	if !errors.Is(err, postgres.ErrNotPrimary) || states != nil {
+	for name, rows := range map[string][][]driver.Value{
+		"key sets":   {good("a", 1), row(true, "pii", 7, nil, int64(1), "k1", "current", expiry)},
+		"no key set": {nothing(true)},
+	} {
+		fake := &fakeDB{rows: rows}
+		states, err := newKeyStore(t, sql.OpenDB(fake)).Load(context.Background(), []string{"a", "pii"})
+		if !errors.Is(err, postgres.ErrNotPrimary) || states != nil {
+			t.Errorf("%s: %v, %v", name, states, err)
+		}
+	}
+}
+
+// A primary that holds none of the named key sets answers without a state.
+func TestNoKeySetOnThePrimary(t *testing.T) {
+	fake := &fakeDB{rows: [][]driver.Value{nothing(false)}}
+	states, err := newKeyStore(t, sql.OpenDB(fake)).Load(context.Background(), []string{"pii"})
+	if err != nil || states != nil {
 		t.Fatalf("%v, %v", states, err)
 	}
 }
 
 // The names reach the database as one JSON array, whatever they contain.
 func TestNamesAreSentAsJSON(t *testing.T) {
-	fake := &fakeDB{}
+	fake := &fakeDB{rows: [][]driver.Value{nothing(false)}}
 	if _, err := newKeyStore(t, sql.OpenDB(fake)).Load(context.Background(), []string{`a"b`, "c,d", "é\\"}); err != nil {
 		t.Fatal(err)
 	}
@@ -140,6 +160,7 @@ func TestOutOfRangeRowsAreLeftOut(t *testing.T) {
 	for name, bad := range map[string][]driver.Value{
 		"revision 0":        row(false, "bad", 0, nil, int64(1), "k1", "decrypt_only", nil),
 		"negative revision": row(false, "bad", -1, nil, int64(1), "k1", "decrypt_only", nil),
+		"no revision":       {false, "bad", nil, nil, int64(1), "k1", "decrypt_only", nil},
 		"lease 0":           row(false, "bad", 7, int64(0), int64(1), "k1", "decrypt_only", nil),
 		"lease too long":    row(false, "bad", 7, int64(9223372037), int64(1), "k1", "decrypt_only", nil),
 		"generation 0":      row(false, "bad", 7, nil, int64(0), "k1", "decrypt_only", nil),
