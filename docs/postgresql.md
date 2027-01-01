@@ -17,7 +17,10 @@ plaintext.
 The statements of the stores and the triggers use the functions and
 operators of `pg_catalog` only, whatever the `search_path` is: one that
 another role created in a schema of the `search_path` does not run with the
-privileges of the store or the administrator.
+privileges of the store or the administrator. For the triggers this depends
+on the database, not on the version of the Go module: each trigger function
+must have the setting `search_path = pg_catalog, pg_temp`, as the DDL of
+this version creates it.
 
 ## Key sets
 
