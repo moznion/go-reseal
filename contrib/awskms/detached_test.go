@@ -493,3 +493,71 @@ func TestHangingKMSKeyLeavesTimeForTheNext(t *testing.T) {
 		}
 	})
 }
+
+// slow is a client whose answers for one KMS key take a while.
+type slow struct {
+	*fakeKMS
+	key  string
+	wait time.Duration
+}
+
+func (s slow) Decrypt(ctx context.Context, in *kms.DecryptInput, opts ...func(*kms.Options)) (*kms.DecryptOutput, error) {
+	if *in.KeyId == s.key {
+		select {
+		case <-time.After(s.wait):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return s.fakeKMS.Decrypt(ctx, in, opts...)
+}
+
+// A KMS key that needs more than its share of the time gets what the other
+// KMS keys leave.
+func TestSlowKMSKeyGetsTheTimeThatIsLeft(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		x := liveFixture(t, func(c *awskms.Config) {
+			c.PreviousKMSKeyIDs = []string{"alias/a", "alias/b", "alias/c"}
+			c.Client = slow{c.Client.(*fakeKMS), kmsKey, 3 * time.Second}
+		}, "k1")
+		began := time.Now()
+		key, err := x.p.Resolve(context.Background(), "k1")
+		if err != nil || key != x.key("k1") {
+			t.Fatalf("the slow KMS key unwraps the key: %v, causes %v", err, x.causes)
+		}
+		// A quarter of ten seconds, and then the whole answer.
+		if took, n := time.Since(began), x.kms.calls(); took != 5500*time.Millisecond || n != 4 {
+			t.Fatalf("%v, %d answers", took, n)
+		}
+	})
+}
+
+// The time of a request counts from where the period of its key does, also
+// when its goroutine starts late.
+func TestRequestTimeCountsFromThePeriod(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var end time.Time
+		x := liveFixture(t, func(c *awskms.Config) {
+			inner := c.Wrapped
+			c.Wrapped = func(ctx context.Context, id string) ([]byte, error) {
+				end, _ = ctx.Deadline()
+				return inner(ctx, id)
+			}
+		}, "k1")
+		const delay = 3 * time.Second
+		began := time.Now()
+		var looks atomic.Int32
+		x.p.SetClock(func() time.Time {
+			if looks.Add(1) == 1 {
+				return began
+			}
+			return time.Now().Add(delay)
+		})
+		if _, err := x.p.Resolve(context.Background(), "k1"); err != nil {
+			t.Fatal(err)
+		}
+		if got := end.Sub(began); got != awskms.DefaultRequestTimeout-delay {
+			t.Fatalf("a request that started %v late may take another %v", delay, got)
+		}
+	})
+}

@@ -74,6 +74,11 @@
 // for it until their own contexts end, and no second request for the real
 // key begins. Its answer is used if it still arrives within the period.
 //
+// A call that hangs holds up all callers of its real key until
+// Config.RequestTimeout, and the hold of the failure follows. Give the HTTP
+// client of Config.Client a timeout well below Config.RequestTimeout: the AWS
+// SDK then ends such a call and tries again within the same request.
+//
 // # Keys in memory
 //
 // The Provider erases a key from its memory when the cache period of the
@@ -220,7 +225,8 @@ type Config struct {
 	// RequestTimeout is how long one request for a real key may take: the
 	// call of Wrapped and the calls of KMS for all KMS keys together,
 	// including the retries of the client. Each KMS key gets an equal share
-	// of the time that is left when it is asked. The context of the request
+	// of the time that is left when it is asked, and one for which that was
+	// too short is asked again with the time the others left. The context of the request
 	// ends then, and a request that returns an error for it has failed; an
 	// answer that still arrives within the period of the key is used. Zero
 	// means DefaultRequestTimeout. A request never gets longer
@@ -495,7 +501,8 @@ func (p *Provider) leave(r *request) (key [keySize]byte) {
 // of a caller. now is the time before the request.
 func (p *Provider) run(ctx context.Context, keyID string, e *entry, r *request, now time.Time) {
 	defer close(r.done)
-	ctx, cancel := context.WithTimeout(ctx, p.timeout)
+	// The period of the key has begun before this goroutine did.
+	ctx, cancel := context.WithTimeout(ctx, p.timeout-p.now().Sub(now))
 	defer cancel()
 	var key [keySize]byte
 	cause := errExited
@@ -619,21 +626,51 @@ func panicSite() string {
 }
 
 // decrypt asks KMS to unwrap the key with one KMS key. left counts the KMS keys
-// that were not asked yet, this one included. It gets an equal share of the
+// that are still to be asked, this one included. It gets an equal share of the
 // time that is left for the request, so that one that does not answer leaves
-// time for the next.
-func (p *Provider) decrypt(ctx context.Context, keyID, kmsKeyID string, wrapped []byte, left int) (*kms.DecryptOutput, error) {
+// time for the next. cut reports that its share ended before it answered.
+func (p *Provider) decrypt(ctx context.Context, keyID, kmsKeyID string, wrapped []byte, left int) (out *kms.DecryptOutput, cut bool, err error) {
+	share := ctx
 	if end, ok := ctx.Deadline(); ok && left > 1 {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, time.Until(end)/time.Duration(left))
+		share, cancel = context.WithTimeout(ctx, time.Until(end)/time.Duration(left))
 		defer cancel()
 	}
-	return p.client.Decrypt(ctx, &kms.DecryptInput{
+	out, err = p.client.Decrypt(share, &kms.DecryptInput{
 		CiphertextBlob:      wrapped,
 		KeyId:               aws.String(kmsKeyID),
 		EncryptionContext:   encryptionContext(keyID, p.context),
 		EncryptionAlgorithm: types.EncryptionAlgorithmSpecSymmetricDefault,
 	})
+	return out, err != nil && left > 1 && share.Err() != nil, err
+}
+
+// search asks each KMS key of the configuration until one unwraps the key.
+// Whatever a KMS key answers instead, the next one may be the one that
+// wrapped the key, so only the end of the request's time ends the search.
+// The KMS keys whose share of the time was too short are asked again with the
+// time that the others left. The last one asked has all of that time, so each
+// round has fewer of them.
+func (p *Provider) search(ctx context.Context, keyID string, wrapped []byte) (*kms.DecryptOutput, error) {
+	var failures []error
+	for ask := p.kmsKeyIDs; len(ask) > 0; {
+		var again []string
+		for i, kmsKeyID := range ask {
+			out, cut, err := p.decrypt(ctx, keyID, kmsKeyID, wrapped, len(ask)-i)
+			if err == nil {
+				return out, nil
+			}
+			failures = append(failures, err)
+			if ctx.Err() != nil {
+				return nil, errors.Join(failures...)
+			}
+			if cut {
+				again = append(again, kmsKeyID)
+			}
+		}
+		ask = again
+	}
+	return nil, errors.Join(failures...)
 }
 
 // unwrap reads the wrapped key and has KMS decrypt it.
@@ -646,24 +683,9 @@ func (p *Provider) unwrap(ctx context.Context, keyID string) ([keySize]byte, err
 	if len(wrapped) == 0 {
 		return key, errors.New("read the wrapped key: it is empty")
 	}
-	// Each KMS key of the configuration is asked until one unwraps the
-	// key. Whatever a KMS key answers instead, the next one may be the
-	// one that wrapped the key, so only the end of the request's time
-	// ends the search.
-	var out *kms.DecryptOutput
-	var failures []error
-	for i, kmsKeyID := range p.kmsKeyIDs {
-		out, err = p.decrypt(ctx, keyID, kmsKeyID, wrapped, len(p.kmsKeyIDs)-i)
-		if err == nil {
-			break
-		}
-		failures = append(failures, err)
-		if ctx.Err() != nil {
-			break
-		}
-	}
+	out, err := p.search(ctx, keyID, wrapped)
 	if err != nil {
-		return key, fmt.Errorf("decrypt: %w", errors.Join(failures...))
+		return key, fmt.Errorf("decrypt: %w", err)
 	}
 	if out == nil {
 		return key, errors.New("decrypt: no output")

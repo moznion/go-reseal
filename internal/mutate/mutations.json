@@ -442,7 +442,7 @@
     "name": "awskms: a request has no time limit",
     "module": "contrib/awskms",
     "file": "contrib/awskms/provider.go",
-    "old": "ctx, cancel := context.WithTimeout(ctx, p.timeout)",
+    "old": "ctx, cancel := context.WithTimeout(ctx, p.timeout-p.now().Sub(now))",
     "new": "ctx, cancel := context.WithCancel(ctx)",
     "run": "TestRequestContext"
   },
@@ -509,6 +509,22 @@
     "old": "time.Until(end)/time.Duration(left)",
     "new": "time.Until(end)",
     "run": "TestHangingKMSKeyLeavesTimeForTheNext"
+  },
+  {
+    "name": "awskms: a slow KMS key is not asked again with the time that is left",
+    "module": "contrib/awskms",
+    "file": "contrib/awskms/provider.go",
+    "old": "\t\task = again\n",
+    "new": "\t\task = again[:0]\n",
+    "run": "TestSlowKMSKeyGetsTheTimeThatIsLeft"
+  },
+  {
+    "name": "awskms: the time of a request counts from the start of its goroutine",
+    "module": "contrib/awskms",
+    "file": "contrib/awskms/provider.go",
+    "old": "p.timeout-p.now().Sub(now)",
+    "new": "p.timeout-0*p.now().Sub(now)",
+    "run": "TestRequestTimeCountsFromThePeriod"
   },
   {
     "name": "awskms: a request that ends with runtime.Goexit counts as a success",
