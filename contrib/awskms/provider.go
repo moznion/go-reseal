@@ -39,11 +39,12 @@
 // key it holds; where that is too long, revoke the key in the key set
 // store as well.
 //
-// The period of a key counts from before the request to KMS. An answer
-// that arrives after the period is not used: Resolve fails, and the callers
-// that waited for the request ask again. A Provider without a cache keeps
-// no key, and its period is Config.UseWithin, 10 seconds by default: it
-// refuses an answer that took longer in the same way.
+// The period of a key counts from before the request to KMS. The context of
+// the request ends with the period at the latest, which fails the request
+// for all its callers. An answer that still arrives after the period is not
+// used: the call that started the request fails, and the callers that joined
+// it ask again. A Provider without a cache keeps no key, and its period is
+// Config.UseWithin, 10 seconds by default.
 //
 // Resolve decides whether a key may be used at the time it returns it. The
 // time from there to the seal, and the caller's write of the value, are not
@@ -55,9 +56,9 @@
 //
 // The callers that need the same real key at the same time share one
 // request: one call of Config.Wrapped and the calls of KMS that follow it.
-// The request belongs to none of them. It runs in a goroutine of its own
-// and ends after Config.RequestTimeout, 10 seconds by default, or at the
-// end of the key's period when that is earlier. A caller whose context ends
+// The request belongs to none of them. It runs in a goroutine of its own, and
+// its context ends after Config.RequestTimeout, 10 seconds by default, or at
+// the end of the key's period when that is earlier. A caller whose context ends
 // returns at once, and the request goes on: its key serves the callers that
 // still wait and the cache, and its failure is reported and held like any
 // other.
@@ -218,8 +219,11 @@ type Config struct {
 	UseWithin time.Duration
 	// RequestTimeout is how long one request for a real key may take: the
 	// call of Wrapped and the calls of KMS for all KMS keys together,
-	// including the retries of the client. A request that reaches it has
-	// failed. Zero means DefaultRequestTimeout. A request never gets longer
+	// including the retries of the client. Each KMS key gets an equal share
+	// of the time that is left when it is asked. The context of the request
+	// ends then, and a request that returns an error for it has failed; an
+	// answer that still arrives within the period of the key is used. Zero
+	// means DefaultRequestTimeout. A request never gets longer
 	// than the period of its key, CacheDuration or, with the cache off,
 	// UseWithin, because a later answer is not used.
 	RequestTimeout time.Duration
@@ -378,11 +382,14 @@ func NewProvider(cfg Config) (*Provider, error) {
 // for goes on without it, for at most Config.RequestTimeout.
 //
 // A key it returns is within its period at that time, the cache period or,
-// without a cache, Config.UseWithin: an answer of KMS that took longer
-// than the period fails the call that started the request, and a caller
-// that joined such a request asks again. So does a caller that received a
-// key after the period, and every
-// caller whose request a Purge or a Forget of the real key overtook.
+// without a cache, Config.UseWithin. A request that reaches its time limit,
+// which is never longer than the period, fails for all its callers. When the
+// client ignores that limit and its answer arrives after the period, the call
+// that started the request fails, and a caller that joined it asks again. So
+// does a caller that received a key after the period, and every caller whose
+// request unwrapped the key after a Purge or a Forget of the real key. When
+// such a request fails, the callers that waited for it before the Purge or
+// the Forget fail with it.
 //
 // It fails with [ErrUnavailable], or with the error of ctx when ctx ended.
 func (p *Provider) Resolve(ctx context.Context, keyID string) ([keySize]byte, error) {
@@ -442,12 +449,14 @@ func (p *Provider) resolveOnce(ctx context.Context, keyID string) (key [keySize]
 // says that this caller started the request, and purged that its result is
 // known not to be used before it is over.
 func (p *Provider) wait(ctx context.Context, r *request, started, purged bool) (key [keySize]byte, again bool, err error) {
-	defer p.leave(r)
 	select {
 	case <-r.done:
 	case <-ctx.Done():
+		p.leave(r)
 		return [keySize]byte{}, false, ctx.Err()
 	}
+	shared := p.leave(r)
+	defer clear(shared[:])
 	if purged {
 		return [keySize]byte{}, true, nil
 	}
@@ -458,24 +467,27 @@ func (p *Provider) wait(ctx context.Context, r *request, started, purged bool) (
 	}
 	if r.outcome == succeeded {
 		// The period of the key may have ended while this
-		// caller was on its way here.
+		// caller was on its way here. Nothing that can block
+		// comes between this and the return.
 		if !p.within(p.now(), r.until, r.untilWall) {
 			return [keySize]byte{}, true, nil
 		}
-		return r.key, false, nil
+		return shared, false, nil
 	}
 	return [keySize]byte{}, true, nil
 }
 
-// leave ends the wait of one caller for r. The last one erases the key that
-// r held for them.
-func (p *Provider) leave(r *request) {
+// leave ends the wait of one caller for r and returns the key that r holds
+// for the callers, if it has one. The last one erases it there.
+func (p *Provider) leave(r *request) (key [keySize]byte) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	key = r.key
 	r.waiting--
 	if r.waiting == 0 {
 		clear(r.key[:])
 	}
+	return key
 }
 
 // run makes the request r for keyID in a goroutine of its own and settles
@@ -519,8 +531,10 @@ func (p *Provider) settle(e *entry, r *request, now time.Time, key *[keySize]byt
 	if cause == nil && !current {
 		cause = errOvertaken
 	}
-	switch {
-	case cause == nil:
+	// Compared as they are: the methods of an error of Wrapped or the client
+	// are not called here, where nothing recovers their panic.
+	switch cause {
+	case nil:
 		r.outcome, r.until, r.untilWall = succeeded, until, untilWall
 		if r.waiting > 0 {
 			r.key = *key
@@ -533,10 +547,10 @@ func (p *Provider) settle(e *entry, r *request, now time.Time, key *[keySize]byt
 			p.sweepLater()
 		}
 		return nil
-	case errors.Is(cause, errOvertaken):
+	case errOvertaken:
 		r.outcome = unused
 		return nil
-	case errors.Is(cause, errLate):
+	case errLate:
 		// The request says nothing about the key: the next caller asks
 		// again, without a hold.
 		r.outcome = late
@@ -562,18 +576,25 @@ func (p *Provider) report(keyID string, cause error) {
 // ask obtains the key of keyID like unwrap, and turns a panic and the end of
 // the request's time into a cause.
 func (p *Provider) ask(ctx context.Context, keyID string) (key [keySize]byte, cause error) {
+	returned := false
 	defer func() {
-		if v := recover(); v != nil {
-			clear(key[:])
-			// The value, and the arguments in a stack trace, could
-			// contain the key.
-			cause = fmt.Errorf("the request panicked with a value of type %T in %s", v, panicSite())
+		if returned {
+			return
 		}
+		// With GODEBUG=panicnil=1 the value of a panic can be nil, so it
+		// does not tell whether there was one. After a runtime.Goexit
+		// nobody receives this cause.
+		v := recover()
+		clear(key[:])
+		// The value, and the arguments in a stack trace, could
+		// contain the key.
+		cause = fmt.Errorf("the request panicked with a value of type %T in %s", v, panicSite())
 	}()
 	key, cause = p.unwrap(ctx, keyID)
 	if cause != nil && ctx.Err() != nil {
 		cause = fmt.Errorf("the request reached its time limit: %w", cause)
 	}
+	returned = true
 	return key, cause
 }
 
@@ -597,6 +618,24 @@ func panicSite() string {
 	}
 }
 
+// decrypt asks KMS to unwrap the key with one KMS key. left counts the KMS keys
+// that were not asked yet, this one included. It gets an equal share of the
+// time that is left for the request, so that one that does not answer leaves
+// time for the next.
+func (p *Provider) decrypt(ctx context.Context, keyID, kmsKeyID string, wrapped []byte, left int) (*kms.DecryptOutput, error) {
+	if end, ok := ctx.Deadline(); ok && left > 1 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, time.Until(end)/time.Duration(left))
+		defer cancel()
+	}
+	return p.client.Decrypt(ctx, &kms.DecryptInput{
+		CiphertextBlob:      wrapped,
+		KeyId:               aws.String(kmsKeyID),
+		EncryptionContext:   encryptionContext(keyID, p.context),
+		EncryptionAlgorithm: types.EncryptionAlgorithmSpecSymmetricDefault,
+	})
+}
+
 // unwrap reads the wrapped key and has KMS decrypt it.
 func (p *Provider) unwrap(ctx context.Context, keyID string) ([keySize]byte, error) {
 	var key [keySize]byte
@@ -613,13 +652,8 @@ func (p *Provider) unwrap(ctx context.Context, keyID string) ([keySize]byte, err
 	// ends the search.
 	var out *kms.DecryptOutput
 	var failures []error
-	for _, kmsKeyID := range p.kmsKeyIDs {
-		out, err = p.client.Decrypt(ctx, &kms.DecryptInput{
-			CiphertextBlob:      wrapped,
-			KeyId:               aws.String(kmsKeyID),
-			EncryptionContext:   encryptionContext(keyID, p.context),
-			EncryptionAlgorithm: types.EncryptionAlgorithmSpecSymmetricDefault,
-		})
+	for i, kmsKeyID := range p.kmsKeyIDs {
+		out, err = p.decrypt(ctx, keyID, kmsKeyID, wrapped, len(p.kmsKeyIDs)-i)
 		if err == nil {
 			break
 		}
@@ -768,7 +802,8 @@ func (p *Provider) Forget(keyID string) {
 // earlier failure; a Resolve that begins after Purge returned asks KMS
 // again. A request that is in flight is not stopped, but nobody receives its
 // key: the callers that wait for it, and a Resolve that begins after the
-// purge, wait until it is over and then ask KMS again. Keys that Resolve
+// purge, wait until it is over and then ask KMS again. When it fails, the
+// callers from before the purge fail with it. Keys that Resolve
 // returned earlier are the callers' and are not reached.
 //
 // For a second after a failed request that began after the purge, Resolve

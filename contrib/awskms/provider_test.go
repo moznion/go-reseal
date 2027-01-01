@@ -910,7 +910,12 @@ func TestPreviousKMSKeysAreAskedAfterAnyFailure(t *testing.T) {
 	}
 
 	// The end of the request's time does: the next KMS key is not asked.
-	late := newFixture(t, func(c *awskms.Config) { both(c); c.RequestTimeout = time.Millisecond }, "k1")
+	late := newFixture(t, func(c *awskms.Config) {
+		both(c)
+		c.RequestTimeout = time.Millisecond
+		inner := c.Wrapped
+		c.Wrapped = func(ctx context.Context, id string) ([]byte, error) { <-ctx.Done(); return inner(ctx, id) }
+	}, "k1")
 	late.kms.release = make(chan struct{})
 	key, err = late.p.Resolve(ctx, "k1")
 	unavailable(t, "no answer in time", key, err)

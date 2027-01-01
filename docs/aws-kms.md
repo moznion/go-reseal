@@ -50,7 +50,9 @@ Wrapped keys can be kept anywhere the processes can read them;
   returns at once, and the request goes on for at most `RequestTimeout` (10
   seconds by default, never longer than the cache period or `UseWithin`).
   Its key serves the callers that still wait and the cache. The limit covers
-  `Wrapped`, every KMS key that is asked and the retries of the client.
+  `Wrapped`, every KMS key that is asked and the retries of the client. Each
+  KMS key gets an equal share of the time that is left, so that one that does
+  not answer leaves time for the next.
 - `Wrapped` receives a context with the values of the context of the caller
   that started the request, but without its cancellation and deadline. It can
   run after that caller returned, so it must not use, for example, the
@@ -67,8 +69,9 @@ Wrapped keys can be kept anywhere the processes can read them;
   them. Copies that were handed to an Engine are not reached, and Go does
   not promise to overwrite freed memory.
 - Failures are reported as `awskms.ErrUnavailable` without the error of
-  AWS, which `Config.OnError` receives. A request that reaches
-  `RequestTimeout` has failed, and so has one in which `Wrapped` or the
+  AWS, which `Config.OnError` receives. The context of a
+  request ends at `RequestTimeout`, and a request that returns an error for it
+  has failed; so has one in which `Wrapped` or the
   client panicked; a caller that gave up is no failure. After a failed
   request the Provider fails for a second without asking KMS. `OnError` is
   called also when no caller waits any more.

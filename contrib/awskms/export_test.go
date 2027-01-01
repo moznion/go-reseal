@@ -55,6 +55,22 @@ func (p *Provider) InFlight(keyID string) <-chan struct{} {
 	return e.pending.done
 }
 
+// Waiting returns a function that counts the callers that wait for the
+// request in flight for the real key. It reports false while the Provider is
+// locked, so that a clock can call it.
+func (p *Provider) Waiting(keyID string) func() (int, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	r := p.entries[keyID].pending
+	return func() (int, bool) {
+		if !p.mu.TryLock() {
+			return 0, false
+		}
+		defer p.mu.Unlock()
+		return r.waiting, true
+	}
+}
+
 // SharedKey returns a function that reads the key the request in flight for
 // the real key holds for its callers, also after the request is over.
 func (p *Provider) SharedKey(keyID string) func() [keySize]byte {

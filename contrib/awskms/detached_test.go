@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"runtime"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -321,12 +322,14 @@ func TestClientThatIgnoresItsContext(t *testing.T) {
 // request for every caller. OnError learns where, without the value of the
 // panic, and the real key can be asked for again.
 func TestPanicDoesNotBlockTheKey(t *testing.T) {
+	t.Setenv("GODEBUG", "panicnil=1") // recover returns nil for panic(nil)
 	for name, tc := range map[string]struct {
 		end    func()
 		causes []string
 	}{
 		"panic":         {func() { panic("wrapped failed: " + detail) }, []string{"panicked", "type string", "TestPanicDoesNotBlockTheKey", "detached_test.go:"}},
 		"runtime error": {func() { var none []int; _ = none[len(detail)] }, []string{"panicked", "boundsError", "TestPanicDoesNotBlockTheKey"}},
+		"nil":           {func() { panic(nil) }, []string{"panicked", "TestPanicDoesNotBlockTheKey"}}, //nolint:govet // what is tested
 		"Goexit":        {runtime.Goexit, []string{"runtime.Goexit"}},
 	} {
 		for _, abandoned := range []bool{false, true} {
@@ -400,4 +403,93 @@ func TestOnErrorRunsOutsideTheLock(t *testing.T) {
 			t.Fatalf("%s: a Resolve in OnError: %v, %d requests", name, inner, x.kms.calls())
 		}
 	}
+}
+
+// claiming is an error of a client that claims to be every other error.
+type claiming struct{ asked *atomic.Int32 }
+
+func (claiming) Error() string { return "AccessDeniedException" }
+
+func (c claiming) Is(error) bool {
+	c.asked.Add(1)
+	return true
+}
+
+// The error of a client does not decide what its failure means, and its
+// methods do not run while the request is settled, where a panic would end
+// the process.
+func TestForeignErrorIsAFailure(t *testing.T) {
+	x := newFixture(t, nil, "k1")
+	var asked atomic.Int32
+	x.kms.fail = claiming{&asked}
+	key, err := x.resolveFor(time.Second)
+	unavailable(t, "the first caller", key, err)
+	key, err = x.resolveFor(time.Second)
+	unavailable(t, "during the hold", key, err)
+	if n := x.kms.calls(); n != 1 || len(x.causes) != 1 || asked.Load() != 0 {
+		t.Fatalf("%d requests, causes %v, %d calls of Is", n, x.causes, asked.Load())
+	}
+}
+
+// A caller looks at the clock last: after it, nothing that can block comes
+// before the key is returned, so that the key is within its period then.
+func TestCallerChecksThePeriodLast(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		x := liveFixture(t, nil, "k1")
+		x.kms.release = make(chan struct{})
+		var waiting atomic.Pointer[func() (int, bool)]
+		var seen []int
+		x.p.SetClock(func() time.Time {
+			if count := waiting.Load(); count != nil {
+				if n, ok := (*count)(); ok {
+					seen = append(seen, n)
+				}
+			}
+			return time.Now()
+		})
+		done := make(chan error, 1)
+		go func() { _, err := x.p.Resolve(context.Background(), "k1"); done <- err }()
+		synctest.Wait()
+		count := x.p.Waiting("k1")
+		waiting.Store(&count)
+		close(x.kms.release)
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		if len(seen) != 1 || seen[0] != 0 {
+			t.Fatalf("callers that still had to leave at the last look at the clock: %v", seen)
+		}
+	})
+}
+
+// hanging is a client that gets no answer for some of the KMS keys.
+type hanging struct {
+	*fakeKMS
+	keys []string
+}
+
+func (h hanging) Decrypt(ctx context.Context, in *kms.DecryptInput, opts ...func(*kms.Options)) (*kms.DecryptOutput, error) {
+	if slices.Contains(h.keys, *in.KeyId) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return h.fakeKMS.Decrypt(ctx, in, opts...)
+}
+
+// A KMS key that does not answer leaves time to ask the ones after it.
+func TestHangingKMSKeyLeavesTimeForTheNext(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		x := liveFixture(t, func(c *awskms.Config) {
+			c.KMSKeyID, c.PreviousKMSKeyIDs, c.RequestTimeout = newKMSKey, []string{"alias/a", kmsKey}, 9*time.Second
+			c.Client = hanging{c.Client.(*fakeKMS), []string{newKMSKey, "alias/a"}}
+		}, "k1")
+		began := time.Now()
+		key, err := x.p.Resolve(context.Background(), "k1")
+		if err != nil || key != x.key("k1") {
+			t.Fatalf("the last KMS key unwraps the key: %v, causes %v", err, x.causes)
+		}
+		if took := time.Since(began); took != 6*time.Second {
+			t.Fatalf("two of three KMS keys took %v of 9s", took)
+		}
+	})
 }

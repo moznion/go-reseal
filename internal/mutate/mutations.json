@@ -487,6 +487,30 @@
     "run": "TestPanicDoesNotBlockTheKey"
   },
   {
+    "name": "awskms: a panic with the value nil passes for a key",
+    "module": "contrib/awskms",
+    "file": "contrib/awskms/provider.go",
+    "old": "\t\tif returned {",
+    "new": "\t\tif returned || recover() == nil {",
+    "run": "TestPanicDoesNotBlockTheKey"
+  },
+  {
+    "name": "awskms: the error of a client can claim that the answer was late",
+    "module": "contrib/awskms",
+    "file": "contrib/awskms/provider.go",
+    "old": "\tswitch cause {\n",
+    "new": "\tif errors.Is(cause, errLate) {\n\t\tcause = errLate\n\t}\n\tswitch cause {\n",
+    "run": "TestForeignErrorIsAFailure"
+  },
+  {
+    "name": "awskms: a KMS key that does not answer uses up the time of the next",
+    "module": "contrib/awskms",
+    "file": "contrib/awskms/provider.go",
+    "old": "time.Until(end)/time.Duration(left)",
+    "new": "time.Until(end)",
+    "run": "TestHangingKMSKeyLeavesTimeForTheNext"
+  },
+  {
     "name": "awskms: a request that ends with runtime.Goexit counts as a success",
     "module": "contrib/awskms",
     "file": "contrib/awskms/provider.go",
