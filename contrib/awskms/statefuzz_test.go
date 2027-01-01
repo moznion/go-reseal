@@ -178,6 +178,9 @@ func (x *fixture) giveUp(t *testing.T, id string, meanwhile func()) bool {
 	}
 	meanwhile()
 	over := x.p.InFlight(id)
+	if over == nil {
+		t.Fatalf("%s: the request ended with its caller", id)
+	}
 	close(release)
 	<-over
 	return true

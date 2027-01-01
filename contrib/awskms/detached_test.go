@@ -3,6 +3,7 @@ package awskms_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"runtime"
 	"strings"
 	"sync/atomic"
@@ -106,7 +107,10 @@ func abandon(t *testing.T, x *fixture) (release chan struct{}, over <-chan struc
 		t.Fatalf("the caller that gave up: %v", err)
 	}
 	x.kms.set(func() { x.kms.entered, x.kms.release = nil, nil })
-	return release, x.p.InFlight("k1")
+	if over = x.p.InFlight("k1"); over == nil {
+		t.Fatal("the request ended with its caller")
+	}
+	return release, over
 }
 
 // The key of a request that nobody waits for any more answers the next
@@ -521,6 +525,48 @@ func TestPanicOfAnErrorHidesItsValue(t *testing.T) {
 		}
 		if text := x.causes[0].Error(); strings.Contains(text, detail) || !strings.Contains(text, "panicked") {
 			t.Errorf("%s: the cause is %q", name, text)
+		}
+	}
+}
+
+// fickle is an error that can be read once.
+type fickle struct{ reads *atomic.Int32 }
+
+func (f fickle) Error() string {
+	if f.reads.Add(1) > 1 {
+		panic(detail)
+	}
+	return "first read"
+}
+
+// formatted is an error with a format of its own.
+type formatted struct{}
+
+func (formatted) Error() string              { return "first read" }
+func (formatted) Format(_ fmt.State, _ rune) { panic(detail) }
+
+// The text of an error of Wrapped or the client is read once, by its Error
+// method, and the error stays within reach of errors.Is.
+func TestTextOfAnErrorIsReadOnce(t *testing.T) {
+	for name, failure := range map[string]error{"fickle": fickle{new(atomic.Int32)}, "formatted": formatted{}} {
+		for _, wrapped := range []bool{true, false} {
+			if f, ok := failure.(fickle); ok {
+				f.reads.Store(0)
+			}
+			x := newFixture(t, func(c *awskms.Config) {
+				if wrapped {
+					c.Wrapped = func(context.Context, string) ([]byte, error) { return nil, failure }
+				}
+			}, "k1")
+			x.kms.fail = failure
+			key, err := x.p.Resolve(context.Background(), "k1")
+			unavailable(t, name, key, err)
+			if len(x.causes) != 1 {
+				t.Fatalf("%s: %d causes", name, len(x.causes))
+			}
+			if text := fmt.Sprint(x.causes[0]); !strings.HasSuffix(text, ": first read") || !errors.Is(x.causes[0], failure) {
+				t.Errorf("%s: the cause is %q", name, text)
+			}
 		}
 	}
 }

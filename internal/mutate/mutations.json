@@ -514,9 +514,9 @@
     "name": "awskms: OnError receives the value of a panic in an Error method",
     "module": "contrib/awskms",
     "file": "contrib/awskms/provider.go",
-    "old": "\t_ = err.Error()\n",
-    "new": "",
-    "run": "TestPanicOfAnErrorHidesItsValue"
+    "old": "return foreign{err.Error(), err}",
+    "new": "return err",
+    "run": "TestPanicOfAnErrorHidesItsValue|TestTextOfAnErrorIsReadOnce"
   },
   {
     "name": "awskms: a request that ends with runtime.Goexit counts as a success",

@@ -401,7 +401,7 @@ After a new state is applied, the old state does not return even if the new real
   | A real key wrapped with a KMS key that is not permitted is not used | The Decrypt request specifies the KMS key |
   | Disabling a KMS key reaches all processes | The cache period counts from the time before the request to KMS is sent. The KeyProvider does not hand out a real key past the period, and it is erased from memory if KMS refuses. The period is judged when the key is handed to the Engine, not again before Seal |
   | Requests do not pile up while KMS fails | Simultaneous requests for the same real key ID are combined into one. For 1 second after a failure, a failure is returned without calling KMS |
-  | Callers that give up do not keep a real key from being obtained or a failure from being noticed | The combined request runs independently of the contexts of its callers, with a time limit of its own (10 seconds by default, at most the cache period). Its result goes to the remaining callers and the cache; a request that reaches the limit is a failure |
+  | Callers that give up do not keep a real key from being obtained or a failure from being noticed | The combined request runs independently of the contexts of its callers, with a time limit of its own (10 seconds by default, at most the cache period). Its result goes to the remaining callers and the cache; a request that returns an error because of the limit is a failure |
   | The plaintext real key does not reach the administrator's machine | GenerateDataKeyWithoutPlaintext is used to generate a real key |
   | The content of an AWS error does not leave the module | A failure is returned as a single kind of error, and the cause is passed only to the destination the user configured |
 

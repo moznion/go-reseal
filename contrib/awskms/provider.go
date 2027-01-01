@@ -77,10 +77,11 @@
 // A call that hangs holds up all callers of its real key until
 // Config.RequestTimeout, and the hold of the failure follows. It also leaves
 // no time to ask the KMS keys in Config.PreviousKMSKeyIDs. Give the HTTP client
-// of Config.Client a timeout so short that all attempts of the AWS SDK, three
-// by default, and the pauses between them take less than
-// Config.RequestTimeout: the SDK then ends such a call and tries again within
-// the same request, and the Provider goes on to the next KMS key.
+// of Config.Client a timeout so short that the attempts of the AWS SDK, three
+// by default for each KMS key, and the pauses between them take less than
+// Config.RequestTimeout for all KMS keys and Config.Wrapped together: the SDK
+// then ends such a call and tries again within the same request, and the
+// Provider goes on to the next KMS key.
 //
 // # Keys in memory
 //
@@ -247,8 +248,9 @@ type Config struct {
 	// request, from the goroutine of the request, also when no caller
 	// waits any more; a caller that gives up is not a failure. The callers
 	// of the request receive their error after it returned, so it must not
-	// block. It can be called for several real keys at the same time. A
-	// panic in it is recovered and not reported.
+	// block. It can be called several times at once, for different real
+	// keys and for the same one. A panic in it is recovered and not
+	// reported.
 	OnError func(keyID string, cause error)
 }
 
@@ -391,9 +393,10 @@ func NewProvider(cfg Config) (*Provider, error) {
 // for goes on without it, for at most Config.RequestTimeout.
 //
 // A key it returns is within its period at that time, the cache period or,
-// without a cache, Config.UseWithin. A request that reaches its time limit,
-// which is never longer than the period, fails for all its callers. When the
-// client ignores that limit and its answer arrives after the period, the call
+// without a cache, Config.UseWithin. The context of a request ends at
+// its time limit, which is never longer than the period, and a request that
+// returns an error for it fails for all its callers. When the client ignores
+// that limit, its answer is used within the period. After the period, the call
 // that started the request fails, and a caller that joined it asks again. So
 // does a caller that received a key after the period, and every caller whose
 // request unwrapped the key after a Purge or a Forget of the real key. When
@@ -628,12 +631,21 @@ func panicSite() string {
 	}
 }
 
-// readable returns err, an error of Wrapped or the client, after a call of its
-// Error method. A panic there then is one of the request, which ask reports
-// without its value; fmt would recover it and put the value into the text.
+// foreign is an error of Wrapped or the client with the text it had when it
+// was received.
+type foreign struct {
+	text string
+	err  error
+}
+
+func (f foreign) Error() string { return f.text }
+func (f foreign) Unwrap() error { return f.err }
+
+// readable reads the text of err, an error of Wrapped or the client, once. A
+// panic there is one of the request, which ask reports without its value. fmt,
+// which would recover it and put the value into the text, gets the text only.
 func readable(err error) error {
-	_ = err.Error()
-	return err
+	return foreign{err.Error(), err}
 }
 
 // search asks each KMS key of the configuration until one unwraps the key.
