@@ -79,8 +79,9 @@ time, restarts and a provider that fails; it checks among others that a
 value is sealed only with the current generation of the applied Revision,
 within its lease and its deadline.
 `FuzzProviderStates` in `contrib/awskms` drives a Provider through
-requests, time, `Purge`, `Forget`, a failing KMS and withdrawn keys, and
-checks that no key is answered after its cache period.
+requests, callers that give up, time, `Purge`, `Forget`, a failing KMS and
+withdrawn keys, and checks that no key is answered after its cache period
+and that a request whose caller gave up leaves its result.
 
 ## Models
 
