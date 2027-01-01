@@ -127,17 +127,19 @@ func ValidName(s string) bool {
 	return len(s) >= 1 && len(s) <= MaxNameSize && utf8.ValidString(s)
 }
 
-// NewSealingAEAD is NewAEAD for a key that seals new values. It refuses
-// the key of 32 zero bytes: that is what a provider returns when it forgot
-// to fill in the key or to report its error, and a value sealed under it is
-// readable by everyone. Opening is not restricted, so that the test
-// vectors of FORMAT.md, which use that key, stay readable.
-func NewSealingAEAD(key *[KeySize]byte) (*AEAD, error) {
+// NewAEAD builds the AEAD of key, for sealing and for opening. It keeps no
+// reference to key; the caller clears it. A non-nil error is an *Error.
+//
+// It refuses the key of 32 zero bytes: that is what a provider returns when
+// it forgot to fill in the key or to report its error. Everyone knows that
+// key, so everyone could read a value sealed under it, and a value that
+// opens under it can come from anyone.
+func NewAEAD(key *[KeySize]byte) (*AEAD, error) {
 	var zero [KeySize]byte
 	if subtle.ConstantTimeCompare(key[:], zero[:]) == 1 {
 		return nil, errorf(KeyUnavailable, "the key is all zero")
 	}
-	return NewAEAD(key)
+	return newUncheckedAEAD(key)
 }
 
 // Seal encrypts plaintext with a fresh random nonce and returns the stored

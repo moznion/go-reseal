@@ -25,7 +25,8 @@ var (
 	ErrInvalidLength = errors.New("reseal: invalid length")
 	// ErrKeyUnavailable reports that no usable key exists for the operation:
 	// the key set has no encryption key, the generation is unknown or not
-	// allowed to decrypt, or the KeyProvider failed.
+	// allowed to decrypt, or the KeyProvider failed or returned a key of 32
+	// zero bytes.
 	ErrKeyUnavailable = errors.New("reseal: key unavailable")
 	// ErrEncryptionExpired reports that the encryption deadline of the
 	// current key has been reached. Decryption is not affected.

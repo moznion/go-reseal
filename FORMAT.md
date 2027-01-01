@@ -177,5 +177,14 @@ The vectors were produced with Ruby's OpenSSL binding
 ([`testdata/gen_vectors.rb`](testdata/gen_vectors.rb)), independently of the
 Go implementation; the generator first checks itself against the test vectors
 of the C2SP document. From the first release on, the vectors are not
-generated again, and every release must keep decrypting them. New encryptions
-use a fresh random nonce and are not expected to match these bytes.
+generated again. New encryptions use a fresh random nonce and are not
+expected to match these bytes.
+
+Two vectors, the ciphertexts written out above, have the test-only key of 32
+zero bytes. The Engines and the WebAssembly module refuse this key for
+encryption and decryption, because a faulty key source returns it in place of
+a key. Every release must keep decrypting all other vectors through them. The
+implementation of the format below them, which the tests call directly, must
+keep decrypting all vectors, including these two. To check another
+implementation with these two, call its decoder below the place where it
+refuses the key.

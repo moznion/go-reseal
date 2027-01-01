@@ -68,6 +68,8 @@ func unhex(t *testing.T, s string) []byte {
 	return b
 }
 
+// The module decrypts every vector except those with the key of 32 zero bytes,
+// which it refuses.
 func TestFixedVectors(t *testing.T) {
 	raw, err := os.ReadFile("../../testdata/v1_vectors.json")
 	if err != nil {
@@ -87,7 +89,7 @@ func TestFixedVectors(t *testing.T) {
 		t.Fatal(err)
 	}
 	var m wasmabi.Module
-	count := map[wasmabi.Binding]int{}
+	count, refused := map[wasmabi.Binding]int{}, map[wasmabi.Binding]int{}
 	for i, v := range vectors {
 		r := request{key: unhex(t, v.Key), keyName: []byte(v.KeyName), purpose: []byte(v.ID), value: unhex(t, v.Ciphertext)}
 		binding := wasmabi.Unbound
@@ -95,12 +97,20 @@ func TestFixedVectors(t *testing.T) {
 			binding, r.purpose, r.record = wasmabi.Bound, []byte(v.Purpose), v.Record
 		}
 		count[binding]++
-		if status, got := decrypt(t, &m, r, binding); status != wasmabi.OK || !bytes.Equal(got, unhex(t, v.Plaintext)) {
-			t.Errorf("vector %d: %d, %q", i, status, got)
-		}
 		load(t, &m, r.value)
 		if status := m.Generation(); status != wasmabi.OK || binary.BigEndian.Uint32(m.Result()) != v.Generation {
 			t.Errorf("vector %d: generation: %d, %x", i, status, m.Result())
+		}
+		status, got := decrypt(t, &m, r, binding)
+		if bytes.Equal(r.key, make([]byte, 32)) {
+			refused[binding]++
+			if status != wasmabi.KeyUnavailable {
+				t.Errorf("vector %d: the zero key: %d, %q", i, status, got)
+			}
+			continue
+		}
+		if status != wasmabi.OK || !bytes.Equal(got, unhex(t, v.Plaintext)) {
+			t.Errorf("vector %d: %d, %q", i, status, got)
 		}
 		r.purpose = append(r.purpose, 'x')
 		if status, _ := decrypt(t, &m, r, binding); status != wasmabi.AuthenticationFailed {
@@ -109,6 +119,44 @@ func TestFixedVectors(t *testing.T) {
 	}
 	if count[wasmabi.Bound] == 0 || count[wasmabi.Unbound] == 0 {
 		t.Fatalf("vectors: %v", count)
+	}
+	if refused[wasmabi.Bound] != 1 || refused[wasmabi.Unbound] != 1 {
+		t.Fatalf("vectors with the zero key: %v", refused)
+	}
+}
+
+func TestModuleZeroKeySealsNothing(t *testing.T) {
+	var m wasmabi.Module
+	for _, binding := range []wasmabi.Binding{wasmabi.Bound, wasmabi.Unbound} {
+		r := example()
+		r.key = make([]byte, 32)
+		if binding == wasmabi.Unbound {
+			r.record = nil
+		}
+		if status, out := encrypt(t, &m, r, 1, binding); status != wasmabi.KeyUnavailable {
+			t.Errorf("bound %t: %d, %x", binding, status, out)
+		}
+	}
+}
+
+// A value that somebody made under the key of 32 zero bytes does not open when
+// the host passes that key.
+func TestModuleZeroKeyOpensNothing(t *testing.T) {
+	var m wasmabi.Module
+	// The two ciphertexts that FORMAT.md writes out.
+	for binding, forged := range map[wasmabi.Binding]string{
+		wasmabi.Unbound: "0100000001101316191c1f2225282b2e3134373a3d404346494c4f5255d458a336228f1d86866f22c2446229d9383ccb1d95",
+		wasmabi.Bound:   "0100000001101316191c1f2225282b2e3134373a3d404346494c4f5255d458a336226200cfbc49fbce9d642bffe3715166aa",
+	} {
+		r := example()
+		r.key, r.value = make([]byte, 32), unhex(t, forged)
+		if binding == wasmabi.Unbound {
+			r.record = nil
+		}
+		status, out := decrypt(t, &m, r, binding)
+		if status != wasmabi.KeyUnavailable || bytes.Contains(out, []byte("alice")) {
+			t.Errorf("bound %t: %d, %q", binding, status, out)
+		}
 	}
 }
 
@@ -150,7 +198,7 @@ func TestErrors(t *testing.T) {
 	}{
 		"short key":             {func(r *request) { r.key = r.key[1:] }, 1, wasmabi.Bound, wasmabi.InvalidRequest, wasmabi.InvalidRequest},
 		"long key":              {func(r *request) { r.key = append(r.key, 1) }, 1, wasmabi.Bound, wasmabi.InvalidRequest, wasmabi.InvalidRequest},
-		"zero key":              {func(r *request) { r.key = make([]byte, 32) }, 1, wasmabi.Bound, wasmabi.KeyUnavailable, wasmabi.AuthenticationFailed},
+		"zero key":              {func(r *request) { r.key = make([]byte, 32) }, 1, wasmabi.Bound, wasmabi.KeyUnavailable, wasmabi.KeyUnavailable},
 		"another key":           {func(r *request) { r.key[0]++ }, 1, wasmabi.Bound, wasmabi.OK, wasmabi.AuthenticationFailed},
 		"generation 0":          {func(*request) {}, 0, wasmabi.Bound, wasmabi.InvalidRequest, wasmabi.OK},
 		"no key name":           {func(r *request) { r.keyName = nil }, 1, wasmabi.Bound, wasmabi.InvalidScope, wasmabi.InvalidScope},

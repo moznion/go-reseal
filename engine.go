@@ -99,11 +99,7 @@ func (e *Engine) aead(ctx context.Context, meta KeyMetadata, sealing bool) (*sea
 	if err != nil {
 		return nil, errorf(ErrKeyUnavailable, "key provider failed")
 	}
-	build := sealed.NewAEAD
-	if sealing {
-		build = sealed.NewSealingAEAD
-	}
-	aead, err := build(&key)
+	aead, err := sealed.NewAEAD(&key)
 	if err != nil {
 		return nil, classified(err)
 	}

@@ -36,9 +36,9 @@ below.
   generation would hold values of two keys, and those of the wrong key are
   lost with it.
 - `KeyProvider` returns the same key for the same ID and is safe for
-  concurrent use. Nothing is encrypted under a key of 32
-  zero bytes, which a provider returns when it reports no error for a key
-  it did not find.
+  concurrent use. Nothing is encrypted or decrypted under a key of 32 zero
+  bytes (`ErrKeyUnavailable`), which a provider returns when it reports no
+  error for a key it did not find.
 - Old ledgers, key IDs and recovery keys are kept together, and restoring
   from them is tested.
 

@@ -406,7 +406,8 @@ func TestRoundTripAndScope(t *testing.T) {
 
 // The managed Engine reads and writes the format of the core: the fixed
 // vectors, which were produced outside this library, and the output of a
-// static Engine, in both directions.
+// static Engine, in both directions. It refuses the vectors with the key of
+// 32 zero bytes, as the core does.
 func TestSameFormatAsTheCore(t *testing.T) {
 	raw, err := os.ReadFile("../testdata/v1_vectors.json")
 	if err != nil {
@@ -440,6 +441,13 @@ func TestSameFormatAsTheCore(t *testing.T) {
 			t.Fatal(err)
 		}
 		got, err := decryptOn(ctx, e, reseal.Scope{ID: v.ID, KeyName: v.KeyName}, ct)
+		if key == ([32]byte{}) {
+			wantIs(t, err, reseal.ErrKeyUnavailable)
+			if got != nil {
+				t.Fatalf("vector %d: plaintext %x under the zero key", i, got)
+			}
+			continue
+		}
 		if err != nil || !bytes.Equal(got, want) {
 			t.Fatalf("vector %d: %x, %v", i, got, err)
 		}
@@ -1355,6 +1363,51 @@ func TestZeroKeyIsRefused(t *testing.T) {
 	wantIs(t, err, reseal.ErrKeyUnavailable)
 	if out != nil {
 		t.Fatal("partial result")
+	}
+}
+
+// A value that somebody made under the key of 32 zero bytes does not open when
+// the provider returns that key without an error.
+func TestManagedZeroKeyOpensNothing(t *testing.T) {
+	provider := watch(keys{"missing": {}, "k2": {2}})
+	e, err := managed.NewEngineWithClock(ctx, managed.EngineConfig{
+		NoMinRevisions: true,
+		Store:          newStore(state("pii", 1, row("pii", "missing", 1, false), row("pii", "k2", 2, true))),
+		Keys:           provider, KeyNames: []string{"pii"},
+		LeaseDuration: lease, LoadTimeout: loadTimeout,
+	}, newClock().Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = e.Close() }()
+	unbound, err := e.ForUnbound(email)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bound, err := e.For(email, "tenant", "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := []reseal.Identifier{reseal.ID("tenant", "tenant-7"), reseal.ID("user", "user-42")}
+	// The two ciphertexts that FORMAT.md writes out.
+	forged, _ := hex.DecodeString("0100000001101316191c1f2225282b2e3134373a3d404346494c4f5255d458a336228f1d86866f22c2446229d9383ccb1d95")
+	forgedBound, _ := hex.DecodeString("0100000001101316191c1f2225282b2e3134373a3d404346494c4f5255d458a336226200cfbc49fbce9d642bffe3715166aa")
+	for name, open := range map[string]func() ([]byte, error){
+		"Decrypt, unbound":   func() ([]byte, error) { return unbound.Decrypt(ctx, forged) },
+		"Reencrypt, unbound": func() ([]byte, error) { return unbound.Reencrypt(ctx, forged) },
+		"Decrypt, bound":     func() ([]byte, error) { return bound.Decrypt(ctx, forgedBound, record...) },
+		"Reencrypt, bound":   func() ([]byte, error) { return bound.Reencrypt(ctx, forgedBound, record...) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			out, err := open()
+			wantIs(t, err, reseal.ErrKeyUnavailable)
+			if out != nil {
+				t.Fatalf("got %x", out)
+			}
+		})
+	}
+	if provider.calls["k2"] != 0 {
+		t.Fatal("Reencrypt resolved the sealing key")
 	}
 }
 

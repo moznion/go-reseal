@@ -421,3 +421,34 @@ func TestZeroKeyIsRefused(t *testing.T) {
 		t.Fatal("partial result")
 	}
 }
+
+// A value that somebody made under the key of 32 zero bytes does not open when
+// the provider returns that key without an error.
+func TestZeroKeyOpensNothing(t *testing.T) {
+	ctx := context.Background()
+	keys := keysOf(map[string]byte{"missing": 0, "k2": 2})
+	e := mustEngine(t, newClock(), keys, ro("pii", "missing", 1), rw("pii", "k2", 2))
+	unbound, err := e.ForUnbound(emailScope)
+	noErr(t, err)
+	bound, err := e.For(emailScope, "tenant", "user")
+	noErr(t, err)
+	record := []reseal.Identifier{reseal.ID("tenant", "tenant-7"), reseal.ID("user", "user-42")}
+	forged, forgedBound := unhex(t, zeroKeyCiphertextHex), unhex(t, zeroKeyBoundCiphertextHex)
+	for name, open := range map[string]func() ([]byte, error){
+		"Decrypt, unbound":   func() ([]byte, error) { return unbound.Decrypt(ctx, forged) },
+		"Reencrypt, unbound": func() ([]byte, error) { return unbound.Reencrypt(ctx, forged) },
+		"Decrypt, bound":     func() ([]byte, error) { return bound.Decrypt(ctx, forgedBound, record...) },
+		"Reencrypt, bound":   func() ([]byte, error) { return bound.Reencrypt(ctx, forgedBound, record...) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			out, err := open()
+			wantErr(t, err, reseal.ErrKeyUnavailable)
+			if out != nil {
+				t.Fatalf("got %x", out)
+			}
+		})
+	}
+	if keys.Calls("k2") != 0 {
+		t.Fatal("Reencrypt resolved the sealing key")
+	}
+}

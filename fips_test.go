@@ -60,9 +60,9 @@ func TestFIPSModes(t *testing.T) {
 	}
 
 	// A value written elsewhere, with a fixed nonce, is read.
-	e, err = reseal.NewStatic(reseal.StaticConfig{Metadata: []reseal.KeyMetadata{ro("pii", "zero", 1)}, Keys: oneKey{}})
+	e, err = reseal.NewStatic(reseal.StaticConfig{Metadata: []reseal.KeyMetadata{ro("pii", "fixed", 256)}, Keys: fixedKey()})
 	noErr(t, err)
-	pt, err = decryptOn(ctx, e, emailScope, unhex(t, specCiphertextHex))
+	pt, err = decryptOn(ctx, e, emailScope, unhex(t, fixedCiphertextHex))
 	noErr(t, err)
 	if string(pt) != "alice" {
 		t.Fatalf("test vector: %q", pt)

@@ -140,7 +140,7 @@ func encrypt(request []byte, generation uint32, binding Binding) ([]byte, error)
 			Detail: fmt.Sprintf("plaintext is longer than %d bytes", sealed.MaxPlaintextSize),
 		}
 	}
-	aead, err := sealed.NewSealingAEAD((*[sealed.KeySize]byte)(in.key))
+	aead, err := sealed.NewAEAD((*[sealed.KeySize]byte)(in.key))
 	if err != nil {
 		return nil, err
 	}
