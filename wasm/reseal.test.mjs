@@ -102,6 +102,25 @@ test("errors have a status", () => {
   assert.equal(reseal.decrypt(scope(), stored).toString(), "alice"); // still usable
 });
 
+// The size is claimed, not allocated: a request of 4 GiB does not fit into
+// the memory of every machine that runs the tests.
+test("a request whose size does not fit into 32 bits is refused", async (t) => {
+  const own = await Reseal.load(wasm);
+  let erased = false;
+  const from = t.mock.method(Buffer, "from", () => ({ length: 2 ** 32 + 100, fill: () => { erased = true; } }));
+  let error;
+  try {
+    own.generation(new Uint8Array(45));
+  } catch (e) {
+    error = e;
+  } finally {
+    from.mock.restore();
+  }
+  assert.equal(error?.status, "invalid request");
+  assert.ok(erased);
+  assert.equal(own.decrypt(scope(), own.encrypt(scope(), 1, "alice")).toString(), "alice"); // still usable
+});
+
 test("a field can be a part of a larger buffer", () => {
   const key = new Uint8Array(40).fill(9);
   key.fill(7, 4, 36);

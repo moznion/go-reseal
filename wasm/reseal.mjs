@@ -3,6 +3,8 @@
 import { WASI } from "node:wasi";
 
 const ABI_VERSION = 1;
+// The largest request the module takes.
+const MAX_REQUEST_SIZE = 2 << 20;
 const STATUS = [
   "ok", "invalid request", "invalid scope", "invalid format",
   "invalid length", "key unavailable", "authentication failed",
@@ -94,7 +96,8 @@ export class Reseal {
       throw new Error("the module stopped in an earlier call; load it again");
     }
     try {
-      const at = module.reseal_request(request.length);
+      // WebAssembly would silently reduce a larger size to 32 bits.
+      const at = request.length > MAX_REQUEST_SIZE ? 0 : module.reseal_request(request.length);
       if (at === 0) throw new ResealError(1, "the request is empty or too large");
       // memory.buffer is read again after every call: a call can grow the
       // memory, which detaches the previous buffer.
