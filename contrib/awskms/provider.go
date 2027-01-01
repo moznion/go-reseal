@@ -193,7 +193,9 @@ type Decrypter interface {
 
 // Config configures a Provider.
 type Config struct {
-	// Client calls KMS. Required.
+	// Client calls KMS. Give its HTTP client a timeout: without one, a call
+	// that hangs holds up all callers of its real key until RequestTimeout,
+	// see "Requests" in the package comment. Required.
 	Client Decrypter
 	// KMSKeyID names the KMS key that wrapped the real keys: a key ID, a
 	// key ARN, an alias name or an alias ARN. KMS refuses a wrapped key
@@ -435,6 +437,12 @@ func (p *Provider) resolveOnce(ctx context.Context, keyID string) (key [keySize]
 	// What is asked for is not in memory: the time to drop what
 	// nobody may use any more.
 	p.sweep(now)
+	// The context may have ended on the way here, and a request would go on
+	// without it.
+	if err := ctx.Err(); err != nil {
+		p.mu.Unlock()
+		return [keySize]byte{}, false, err
+	}
 	if e = p.entries[keyID]; e == nil {
 		e = &entry{}
 		p.entries[keyID] = e
@@ -643,10 +651,21 @@ func (f foreign) Error() string { return f.text }
 func (f foreign) Unwrap() error { return f.err }
 
 // readable reads the text of err, an error of Wrapped or the client, once. A
-// panic there is one of the request, which ask reports without its value. fmt,
-// which would recover it and put the value into the text, gets the text only.
-func readable(err error) error {
-	return foreign{err.Error(), err}
+// panic there takes the place of the text, without its value, and the errors of
+// other KMS keys are kept. fmt, which would recover the panic and put the value
+// into the text, gets the text only.
+func readable(err error) (read error) {
+	returned := false
+	defer func() {
+		if returned {
+			return
+		}
+		value := recover()
+		read = foreign{fmt.Sprintf("an error of type %T panicked with a value of type %T in %s", err, value, panicSite()), err}
+	}()
+	read = foreign{err.Error(), err}
+	returned = true
+	return read
 }
 
 // search asks each KMS key of the configuration until one unwraps the key.
@@ -664,15 +683,10 @@ func (p *Provider) search(ctx context.Context, keyID string, wrapped []byte) (*k
 		if err == nil {
 			return out, nil
 		}
-		failures = append(failures, err)
+		failures = append(failures, readable(err))
 		if ctx.Err() != nil {
 			break
 		}
-	}
-	// Read only now: a panic there must not keep the next KMS key from being
-	// asked.
-	for i, err := range failures {
-		failures[i] = readable(err)
 	}
 	return nil, errors.Join(failures...)
 }

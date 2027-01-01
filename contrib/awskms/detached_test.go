@@ -542,6 +542,33 @@ func TestPanicOfAnErrorDoesNotEndTheSearch(t *testing.T) {
 	}
 }
 
+// When every KMS key fails, OnError receives the errors of all of them, also
+// when the text of one cannot be read.
+func TestPanicOfAnErrorKeepsTheOthers(t *testing.T) {
+	refused := errors.New("AccessDeniedException")
+	for _, broken := range []string{newKMSKey, kmsKey} {
+		x := newFixture(t, func(c *awskms.Config) {
+			c.KMSKeyID, c.PreviousKMSKeyIDs = newKMSKey, []string{kmsKey}
+		}, "k1")
+		x.kms.failKey = map[string]error{newKMSKey: refused, kmsKey: refused}
+		x.kms.failKey[broken] = explosive{}
+		key, err := x.p.Resolve(context.Background(), "k1")
+		unavailable(t, broken, key, err)
+		if len(x.causes) != 1 {
+			t.Fatalf("%s: %d causes", broken, len(x.causes))
+		}
+		text := x.causes[0].Error()
+		for _, want := range []string{"AccessDeniedException", "explosive", "panicked", "detached_test.go:"} {
+			if !strings.Contains(text, want) {
+				t.Errorf("%s: %q is missing in %q", broken, want, text)
+			}
+		}
+		if strings.Contains(text, detail) || !errors.Is(x.causes[0], refused) {
+			t.Errorf("%s: the cause is %q", broken, text)
+		}
+	}
+}
+
 // fickle is an error that can be read once.
 type fickle struct{ reads *atomic.Int32 }
 
@@ -612,4 +639,18 @@ func TestRequestTimeCountsFromThePeriod(t *testing.T) {
 			t.Fatalf("a request that started %v late may take another %v", delay, got)
 		}
 	})
+}
+
+// A caller whose context ends before its request begins, for example while it
+// waits for the lock of the Provider, starts none.
+func TestEndedContextStartsNoRequest(t *testing.T) {
+	x := newFixture(t, nil, "k1")
+	ctx, cancel := context.WithCancel(context.Background())
+	x.p.SetClock(func() time.Time { cancel(); return x.clock.Now() }) // read under the lock
+	if _, err := x.p.Resolve(ctx, "k1"); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	if x.p.Pending("k1") || x.p.Entries() != 0 || x.reads() != 0 || x.kms.calls() != 0 {
+		t.Fatalf("a request began: %d entries, %d reads, %d calls of KMS", x.p.Entries(), x.reads(), x.kms.calls())
+	}
 }

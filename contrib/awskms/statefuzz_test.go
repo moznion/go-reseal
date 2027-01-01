@@ -27,9 +27,9 @@ func FuzzProviderStates(f *testing.F) {
 	f.Add([]byte{0, 0, 4, 1, 2, 0, 0, 0, 1, 1, 4, 0, 0, 0})        // Purge while KMS fails
 	f.Add([]byte{0, 1, 3, 1, 0, 1, 3, 0, 0, 1, 6, 0, 1, 12, 6, 0}) // Forget, and a sweep at the end of the period
 	f.Add([]byte{0, 0, 1, 6, 0, 1, 1, 6, 7, 0, 1, 6, 7, 0})        // the keys are counted as their periods end
-	f.Add([]byte{0, 0x80, 0, 0, 1, 12, 0, 0x80, 0, 0})             // a caller gives up, and the next one is answered from memory
-	f.Add([]byte{0, 0xa0, 0, 0, 2, 0, 0, 0xc0, 0, 0})              // Purge and Forget overtake a request whose caller gave up
-	f.Add([]byte{4, 1, 0, 0x80, 4, 0, 0, 0, 1, 1, 0, 0xa0})        // a request fails after its caller gave up
+	f.Add([]byte{0, 0x80, 0, 2, 1, 12, 0, 0x80, 0, 2})             // a caller gives up, and the next one is answered from memory
+	f.Add([]byte{0, 0xa0, 0, 1, 2, 0, 0, 0xc0, 0, 0})              // Purge and Forget overtake a request whose caller gave up
+	f.Add([]byte{4, 1, 0, 0x80, 4, 0, 0, 2, 1, 1, 0, 0xa0})        // a request fails after its caller gave up
 	f.Fuzz(func(t *testing.T, steps []byte) {
 		const period, maxKeys = time.Minute, 2
 		ids := []string{"k1", "k2", "k3"}

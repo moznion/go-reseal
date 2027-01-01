@@ -482,16 +482,24 @@
     "name": "awskms: OnError receives the value of a panic",
     "module": "contrib/awskms",
     "file": "contrib/awskms/provider.go",
-    "old": "with a value of type %T in %s",
-    "new": "with a value of type %v in %s",
+    "old": "the request panicked with a value of type %T in %s",
+    "new": "the request panicked with a value of type %v in %s",
     "run": "TestPanicDoesNotBlockTheKey"
+  },
+  {
+    "name": "awskms: OnError receives the value of a panic while the text of an error is read",
+    "module": "contrib/awskms",
+    "file": "contrib/awskms/provider.go",
+    "old": "an error of type %T panicked with a value of type %T in %s",
+    "new": "an error of type %T panicked with a value of type %v in %s",
+    "run": "TestPanicOfAnErrorHidesItsValue|TestPanicOfAnErrorKeepsTheOthers"
   },
   {
     "name": "awskms: a panic with the value nil passes for a key",
     "module": "contrib/awskms",
     "file": "contrib/awskms/provider.go",
-    "old": "\t\tif returned {",
-    "new": "\t\tif returned || recover() == nil {",
+    "old": "\t\tif returned {\n\t\t\treturn\n\t\t}\n\t\t// With GODEBUG",
+    "new": "\t\tif returned || recover() == nil {\n\t\t\treturn\n\t\t}\n\t\t// With GODEBUG",
     "run": "TestPanicDoesNotBlockTheKey"
   },
   {
@@ -514,9 +522,25 @@
     "name": "awskms: OnError receives the value of a panic in an Error method",
     "module": "contrib/awskms",
     "file": "contrib/awskms/provider.go",
-    "old": "return foreign{err.Error(), err}",
-    "new": "return err",
+    "old": "read = foreign{err.Error(), err}",
+    "new": "read = err",
     "run": "TestPanicOfAnErrorHidesItsValue|TestTextOfAnErrorIsReadOnce"
+  },
+  {
+    "name": "awskms: an error whose text cannot be read hides those of the other KMS keys",
+    "module": "contrib/awskms",
+    "file": "contrib/awskms/provider.go",
+    "old": "value := recover()",
+    "new": "var value any",
+    "run": "TestPanicOfAnErrorKeepsTheOthers"
+  },
+  {
+    "name": "awskms: a caller whose context ended starts a request",
+    "module": "contrib/awskms",
+    "file": "contrib/awskms/provider.go",
+    "old": "\tif err := ctx.Err(); err != nil {\n\t\tp.mu.Unlock()\n\t\treturn [keySize]byte{}, false, err\n\t}\n",
+    "new": "",
+    "run": "TestEndedContextStartsNoRequest"
   },
   {
     "name": "awskms: a request that ends with runtime.Goexit counts as a success",
