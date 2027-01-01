@@ -29,6 +29,20 @@ one statement per `Load`.
   and refuse to lower it, to change the real key of a generation and to
   delete a generation or a key set. To retire a generation, set its `status`
   to `disabled`.
+- A `status` applies to its own key set only. A real key that several key
+  sets name stays usable in each of them until its generation there is
+  disabled too. Before and after a revocation, list every generation that
+  names the real key:
+
+  ```sql
+  SELECT key_name, version, status
+  FROM encryption_key_versions
+  WHERE key_id = 'pii-key-001'
+  ORDER BY key_name, version;
+  ```
+
+  The query covers this database only. Check other databases and static
+  ledgers that name the real key as well.
 - An `INSERT` of a generation has to name its `status`; there is no default.
   Add a new generation as `decrypt_only`.
 - To switch the current generation, set the `status` of the old row to

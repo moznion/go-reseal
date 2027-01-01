@@ -256,7 +256,7 @@ When the number of generations in production exceeds the target, the policy also
 
 ### 6.2 Management ledger and least privilege
 
-The contract stays the same when the static ledger of §4 moves to a management store. A real key ID is permanently bound to a format and a real key. There is one current pointer per key set, and it points only to an existing generation. The Revision never goes backwards, whether by a restart, a restoration or a rollback. The revocation of a real key applies to all its aliases.
+The contract stays the same when the static ledger of §4 moves to a management store. A real key ID is permanently bound to a format and a real key. There is one current pointer per key set, and it points only to an existing generation. The Revision never goes backwards, whether by a restart, a restoration or a rollback. The status of a generation belongs to one key set: to revoke a real key, the administrator applies the revocation to every key set that names it.
 
 ```sql
 -- PostgreSQL example of the mapping table. Changeable permissions and the current pointer are managed separately
@@ -329,7 +329,7 @@ Monitor the count per generation, the classes of failures, the processing speed 
 
 A snapshot of the management store is fetched in the background directly from the authoritative store, and the ordinary path uses the published state. The local state is never a reason to extend a deadline. Decryption looks up the permission by set name and generation. Apart from the write expiry, the freshness of a read permission is also limited to lease_duration from the start of the query, and reading stops when that deadline is reached until the permission is confirmed again. A revocation of writing only does not block reading. A change of a read permission also advances the Revision.
 
-The KeyMetadataStore inside managed returns the Revision, the current generation, and the KeyMetadata and permission deadline of each generation together per key set. No API to replace StaticConfig is added. The management side reads the write permission from the authoritative store in a consistent state. The KeyProvider of §4 is responsible for key material. The business database and the management store may be different DBMSs. The condition is that all writers of the same real key follow a common permission state.
+The KeyMetadataStore inside managed returns the Revision, the current generation, and the KeyMetadata and permission deadline of each generation together per key set. No API to replace StaticConfig is added. The management side reads the write permission from the authoritative store in a consistent state. The KeyProvider of §4 is responsible for key material. The business database and the management store may be different DBMSs. The condition is that all writers of the same key set follow a common permission state.
 
 | Management store | How to fetch and what to note |
 |---|---|
