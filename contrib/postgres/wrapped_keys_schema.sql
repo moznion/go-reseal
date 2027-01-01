@@ -15,7 +15,7 @@
 -- owner.
 --
 -- A process that resolves real keys only reads the table: give it SELECT
--- and nothing else. The administrator needs INSERT.
+-- and nothing else. The administrator needs SELECT and INSERT.
 --
 -- The trigger functions run with the privileges of whoever writes. Each has
 -- a search_path of its own, so that a function or an operator that somebody

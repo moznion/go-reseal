@@ -30,11 +30,11 @@ type Scope struct {
 // key behind a row or reuse a retired Version. The same key material must
 // always use the same KeyID, also under another KeyName.
 //
-// An Engine checks that a KeyID keeps its key, for the keys it seals with
+// An Engine checks that a KeyID keeps its key, for the keys it encrypts with
 // and for as long as it lives: Encrypt and Reencrypt fail with
 // ErrKeyUnavailable when the KeyProvider returns another key than the KeyID
-// sealed with before. Otherwise one generation would hold values of two
-// keys. The check does not reach other Engines, other processes or earlier
+// came with at an earlier encryption. Otherwise one generation would hold
+// values of two keys. The check does not reach other Engines, other processes or earlier
 // runs, so the rule stays the operator's to keep: decrypt a stored value of
 // the current generation before a process begins to write.
 //
@@ -138,7 +138,7 @@ func (s *keySet) writable() (KeyMetadata, error) {
 type Engine struct {
 	sets map[string]*keySet
 	keys KeyProvider
-	// identity holds which key each real key ID sealed with.
+	// identity holds the key each real key ID came with for encryption.
 	identity sealed.KeyRegistry
 	now      func() time.Time
 }
@@ -151,8 +151,8 @@ type Engine struct {
 // a key set has more than one KeyCurrent row. A KeyCurrent row additionally
 // requires a non-zero ExpiresAt.
 //
-// A key set without a KeyCurrent row is read-only: Encrypt and Reencrypt fail
-// with ErrKeyUnavailable. An ExpiresAt in the past is accepted so that a
+// A key set without a KeyCurrent row is read-only: Encrypt, Reencrypt and
+// NeedsRotation fail with ErrKeyUnavailable. An ExpiresAt in the past is accepted so that a
 // process can restart and keep decrypting after the deadline.
 //
 // NewStatic resolves no keys. It cannot verify the ledger against earlier

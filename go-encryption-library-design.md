@@ -1,19 +1,19 @@
 # go-reseal design document: encryption of values per purpose and key rotation
 
-2026-12-27 | Draft implementation specification of `moznion/go-reseal`. The Go module is `github.com/moznion/go-reseal`, the package name is `reseal`.
+This document specifies the design of `moznion/go-reseal` and its reasons. The Go module is `github.com/moznion/go-reseal`, the package name is `reseal`.
 
-## 1. Purpose and order of implementation
+## 1. Purpose and units
 
 The library encrypts byte strings per purpose and keeps old values readable after the keys are renewed. It does not depend on where a value is stored: the caller may use SQL, a cache, a queue or a file. A database column is one typical use. The library does not scan or update the storage.
 
-| Unit | Responsibility | Available |
+| Unit | Responsibility | Where |
 |---|---|---|
-| Core | Scope, Engine, ciphertext format, authentication, static keys of several generations, re-encryption of a single value | MVP |
-| managed | Polling, Key Lease, dynamic switching | Later, as an optional feature |
-| contrib | Management stores for specific databases and cloud SDKs | Later, as separate modules |
+| Core | Scope, Engine, ciphertext format, authentication, static keys of several generations, re-encryption of a single value | Package `reseal` of the root module |
+| managed | Polling, Key Lease, dynamic switching, rotation policy | Optional package `managed` of the root module |
+| contrib | Stores for specific databases and key providers on cloud SDKs | Separate modules `contrib/postgres` and `contrib/awskms` |
 | Application | Persistence of the data, detection of concurrent updates, migration of all values, approval of key deployment and destruction | Outside the library |
 
-Claude Code implements §2 to §4 and the initial tests of §8 first. §5 is a usage example. §6 and §7 are kept as the specification for extensions. The Core takes in no SQL driver, cloud SDK, configuration file parser or synchronization goroutine. Check the Go version and the naming conventions of the user's existing project.
+§2 to §4 describe the Core, §5 shows its use from generated code, §6 describes managed and contrib, and §8 lists how the library is verified. The Core takes in no SQL driver, cloud SDK, configuration file parser or synchronization goroutine.
 
 ## 2. Public API and what it protects against
 
@@ -44,7 +44,7 @@ type Cipher interface {
 }
 ```
 
-NewStatic validates the ledger of §4, the presence of a key source and the permissions, and returns `(*Engine, error)`. It does not fetch key material; keys are resolved per operation. Engine.For fixes the purpose and the names of the identifiers that make up a record; it refuses an invalid ID, an unknown key set and missing, empty or repeated names, and returns `(*Cipher, error)`. Each call of the Cipher takes the identifiers with their names, in any order, refuses missing, repeated and unknown names, and binds the value to the record with the encoding of Scope.BoundTo, in the order of the names given to Engine.For. The names are not part of the stored value. NeedsRotation takes no record, because it does not authenticate. Engine.ForUnbound returns an UnboundCipher with the same operations without a record; it serves values that belong to no record, and a Cipher never falls back to it. When a key is temporarily unavailable, the operation that needs it fails.
+NewStatic validates the ledger of §4, the presence of a key source and the statuses, and returns `(*Engine, error)`. It does not fetch key material; keys are resolved per operation. Engine.For fixes the purpose and the names of the identifiers that make up a record; it refuses an invalid ID, an unknown key set and missing, empty or repeated names, and returns `(*Cipher, error)`. Each call of the Cipher takes the identifiers with their names, in any order, refuses missing, repeated and unknown names, and binds the value to the record with the encoding of Scope.BoundTo, in the order of the names given to Engine.For. The names are not part of the stored value. NeedsRotation takes no record, because it does not authenticate. Engine.ForUnbound returns an UnboundCipher with the same operations without a record; it serves values that belong to no record, and a Cipher never falls back to it. When a key is temporarily unavailable, the operation that needs it fails.
 
 ```go
 // e is an initialized *reseal.Engine. The example does not depend on the storage.
@@ -57,17 +57,17 @@ func protect(ctx context.Context, e *reseal.Engine, userID string, data []byte) 
 
 NeedsRotation selects candidates by format and generation; false is no proof of authenticity. Reencrypt authenticates the original value every time, checks the current permission again and encrypts with a new nonce. A caller that has fixed the target generation of a migration compares the result with it before storing, and plans again if a switch happened. To change an ID or a key set, decrypt with the old Scope and encrypt with the new one.
 
-The initial limit for the plaintext of one value is 1 MiB; a v1 ciphertext is at most 1 MiB + 45 B. Lengths are checked before and after decryption and before encryption. An unknown format, an invalid length, an unavailable key, a failed authentication and a cancellation are distinguished, and a value that failed authentication is never treated as plaintext.
+The limit for the plaintext of one value is 1 MiB; a v1 ciphertext is at most 1 MiB + 45 B. Lengths are checked before and after decryption and before encryption. An unknown format, an invalid length, an unavailable key, a failed authentication and a cancellation are distinguished, and a value that failed authentication is never treated as plaintext.
 
 Errors are classified by the following sentinel errors, which the caller tests with errors.Is. Cancellation and an exceeded deadline return the standard context.Canceled and context.DeadlineExceeded. An error returned by KeyProvider may contain secret values, so it is neither wrapped nor included in the message.
 
 | Sentinel error | Condition |
 |---|---|
 | ErrInvalidConfig | NewStatic refused the configuration |
-| ErrInvalidScope | The ID or the key set name is invalid, the key set is not in the ledger, or the identifiers of the record are all empty, malformed or not exactly those the Cipher takes |
+| ErrInvalidScope | The ID or the key set name is invalid, the key set is not in the ledger, the names given to Engine.For are missing, empty or repeated, or the identifiers of the record are all empty, malformed or not exactly those the Cipher takes |
 | ErrInvalidFormat | Unknown format, or generation 0 |
 | ErrInvalidLength | The plaintext exceeds the limit, or the length of the ciphertext is impossible for a stored value |
-| ErrKeyUnavailable | The key set has no current generation, the generation is not in the ledger, decryption is not permitted, or the key could not be resolved or is 32 zero bytes |
+| ErrKeyUnavailable | The key set has no current generation, the generation is not in the ledger, decryption is not permitted, or the key could not be resolved, is 32 zero bytes or, for encryption, differs from the key this real key ID came with at an earlier encryption, including one that failed after that |
 | ErrEncryptionExpired | The current generation has reached its encryption expiry |
 | ErrAuthenticationFailed | The value cannot be authenticated with the given Scope and generation |
 
@@ -81,7 +81,7 @@ The byte-level rules the implementation follows and the fixed test vectors are c
 
 | Go byte range | Content | Rule |
 |---|---|---|
-| [0:1] | Format version | 0x01 in the first edition |
+| [0:1] | Format version | 0x01 |
 | [1:5] | Key generation | Unsigned 32 bit, big endian. 0 is reserved |
 | [5:29] | Nonce | 192 random bits per value |
 | [29:] | Output of XAES-256-GCM | Ciphertext of the length of the plaintext, 16-byte authentication tag |
@@ -166,7 +166,7 @@ The static ledger and the keys are injected at startup. Key material is supplied
 
 ## 5. Interoperation with external applications
 
-The following is an example of a connection that uses definitions of the user's side. No type or dependency specific to generated code is added to go-reseal. The library can be released on its own with only §2 to §4 and the Core tests of §8.
+The following is an example of a connection that uses definitions of the user's side. No type or dependency specific to generated code is added to go-reseal.
 
 ### Connection contract v1
 
@@ -201,7 +201,7 @@ func bind(e *reseal.Engine) gen.BindCipher {
 
 **Integration test:** Decrypt a value that was encrypted under the Scope that BoundTo builds for the record, and check the opposite direction as well. It fails with another ID, another key set or another record, and succeeds when the storage location of the same ID is renamed. Check that a value written with the old generation can be read while the old and the new key are held, and that it can be read without the old key after re-encryption. The provider maintains the fixed data for decryption. An independent test module on the embedding side pins the versions of both and runs the compatibility test at every update.
 
-## 6. Operational extensions (after the MVP)
+## 6. Operational extensions
 
 The following are management features that the user opts into. Keys are configured through the Go API. The YAML is an example for operators who externalize the configuration; it is not part of the SQL generation settings of the application.
 
@@ -239,7 +239,7 @@ RotationPolicy of managed takes as its configuration the maximum age, the time n
 
 | Decision | Condition |
 |---|---|
-| Stop writing | The expiry was reached. Every Engine refuses new encryptions, and the management process switches to the next generation at once |
+| Stop writing | The expiry was reached. Every Engine refuses new encryptions from the ExpiresAt of the ledger row on, and the management process switches to the next generation at once |
 | Prepare a switch | The time left until the expiry is no longer than the time needed for the preparation |
 | Continue | Neither of the above |
 
@@ -259,12 +259,14 @@ When the number of generations in production exceeds the target, the policy also
 The contract stays the same when the static ledger of §4 moves to a management store. A real key ID is permanently bound to a format and a real key. There is one current pointer per key set, and it points only to an existing generation. The Revision never goes backwards, whether by a restart, a restoration or a rollback. The status of a generation belongs to one key set: to revoke a real key, the administrator applies the revocation to every key set that names it.
 
 ```sql
--- PostgreSQL example of the mapping table. Changeable permissions and the current pointer are managed separately
+-- The mapping in the table of contrib/postgres. §6.5 describes the columns status and expires_at
 CREATE TABLE encryption_key_versions (
     key_name text NOT NULL,
-    key_version bigint NOT NULL CHECK (key_version BETWEEN 1 AND 4294967295),
+    version bigint NOT NULL CHECK (version BETWEEN 1 AND 4294967295),
     key_id text NOT NULL,
-    PRIMARY KEY (key_name, key_version)
+    PRIMARY KEY (key_name, version),
+    UNIQUE (key_name, key_id)
+    -- ...
 );
 ```
 
@@ -277,7 +279,7 @@ CREATE TABLE encryption_key_versions (
 
 The guarantees assume that the management store is neither tampered with nor rolled back. A process that can write to the management store directly is inside that trust boundary. The privilege to fetch keys is separate from the privilege to read the database. Caches are separated by source and real key ID, and the permission is checked every time.
 
-In a configuration where a key management service wraps the real keys, the user decides where the wrapped real keys (encrypted real keys) are stored. As one such place, each contrib module provides the table encryption_wrapped_keys and WrappedKeyStore. Its use is optional: any function that returns the encrypted real key for a real key ID can replace it with another store. The encrypted real key is the only copy of the real key, so this table guarantees the following.
+In a configuration where a key management service wraps the real keys, the user decides where the wrapped real keys (encrypted real keys) are stored. As one such place, contrib/postgres provides the table encryption_wrapped_keys and WrappedKeyStore. Its use is optional: any function that returns the encrypted real key for a real key ID can replace it with another store. The encrypted real key is the only copy of the real key, so this table guarantees the following.
 
 | Guarantee | Mechanism |
 |---|---|
@@ -321,15 +323,15 @@ Put the retirement on hold if any one of the following is not confirmed.
 
 Each user reports the scope covered, the Scope, the generation, the time of the inspection and the remaining count. The operators map these to real keys and collect the evidence. Put the retirement on hold if an unregistered use is suspected or the report of another user is missing.
 
-Monitor the count per generation, the classes of failures, the processing speed and the delay of fetching. Do not record keys, plaintexts or ciphertexts. Automatic retirement and destruction are outside the MVP.
+Monitor the count per generation, the classes of failures, the processing speed and the delay of fetching. Do not record keys, plaintexts or ciphertexts. Automatic retirement and destruction are outside the library.
 
 ### 6.5 Synchronization of keys and permission to use them (Polling + Key Lease)
 
-**First version of dynamic synchronization:** All writers fetch the management information of the keys periodically. The Key Lease limits until when a key may be used. The same rules apply to API servers, workers and migration batches. Whether decryption is permitted is decided by a separate key policy.
+**Dynamic synchronization:** All writers fetch the management information of the keys periodically. The Key Lease limits until when a key may be used. The same rules apply to API servers, workers and migration batches. Whether decryption is permitted is decided by a separate key policy.
 
 A snapshot of the management store is fetched in the background directly from the authoritative store, and the ordinary path uses the published state. The local state is never a reason to extend a deadline. Decryption looks up the permission by set name and generation. Apart from the write expiry, the freshness of a read permission is also limited to lease_duration from the start of the query, and reading stops when that deadline is reached until the permission is confirmed again. A revocation of writing only does not block reading. A change of a read permission also advances the Revision.
 
-The KeyMetadataStore inside managed returns the Revision, the current generation, and the KeyMetadata and permission deadline of each generation together per key set. No API to replace StaticConfig is added. The management side reads the write permission from the authoritative store in a consistent state. The KeyProvider of §4 is responsible for key material. The business database and the management store may be different DBMSs. The condition is that all writers of the same key set follow a common permission state.
+The KeyMetadataStore inside managed returns together, per key set, the Revision, the KeyMetadata of each generation, of which at most one is the current one, and, if the administrator set it, a shorter lease. No API to replace StaticConfig is added. The management side reads the write permission from the authoritative store in a consistent state. The KeyProvider of §4 is responsible for key material. The business database and the management store may be different DBMSs. The condition is that all writers of the same key set follow a common permission state.
 
 | Management store | How to fetch and what to note |
 |---|---|
@@ -358,8 +360,8 @@ The role of the KeyStore receives only the SELECT permission on the two tables; 
 #### Startup, periodic fetching and switching
 
 1. At startup, query the authoritative store at once and confirm a valid permission. The real key is resolved at its first use.
-2. The synchronization is shared within the process per management source. The periodic runs after the first confirmation have a small random offset (jitter); for example, the interval to the next start is spread over 90 to 100% of the configured value. Queries for the same key set do not overlap and have a timeout.
-3. A store that supports it may fetch several key sets at once. Only the sets whose permission was obtained are updated. A missing set, a failed fetch, a delayed replica or the result of an old transaction is no reason to extend the lease. An explicit revocation is applied as soon as it is detected.
+2. One Engine synchronizes all its key sets together and shares the result between its bound objects. The periodic runs after the first confirmation have a small random offset (jitter); for example, the interval to the next start is spread over 90 to 100% of the configured value. Queries for the same key set do not overlap and have a timeout.
+3. One query asks for all key sets of the Engine. Only the sets whose permission was obtained are updated. A missing set, a failed fetch, a delayed replica or the result of an old transaction is no reason to extend the lease. An explicit revocation is applied as soon as it is detected.
 4. After the preparation for decryption of §6.3, the management side atomically updates the current generation, the real key ID and the permission state on the condition of the key set name and the expected Revision, and increases the Revision. On a conflict, it fetches the authoritative state again. Each writer detects the change with its next successful query. Ordinary encryption makes no external query for synchronization.
 5. When a fetch fails, retry without extending the deadline. The deadline is checked immediately before encryption even if the synchronization loop has stopped.
 
@@ -372,20 +374,20 @@ For each key set, the verified state is held as one immutable value, which is re
 | A Revision older than the current one | Not applied, and the lease is not extended |
 | The same Revision with the same permissions | The lease is renewed only if the authoritative store was confirmed again successfully. |
 | The same Revision with a contradicting real key or permission | Not applied, and writing stops. The lease is not extended. Writing does not resume until a newer Revision without a contradiction is received. Status shows whether there is a contradiction |
-| A new Revision in which a generation of the applied state is missing or points to another real key | Not applied, and writing stops. The lease is not extended. It is recorded as the highest Revision seen, and writing does not resume until a newer Revision without a contradiction is received. To retire a generation, the management side keeps the row and removes its permissions |
+| A new Revision in which a generation of the applied state is missing or points to another real key | Not applied, and writing stops. The lease is not extended. It is recorded as the highest Revision seen, and writing does not resume until a newer Revision without a contradiction is received. To retire a generation, the management side keeps the row and sets its status to disabled |
 | A new Revision | It is applied after new encryptions from the old state are stopped, and the highest Revision seen is recorded. |
 | Revoked or disabled | Stops without waiting for a key. Writing does not resume until a new permission is confirmed from the management source |
 
 After a new state is applied, the old state does not return even if the new real key cannot be resolved. After waiting for the resolution of the real key, check again that the state has not changed.
 
-**Life cycle:** Synchronization has an explicit shutdown. A request to stop closes new operations, releases the waiters and ends the background work. The completion of a switch is not judged by Seal alone; arguments waiting to be sent, retry queues and unfinished transactions are drained as well.
+**Life cycle:** Synchronization has an explicit shutdown. A request to stop refuses new operations and ends the background work and a query in flight. An operation that waits for its real key fails when its wait ends. The completion of a switch is not judged by Seal alone; arguments waiting to be sent, retry queues and unfinished transactions are drained as well.
 
 **Races with encryption:** An atomic exchange of a reference alone cannot stop a goroutine that took the reference before the exchange. After the wait for the real key is over, check the current state, the deadline and the permission again under a read lock per key set and finish the local Seal. The side that switches closes the old state under the exclusive side of the same lock. No external I/O takes place under the lock. On the ordinary path with a valid key, no external communication is needed to check for a switch. Arguments that are already encrypted and SQL that is running are managed separately.
 
 #### Loss of communication and what is guaranteed
 
 - With automatic polling, 0 < poll_interval < lease_duration is mandatory. A poll_interval of 0 disables background polling: the application then calls Refresh itself, before the lease expires, to keep using the key set, and the next query happens only with that call. In the example, the interval is 30 seconds and the permission lasts at most 120 seconds. The deadline of a permission is measured with the monotonic clock from the start of the query to the authoritative store and does not exceed the expiry of the key itself or a shorter deadline given by the management source. A delayed response does not extend the permission. Confirm again after the time became unreliable or after a long suspend.
-- When a renewal fails, continue only within the last valid permission. New encryptions are refused from exactly the deadline on. A restart does not restore a permission. After a failed query, query again after waits that grow from 100 milliseconds to poll_interval. For example, if the last confirmation was at 12:00:00 and communication is lost immediately after it, the key cannot be used from 12:02:00 on.
+- When a renewal fails, continue only within the last valid permission. New encryptions are refused from exactly the deadline on. A restart does not restore a permission. After a failed query, query again after waits that grow from at most 100 milliseconds to poll_interval, and to 30 seconds at most. For example, if the last confirmation was at 12:00:00 and communication is lost immediately after it, the key cannot be used from 12:02:00 on.
 - During **an ordinary switch**, writes of the old generation may be mixed in until all writers have detected the change by polling. The switch is complete once the applied Revision of each writer and the completion of old operations are confirmed. For a writer that does not respond, confirm that it is stopped or isolated. A successful update of the management table alone does not retire the old key.
 - For **an emergency revocation**, disable the permission in every key set of the authoritative store that names the real key and advance the Revision of each. Even in normal operation, detection is delayed until the next query. While communication is lost, the old key may be used for at most the rest of the lease. If writing must be blocked immediately, block the old path at the database and stop or check existing sessions and unfinished transactions. The lease does not control until when a ciphertext that was already created can be committed.
 - Monitor the time since the last confirmation, the applied Revision, the time a switch takes, the number of stops because of an expired deadline and the number of writers that have not converged. Do not record key material or the values to encrypt.
@@ -412,67 +414,62 @@ After a new state is applied, the old state does not return even if the new real
   | Rotation by KMS (automatic or by manual instruction) | Nothing to do. The ID of the KMS key does not change and KMS keeps the earlier key material, so existing encrypted real keys can be decrypted as they are |
   | Migration to another KMS key | (1) Configure all processes with the destination as the main KMS key and the source as a "previous KMS key". The KeyProvider requests decryption with the main KMS key and, if that fails, again with the previous KMS keys. (2) An administrator rewraps the encrypted real keys one by one with ReEncrypt of KMS and replaces them in the store. The plaintext real key does not leave KMS. (3) After all are replaced, remove the source from the configuration |
 
-- **Extension with a DEK per value:** A separate module encrypts locally with a DEK obtained by GenerateDataKey and stores only the encrypted DEK. A read decrypts it with a permitted KMS key and the same non-secret EncryptionContext. The plaintext DEK is held as briefly as possible. The initial proposal works per value, so N rows × M columns can cause up to N×M decryption calls. Measure the cost, latency, rate limits and behavior on failures before introducing it.
-- **Limit of the granularity:** This API works per column value. Sharing a DEK within one row, as kms_encrypted does, needs a separate contract that covers the life cycle of a row, partial UPDATEs and the reading and writing of an additional key column. An implicit global cache is no substitute.
+## 7. Searching
 
-To handle a different DEK per value with the fixed header, an RFC defines a new format version, what is authenticated, the limit of the ciphertext and the compatibility of rewrapping.
+The library offers no search over encrypted values. Every encryption of the same plaintext gives another ciphertext, so stored values cannot be compared for equality. Search SQL, indexes and paging are the responsibility of the storage.
 
-## 7. Future support for searching
+## 8. Verification
 
-A separate RFC considers the generation of exact-match tokens with a dedicated search key. Encryption keys and search keys are separate. The API is not fixed until normalization, the equality relations that leak and the double writes during a renewal of the search key are agreed with the users. Search SQL, indexes and paging are the responsibility of the storage.
-
-## 8. Implementation plan and acceptance criteria
-
-| PR | Acceptance criteria |
+| Part of the Core | What the tests check |
 |---|---|
-| 1. Format and encryption | The AAD bytes of §3 match (header and AAD for the generations 1, 256, 0x01020304 and 0xFFFFFFFF), fixed ciphertexts that were generated independently are decrypted, empty values, arbitrary bytes and values at the limit make the round trip, one byte too many and truncation are refused. Changes of the header, the tag and the Scope are detected, and the decoder is fuzzed |
-| 2. Static management of generations | Key generations 1 and 2 coexist; decryption continues just before, exactly at and after the encryption expiry and after a restart past it; duplicates within one configuration are refused and the history is inspected at deployment; no new encryption uses the old key; the old key can be removed after re-encryption; restoration is tested |
-| 3. Public API | Conformance to the local types of §5. Run go test -race and the compatibility test with existing ciphertexts |
+| Format and encryption | The AAD bytes of §3 match (header and AAD for the generations 1, 256, 0x01020304 and 0xFFFFFFFF), fixed ciphertexts that were generated independently are decrypted, empty values, arbitrary bytes and values at the limit make the round trip, one byte too many and truncation are refused. Changes of the header, the tag and the Scope are detected, and the decoder is fuzzed |
+| Static management of generations | Key generations 1 and 2 coexist; decryption continues just before, exactly at and after the encryption expiry and after a restart past it; duplicates within one configuration are refused; no new encryption uses the old key; the old key can be removed after re-encryption; restoration is tested |
+| Public API | Conformance to the local types of §5, compatibility with existing ciphertexts, and concurrent use under the race detector |
 
-PRs 1 to 3 are the MVP. It runs without a management service, and test data that shows that past ciphertexts can be decrypted is maintained for every release. Only test keys are used, and production keys are not recorded.
+The Core runs without a management service, and test data that shows that past ciphertexts can be decrypted is maintained for every release. Only test keys are used, and production keys are not recorded.
 
-Test that changing the ledger input after construction does not change the selection, a read-only configuration, several Scopes that use the same real key, and an expiry while waiting in Resolve. The inspection of the history of old generations is tested on the deployment side. Tests of the expiry boundary replace a private clock held per Engine; no clock is added to the public API or to package variables.
+The tests also cover that changing the ledger input after construction does not change the selection, a read-only configuration, several Scopes that use the same real key, and an expiry while waiting in Resolve. The inspection of the history of old generations is tested on the deployment side. Tests of the expiry boundary replace a private clock held per Engine; no clock is added to the public API or to package variables.
 
-The Core is verified with the following methods.
+The library is verified with the following methods.
 
 | Method | What it covers |
 |---|---|
-| Fuzzing | For any input, the decoder and the four operations do not panic, return a partial plaintext or change the input |
+| Fuzzing | For any input, the decoder and the four operations do not panic, return a partial plaintext or change the input. For any sequence of steps, the Engine of managed and the KeyProvider of contrib/awskms keep their rules for generations, leases and cache periods |
 | Exhaustive comparison with a reference model | For all combinations of a ledger with two generations, the results and the error classes of NewStatic and the four operations match a specification written independently |
 | Property-based tests | The encoding of the AAD is injective; the header makes the round trip |
 | Mutation tests | The tests detect implementations in which one place is broken, such as the second check of the expiry, the AAD or the check of a length |
-| Static analysis | go vet, staticcheck, govulncheck |
+| Static analysis | go vet, staticcheck, golangci-lint, govulncheck, and a limit for the complexity of a function |
 | Quint model (spec/lease.qnt) | For the Engine of managed together with a management store, across delayed and failed queries, responses with an old Revision, and switches and revocations during a wait: no Seal in a state that is not applied or does not permit encryption; no Seal once the lease period or more has passed since the store was read; the applied Revision does not go backwards; a Revision that contradicts the applied state is not applied, and there is no Seal until a newer Revision arrives; likewise no Seal after the applied Revision was returned with different content. The state the Engine reads first has nothing to be compared with, so it is applied as it is. It is also checked that a model without the second check after a wait, a model that counts the lease from the response, a model that applies an old Revision and a model that does not record a refused Revision are found to violate this |
-| Quint model (spec/managed.qnt) | Checks the Engine of managed for two processes that write one key set with two real keys. Across delayed and failed queries, responses with an old Revision, restarts of a process and switches of the real key while a writer waits for its key: the real key used for Seal is the one of the state the Seal happens in; no Seal in a state that is not applied or does not permit encryption; no Seal after the lease period has passed since the start of the query that confirmed the applied state; no Seal when the wall clock is at or after the encryption expiry of that state. All reachable states of small configurations are explored, and larger configurations are simulated. It is also checked that a model without the second check before Seal, a model whose second check leaves out the encryption expiry, a model that keeps the resolved real key after a switch and a model that counts the lease from the response are found to violate this |
-| Model-based tests (spec/lease.qnt and managed.Engine) | The Engine executes traces of the model produced by Quint one step at a time, with a management store, a clock and a KeyProvider that the test controls. After each step, the state of the Engine (the applied Revision, the highest Revision seen, the deadline of the lease, whether there is a contradiction, the progress of the query and the writers) matches the state of the model; encryption succeeds in a step in which the model performs a Seal and does not succeed in a step in which the model aborts. Fixed traces are kept in the repository, and CI also generates and replays new traces every time |
+| Quint model (spec/managed.qnt) | Checks the Engine of managed for two processes that write one key set with two real keys. Across delayed and failed queries, responses with an old Revision, restarts of a process and switches of the real key while a writer waits for its key: the real key used for Seal is the one of the state the Seal happens in; no Seal in a state that is not applied or does not permit encryption; no Seal after the lease period has passed since the start of the query that confirmed the applied state; no Seal when the wall clock is at or after the encryption expiry of that state. Further configurations add a second key set that shares the real keys, a wall clock that is set back and an encryption expiry that is reached. All reachable states of small configurations are explored, and larger configurations are simulated. It is also checked that a model without the second check before Seal, a model whose second check leaves out the encryption expiry, a model that keeps the resolved real key after a switch, a model that counts the lease from the response and a model whose lease ends on the wall clock alone are found to violate this |
+| Quint model (spec/keyperiod.qnt) | A provider that gives out a real key for a period after a key management service allowed it does not give it out a period or more after it was withdrawn. It is also checked that a model that uses late answers and a model that counts the period from the answer are found to violate this |
+| Model-based tests (spec/lease.qnt, spec/managed.qnt and managed.Engine) | The Engine executes traces of the model produced by Quint one step at a time, with a management store, a clock and a KeyProvider that the test controls. After each step, the state of the Engine (the applied Revision, the highest Revision seen, the deadline of the lease, whether there is a contradiction, the progress of the query and the writers) matches the state of the model; encryption succeeds in a step in which the model performs a Seal and does not succeed in a step in which the model aborts. Traces of spec/managed.qnt are replayed on two Engines in the same way. Fixed traces are kept in the repository, and CI also generates and replays new traces every time |
 | Quint model (spec/seal.qnt) | For several writers, there is no Seal at or after the expiry, even if time passes and operations are interrupted between the check of the expiry, the resolution of the key and Seal. It is also checked that a model without the second check of the expiry before Seal is found to violate this |
+| Linearizability | The results of concurrent calls of Encrypt and Refresh of managed can be explained by one order of the calls |
 
-### Tests of later modules
+### Tests of managed and contrib
 
-The acceptance criteria for the management of generations are verified in the PR that introduces each feature.
+The tests of the management of generations check the following.
 
-- Check just before, exactly at and after the expiry with a fake clock. New encryptions stop, and permitted decryption continues.
-- Inject duplicate manual switches, delayed distribution and an emergency revocation. No double switch happens, and there are zero Seals for writes whose safety cannot be confirmed.
+- Just before, exactly at and after the expiry with a fake clock: new encryptions stop, and permitted decryption continues.
+- Two administrators who change a key set from the same Revision: only one succeeds. A revocation or an expiry while an encryption waits for its real key: no Seal.
 
-- While v1 and v2 are mixed, both can be read. Writes after the switch use v2. An unknown generation, another key set and a revoked cache entry are refused.
-- Verify fetching a generation again after its eviction from the cache, an expiry, concurrent fetching and a store failure with a fake clock and a fake store.
+- While v1 and v2 are mixed, both can be read. Writes after the switch use v2. An unknown generation, another key set and a revoked generation are refused.
+- In contrib/awskms, fetching a real key again after its eviction from the cache or the end of its cache period, concurrent fetching and a failure of KMS, with a fake clock and a fake KMS.
 
-- A new key can be distributed even while the target of 3 generations is temporarily exceeded, and v4 can be read after a rollback. An existing decryption permission is not removed automatically.
+- An exceeded target number of generations does not change the decision of the RotationPolicy. A value of the newer generation can be read after a rollback.
 
-Acceptance criteria for key synchronization and the lease
+The tests of key synchronization and the lease check the following.
 
-- Reproduce lost communication with a fake clock and distinguish just before from exactly at the deadline. Refuse an extension of the deadline by a late response, a failure or an old Revision. Check a revocation of reading only, an exceeded write expiry only and a stale read permission separately.
-- With both a fake KeyMetadataStore and PostgreSQL, confirm that the switch happens at the next successful periodic query even without business SQL.
-- Check a failed first fetch, the range of the jitter, a set missing from a combined fetch, a stopped synchronization loop and a reconnection after the deadline. Confirm by the number of calls that ordinary encryption causes no query.
-- Inject reordering, duplicates, an intended rollback and a failure to obtain a new key. With concurrency tests, check that no Seal with the old key starts after the old state is closed.
-- In Quint, verify that a generation whose revocation was applied is not used again, and that the writers converge on the assumption that, after communication recovers, the management state is stable and a retry succeeds. Immediate revocation without blocking from outside is not guaranteed.
-
-**PR 4 (synchronization of the operational extension):** The PostgreSQL implementation of KeyMetadataStore, polling with jitter, Key Lease, and tests of the Revision and of races with a switch. Document the assumptions of distributed operation and the procedure for an emergency block.
+- Lost communication with a fake clock, just before and exactly at the deadline. A late response, a failure or an old Revision does not extend the deadline. A revocation of reading only, an exceeded write expiry only and a stale read permission are checked separately.
+- With both a fake KeyMetadataStore and PostgreSQL, the switch happens at the next successful periodic query even without business SQL.
+- A failed first fetch, the range of the jitter, a set missing from a combined fetch, a stopped synchronization loop and a reconnection after the deadline. The number of calls shows that ordinary encryption causes no query.
+- Old and repeated answers, an intended rollback and a failure to obtain a real key during a switch. Concurrency tests check that no Seal with the old key starts after the old state is closed.
+- The Quint models check that a generation whose revocation was applied is not used again. They do not check that the writers converge: a test checks that an Engine whose lease ended encrypts again after the store recovered. Immediate revocation without blocking from outside is not guaranteed.
 
 ## 9. References
 
 - [C2SP XAES-256-GCM](https://c2sp.org/XAES-256-GCM): the scheme, its key derivation and its test vectors
 - [Go crypto/cipher](https://pkg.go.dev/crypto/cipher): AEAD
-- [AWS KMS GenerateDataKey](https://docs.aws.amazon.com/kms/latest/APIReference/API_GenerateDataKey.html) / [Encryption context](https://docs.aws.amazon.com/kms/latest/developerguide/encrypt_context.html): DEKs and the non-secret authenticated context
+- [AWS KMS GenerateDataKeyWithoutPlaintext](https://docs.aws.amazon.com/kms/latest/APIReference/API_GenerateDataKeyWithoutPlaintext.html) / [Encryption context](https://docs.aws.amazon.com/kms/latest/developerguide/encrypt_context.html): wrapped real keys and the non-secret authenticated context
 
 - [OWASP Cryptographic Storage Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Cryptographic_Storage_Cheat_Sheet.html): key rotation and the handling of old data

@@ -79,8 +79,10 @@ func (c *Cipher) bind(ids []Identifier) (Scope, error) {
 // immediately before sealing, because the KeyProvider may wait.
 //
 // Errors: ErrInvalidScope, ErrInvalidLength (plaintext above 1 MiB),
-// ErrKeyUnavailable (read-only key set or KeyProvider failure),
-// ErrEncryptionExpired, context.Canceled and context.DeadlineExceeded.
+// ErrKeyUnavailable (read-only key set, or the KeyProvider failed, returned a
+// key of 32 zero bytes or another key than the KeyID came with at an
+// earlier encryption), ErrEncryptionExpired, context.Canceled and
+// context.DeadlineExceeded.
 func (c *Cipher) Encrypt(ctx context.Context, plaintext []byte, record ...Identifier) ([]byte, error) {
 	scope, err := c.bind(record)
 	if err != nil {
@@ -97,8 +99,9 @@ func (c *Cipher) Encrypt(ctx context.Context, plaintext []byte, record ...Identi
 // deadline as long as the row allows decryption.
 //
 // Errors: ErrInvalidScope, ErrInvalidLength, ErrInvalidFormat,
-// ErrKeyUnavailable (unknown generation, decryption not allowed or
-// KeyProvider failure), ErrAuthenticationFailed, context.Canceled and
+// ErrKeyUnavailable (unknown generation, decryption not allowed, or the
+// KeyProvider failed or returned a key of 32 zero bytes),
+// ErrAuthenticationFailed, context.Canceled and
 // context.DeadlineExceeded.
 func (c *Cipher) Decrypt(ctx context.Context, ciphertext []byte, record ...Identifier) ([]byte, error) {
 	scope, err := c.bind(record)

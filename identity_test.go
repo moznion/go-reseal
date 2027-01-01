@@ -46,7 +46,7 @@ func TestOneKeyUnderTwoRealKeyIDs(t *testing.T) {
 }
 
 // An Engine does not seal with another key than the one a real key ID
-// sealed with before: the generation would hold values of two keys.
+// came with at an earlier encryption: the generation would hold values of two keys.
 func TestRealKeyIDWithAnotherKey(t *testing.T) {
 	ctx := context.Background()
 	keys := &mapKeys{keys: map[string][32]byte{"k1": fill(1)}}
