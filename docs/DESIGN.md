@@ -81,11 +81,14 @@ for a state that resolves it.
 
 **11. State is replaced, not changed.** A `reseal.Engine` never changes. A
 `managed.Engine` replaces the whole verified state of a key set at once, so
-an operation never sees a mixture of two states.
+no check sees a mixture of two states. An operation can meet more than one
+state in turn: `Reencrypt` may open under one and seal under the next.
 
 ### Behavior towards the caller
 
-**12. All or nothing.** A failed operation returns no result. The byte slices
+**12. All or nothing.** A failed operation on a value returns no result. A
+`Refresh` works per key set: those that were confirmed are updated even when
+it returns an error for another. The byte slices
 a caller passes in are neither changed nor kept, and the caller owns what is
 returned. A context can be used longer: a request that `contrib/awskms` shares
 among callers reads the values of the context that started it, also after that

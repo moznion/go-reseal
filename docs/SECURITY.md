@@ -118,12 +118,15 @@ hides the cause, and a `KeyProvider` that caches limits the requests.
 | `managed.Engine` | with the next `Refresh` that reads the changed state, and when the store cannot be reached, at the latest when the lease ends |
 | `contrib/awskms`, when access to every configured KMS key is withdrawn | at the latest one cache period, or `UseWithin` without a cache, after AWS applies the change everywhere. Until then a request can still succeed and begin a new period |
 
-The times of the Engines assume that the process is not suspended between its
-last check and the seal. The time of `contrib/awskms` bounds how long a key is
-handed out: an operation that already received the key still finishes with it,
-however long it is held up. A revocation does not reach a plaintext or a key that was copied out
-of the process. An immediate stop needs a block outside the library, for
-example in the database.
+The times of the Engines apply to the last check of the permission in each
+operation. An encryption or decryption that passed it still finishes, however
+long the process is suspended after it. In `managed.Engine` no new state is
+applied between that check and the seal; a decryption can return its plaintext
+after a `Refresh` has applied the revocation. The time of `contrib/awskms`
+bounds how long a key is handed out: an operation that already received the key
+still finishes with it. A revocation does not reach a plaintext or a key that
+was copied out of the process. An immediate stop needs a block outside the
+library, for example in the database.
 
 ## Outside the model
 
