@@ -61,7 +61,9 @@ Wrapped keys can be kept anywhere the processes can read them;
 - `Wrapped` receives a context with the values of the context of the caller
   that started the request, but without its cancellation and deadline. It can
   run after that caller returned, so it must not use, for example, the
-  caller's database transaction. `Wrapped` and the client must return when
+  caller's database transaction. The values are read from the caller's
+  context itself: do not pass a context object that is reset and used again
+  after the call, as those of some web frameworks are. `Wrapped` and the client must return when
   their context ends: until they do, no other request for the key begins,
   and callers wait until their own contexts end.
 - A wrapped key is bound to its real key ID and to the KMS key: KMS refuses

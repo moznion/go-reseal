@@ -67,7 +67,10 @@
 // that started it, for example for tracing, but neither its cancellation
 // nor its deadline. Config.Wrapped can therefore run after that Resolve
 // returned, and must not use a value that is valid only until then, such as
-// a database transaction.
+// a database transaction. The request and the client read these values from the
+// context that was passed to Resolve, so it must not be an object that is
+// reset and used again after the call, as those of some web frameworks are:
+// pass a context that stays as it is.
 //
 // Config.Client and Config.Wrapped have to return when their context ends.
 // As long as one does not, the request stays in flight: the callers wait
@@ -405,6 +408,10 @@ func NewProvider(cfg Config) (*Provider, error) {
 // request unwrapped the key after a Purge or a Forget of the real key. When
 // such a request fails, the callers that waited for it before the Purge or
 // the Forget fail with it.
+//
+// The request can read the values of ctx after Resolve returned, so ctx must not
+// be an object that is reset and used again: see "Requests" in the package
+// comment.
 //
 // It fails with [ErrUnavailable], or with the error of ctx when ctx ended.
 func (p *Provider) Resolve(ctx context.Context, keyID string) ([keySize]byte, error) {
