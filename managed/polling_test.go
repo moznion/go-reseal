@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/moznion/go-reseal/internal/unboundtest"
 	"github.com/moznion/go-reseal/managed"
 )
 
@@ -161,7 +162,7 @@ func TestPollingRetriesAfterFailure(t *testing.T) {
 	}
 	// The store is unreachable for longer than the lease: the Engine stops.
 	f.clock.Advance(lease)
-	_, err := encryptOn(ctx, f.e, email, nil)
+	_, err := unboundtest.Encrypt(ctx, f.e, email, nil)
 	wantIs(t, err, managed.ErrLeaseExpired)
 
 	f.store.set(func(s *fakeStore) { s.fail = nil })
@@ -345,16 +346,16 @@ func TestCloseWhileResolvingTheKey(t *testing.T) {
 		}
 
 		closeDuring()
-		pt, err := decryptOn(ctx, e, email, ct)
+		pt, err := unboundtest.Decrypt(ctx, e, email, ct)
 		if !errors.Is(err, managed.ErrClosed) || pt != nil {
 			t.Fatalf("%s: decrypt: %q, %v", name, pt, err)
 		}
 
 		// A new Engine for each operation: Close is final.
 		for op, call := range map[string]func(e *managed.Engine) (any, error){
-			"encrypt":   func(e *managed.Engine) (any, error) { return encryptOn(ctx, e, email, []byte("v")) },
-			"reencrypt": func(e *managed.Engine) (any, error) { return reencryptOn(ctx, e, email, ct) },
-			"rotation":  func(e *managed.Engine) (any, error) { return needsRotationOn(ctx, e, email, ct) },
+			"encrypt":   func(e *managed.Engine) (any, error) { return unboundtest.Encrypt(ctx, e, email, []byte("v")) },
+			"reencrypt": func(e *managed.Engine) (any, error) { return unboundtest.Reencrypt(ctx, e, email, ct) },
+			"rotation":  func(e *managed.Engine) (any, error) { return unboundtest.NeedsRotation(ctx, e, email, ct) },
 		} {
 			provider.during, provider.fail = nil, nil
 			e, err = managed.NewEngine(ctx, managed.EngineConfig{

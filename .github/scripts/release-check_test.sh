@@ -40,16 +40,16 @@ refuses() {
   esac
 }
 
-accepts v1.2.3 "dir=. version=v1.2.3 major=1 prerelease="
-accepts v0.1.0 "dir=. version=v0.1.0 major=0 prerelease="
-accepts v1.0.0-rc.1 "dir=. version=v1.0.0-rc.1 major=1 prerelease=true"
-accepts contrib/b/v2/v2.0.1 "dir=contrib/b/v2 version=v2.0.1 major=2 prerelease="
+accepts v1.2.3 "dir=. version=v1.2.3 prerelease="
+accepts v0.1.0 "dir=. version=v0.1.0 prerelease="
+accepts v1.0.0-rc.1 "dir=. version=v1.0.0-rc.1 prerelease=true"
+accepts contrib/b/v2/v2.0.1 "dir=contrib/b/v2 version=v2.0.1 prerelease="
 # A numeric identifier of a prerelease has no leading zero; one with a
 # letter or a hyphen may begin with a zero.
-accepts v1.2.3-0 "dir=. version=v1.2.3-0 major=1 prerelease=true"
-accepts v1.2.3-01a "dir=. version=v1.2.3-01a major=1 prerelease=true"
-accepts v1.2.3-0-1 "dir=. version=v1.2.3-0-1 major=1 prerelease=true"
-accepts v1.2.3-rc.0.10 "dir=. version=v1.2.3-rc.0.10 major=1 prerelease=true"
+accepts v1.2.3-0 "dir=. version=v1.2.3-0 prerelease=true"
+accepts v1.2.3-01a "dir=. version=v1.2.3-01a prerelease=true"
+accepts v1.2.3-0-1 "dir=. version=v1.2.3-0-1 prerelease=true"
+accepts v1.2.3-rc.0.10 "dir=. version=v1.2.3-rc.0.10 prerelease=true"
 
 refuses 1.2.3 "names no module version"
 refuses release-1 "names no module version"
@@ -80,7 +80,7 @@ refuses contrib/c/v1.0.0 "has a replace directive"
 # Pinned, the modules of the repository carry no replace directive for one
 # another and require one another at the version; other lines stay.
 .github/scripts/pin-modules.sh v1.4.0 > /dev/null
-accepts contrib/a/v1.4.0 "dir=contrib/a version=v1.4.0 major=1 prerelease="
+accepts contrib/a/v1.4.0 "dir=contrib/a version=v1.4.0 prerelease="
 refuses contrib/c/v1.4.0 "has a replace directive" # example.com/other is not ours to pin
 want="example.com/other@v1.0.0 $root@v1.4.0 $root/contrib/a@v1.4.0 | example.com/other"
 got=$(cd contrib/c && go mod edit -json | jq -r '([.Require[] | .Path + "@" + .Version] | join(" ")) + " | " + ([(.Replace // [])[] | .Old.Path] | join(" "))')
@@ -98,7 +98,7 @@ if [ "$pinned" != "$(cat go.mod contrib/*/go.mod contrib/b/v2/go.mod)" ]; then
   echo "FAIL pin: a refused version changed a go.mod"; failures=$((failures + 1))
 fi
 .github/scripts/pin-modules.sh v1.5.0-rc.1 > /dev/null
-accepts contrib/a/v1.5.0-rc.1 "dir=contrib/a version=v1.5.0-rc.1 major=1 prerelease=true"
+accepts contrib/a/v1.5.0-rc.1 "dir=contrib/a version=v1.5.0-rc.1 prerelease=true"
 
 if [ "$failures" -ne 0 ]; then
   echo "$failures failures"

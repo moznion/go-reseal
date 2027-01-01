@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/moznion/go-reseal"
+	"github.com/moznion/go-reseal/internal/unboundtest"
 )
 
 // The expected values in this file are fixed protocol data. They come from the
@@ -66,7 +67,7 @@ func TestHeaderAndAADFixedVectors(t *testing.T) {
 		// A freshly sealed value carries exactly this header.
 		keys := keysOf(map[string]byte{"k": 7})
 		e := mustEngine(t, newClock(), keys, rw("pii", "k", c.generation))
-		ct, err := encryptOn(context.Background(), e, emailScope, []byte("x"))
+		ct, err := unboundtest.Encrypt(context.Background(), e, emailScope, []byte("x"))
 		noErr(t, err)
 		if got := hex.EncodeToString(ct[:5]); got != c.header {
 			t.Errorf("generation %d: sealed header %s, want %s", c.generation, got, c.header)
@@ -184,7 +185,7 @@ func TestDecryptIndependentVectors(t *testing.T) {
 			Keys:     key,
 		})
 		noErr(t, err)
-		pt, err := decryptOn(context.Background(), e, scope, ct)
+		pt, err := unboundtest.Decrypt(context.Background(), e, scope, ct)
 		if key == (oneKey{}) {
 			refused++
 			wantErr(t, err, reseal.ErrKeyUnavailable)
@@ -200,7 +201,7 @@ func TestDecryptIndependentVectors(t *testing.T) {
 		if pt == nil {
 			t.Errorf("generation %d: plaintext is nil", v.Generation)
 		}
-		_, err = decryptOn(context.Background(), e, reseal.Scope{ID: v.ID + "x", KeyName: v.KeyName}, ct)
+		_, err = unboundtest.Decrypt(context.Background(), e, reseal.Scope{ID: v.ID + "x", KeyName: v.KeyName}, ct)
 		wantErr(t, err, reseal.ErrAuthenticationFailed)
 	}
 	if refused != 2 {

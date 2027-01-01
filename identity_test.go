@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/moznion/go-reseal"
+	"github.com/moznion/go-reseal/internal/unboundtest"
 )
 
 // mapKeys is a test-only KeyProvider whose keys the test replaces.
@@ -35,12 +36,12 @@ func TestOneKeyUnderTwoRealKeyIDs(t *testing.T) {
 	pii, logs := reseal.Scope{ID: "a", KeyName: "pii"}, reseal.Scope{ID: "a", KeyName: "logs"}
 
 	for _, tt := range []struct{ scope, other reseal.Scope }{{pii, logs}, {logs, pii}} {
-		out, err := encryptOn(ctx, e, tt.scope, []byte("v"))
+		out, err := unboundtest.Encrypt(ctx, e, tt.scope, []byte("v"))
 		noErr(t, err)
-		if pt, err := decryptOn(ctx, e, tt.scope, out); err != nil || string(pt) != "v" {
+		if pt, err := unboundtest.Decrypt(ctx, e, tt.scope, out); err != nil || string(pt) != "v" {
 			t.Fatalf("%s: %q, %v", tt.scope.KeyName, pt, err)
 		}
-		_, err = decryptOn(ctx, e, tt.other, out)
+		_, err = unboundtest.Decrypt(ctx, e, tt.other, out)
 		wantErr(t, err, reseal.ErrAuthenticationFailed)
 	}
 }
@@ -52,16 +53,16 @@ func TestRealKeyIDWithAnotherKey(t *testing.T) {
 	keys := &mapKeys{keys: map[string][32]byte{"k1": fill(1)}}
 	e := mustEngine(t, newClock(), keys, rw("pii", "k1", 1))
 	scope := reseal.Scope{ID: "a", KeyName: "pii"}
-	out, err := encryptOn(ctx, e, scope, []byte("v"))
+	out, err := unboundtest.Encrypt(ctx, e, scope, []byte("v"))
 	noErr(t, err)
 	keys.set("k1", fill(9))
-	_, err = encryptOn(ctx, e, scope, []byte("v"))
+	_, err = unboundtest.Encrypt(ctx, e, scope, []byte("v"))
 	wantErr(t, err, reseal.ErrKeyUnavailable)
-	_, err = reencryptOn(ctx, e, scope, out)
+	_, err = unboundtest.Reencrypt(ctx, e, scope, out)
 	if err == nil {
 		t.Fatal("Reencrypt sealed with a replaced key")
 	}
 	keys.set("k1", fill(1))
-	_, err = encryptOn(ctx, e, scope, []byte("v"))
+	_, err = unboundtest.Encrypt(ctx, e, scope, []byte("v"))
 	noErr(t, err)
 }

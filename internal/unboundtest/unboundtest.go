@@ -1,4 +1,6 @@
-package managed_test
+// Package unboundtest runs single operations under a given Scope, for the
+// tests of every package with an Engine.
+package unboundtest
 
 import (
 	"context"
@@ -19,9 +21,8 @@ type unbinder[C operations] interface {
 	ForUnbound(scope reseal.Scope) (C, error)
 }
 
-// encryptOn, decryptOn, needsRotationOn and reencryptOn run one operation of
-// e under exactly the given Scope.
-func encryptOn[C operations](ctx context.Context, e unbinder[C], scope reseal.Scope, plaintext []byte) ([]byte, error) {
+// Encrypt encrypts with e under exactly the given Scope.
+func Encrypt[C operations](ctx context.Context, e unbinder[C], scope reseal.Scope, plaintext []byte) ([]byte, error) {
 	c, err := e.ForUnbound(scope)
 	if err != nil {
 		return nil, err
@@ -29,7 +30,8 @@ func encryptOn[C operations](ctx context.Context, e unbinder[C], scope reseal.Sc
 	return c.Encrypt(ctx, plaintext)
 }
 
-func decryptOn[C operations](ctx context.Context, e unbinder[C], scope reseal.Scope, ciphertext []byte) ([]byte, error) {
+// Decrypt decrypts with e under exactly the given Scope.
+func Decrypt[C operations](ctx context.Context, e unbinder[C], scope reseal.Scope, ciphertext []byte) ([]byte, error) {
 	c, err := e.ForUnbound(scope)
 	if err != nil {
 		return nil, err
@@ -37,7 +39,8 @@ func decryptOn[C operations](ctx context.Context, e unbinder[C], scope reseal.Sc
 	return c.Decrypt(ctx, ciphertext)
 }
 
-func needsRotationOn[C operations](ctx context.Context, e unbinder[C], scope reseal.Scope, ciphertext []byte) (bool, error) {
+// NeedsRotation checks the generation of a value with e under exactly the given Scope.
+func NeedsRotation[C operations](ctx context.Context, e unbinder[C], scope reseal.Scope, ciphertext []byte) (bool, error) {
 	c, err := e.ForUnbound(scope)
 	if err != nil {
 		return false, err
@@ -45,7 +48,8 @@ func needsRotationOn[C operations](ctx context.Context, e unbinder[C], scope res
 	return c.NeedsRotation(ctx, ciphertext)
 }
 
-func reencryptOn[C operations](ctx context.Context, e unbinder[C], scope reseal.Scope, ciphertext []byte) ([]byte, error) {
+// Reencrypt re-encrypts with e under exactly the given Scope.
+func Reencrypt[C operations](ctx context.Context, e unbinder[C], scope reseal.Scope, ciphertext []byte) ([]byte, error) {
 	c, err := e.ForUnbound(scope)
 	if err != nil {
 		return nil, err

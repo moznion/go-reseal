@@ -16,6 +16,7 @@ import (
 
 	"github.com/moznion/go-reseal"
 	"github.com/moznion/go-reseal/contrib/postgres"
+	"github.com/moznion/go-reseal/internal/unboundtest"
 	"github.com/moznion/go-reseal/managed"
 )
 
@@ -105,7 +106,7 @@ func TestManagedEngineOnPostgres(t *testing.T) {
 		return binary.BigEndian.Uint32(ct[1:5])
 	}
 
-	old, err := encryptOn(ctx, e, scope, []byte("old"))
+	old, err := unboundtest.Encrypt(ctx, e, scope, []byte("old"))
 	if err != nil || generation(old) != 1 {
 		t.Fatalf("before the switch: %v", err)
 	}
@@ -143,18 +144,18 @@ func TestManagedEngineOnPostgres(t *testing.T) {
 	if got, _ := e.Status("pii"); got.Revision <= before.Revision || got.CurrentVersion != 2 {
 		t.Fatalf("after the switch: %+v", got)
 	}
-	ct, err := encryptOn(ctx, e, scope, []byte("new"))
+	ct, err := unboundtest.Encrypt(ctx, e, scope, []byte("new"))
 	if err != nil || generation(ct) != 2 {
 		t.Fatalf("after the switch: %v", err)
 	}
-	if rotate, err := needsRotationOn(ctx, e, scope, old); err != nil || !rotate {
+	if rotate, err := unboundtest.NeedsRotation(ctx, e, scope, old); err != nil || !rotate {
 		t.Fatalf("old value: %v, %v", rotate, err)
 	}
-	moved, err := reencryptOn(ctx, e, scope, old)
+	moved, err := unboundtest.Reencrypt(ctx, e, scope, old)
 	if err != nil || generation(moved) != 2 {
 		t.Fatalf("reencrypt: %v", err)
 	}
-	if pt, err := decryptOn(ctx, e, scope, moved); err != nil || string(pt) != "old" {
+	if pt, err := unboundtest.Decrypt(ctx, e, scope, moved); err != nil || string(pt) != "old" {
 		t.Fatalf("decrypt: %q, %v", pt, err)
 	}
 
@@ -163,10 +164,10 @@ func TestManagedEngineOnPostgres(t *testing.T) {
 	if err := e.Refresh(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := encryptOn(ctx, e, scope, []byte("v")); !errors.Is(err, reseal.ErrKeyUnavailable) {
+	if _, err := unboundtest.Encrypt(ctx, e, scope, []byte("v")); !errors.Is(err, reseal.ErrKeyUnavailable) {
 		t.Fatalf("after the revocation: %v", err)
 	}
-	if pt, err := decryptOn(ctx, e, scope, ct); err != nil || string(pt) != "new" {
+	if pt, err := unboundtest.Decrypt(ctx, e, scope, ct); err != nil || string(pt) != "new" {
 		t.Fatalf("decrypt after the revocation: %q, %v", pt, err)
 	}
 

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/moznion/go-reseal"
+	"github.com/moznion/go-reseal/internal/unboundtest"
 	"github.com/moznion/go-reseal/managed"
 )
 
@@ -247,7 +248,7 @@ func FuzzEngineStates(f *testing.F) {
 			case 3: // a seal
 				before, _ := e.Status(name)
 				plaintext := fmt.Appendf(nil, "value %d", i)
-				ct, err := encryptOn(ctx, e, fuzzSets[set].scope, plaintext)
+				ct, err := unboundtest.Encrypt(ctx, e, fuzzSets[set].scope, plaintext)
 				if err != nil {
 					continue
 				}
@@ -275,10 +276,10 @@ func FuzzEngineStates(f *testing.F) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if pt, err := decryptOn(ctx, reader, fuzzSets[set].scope, ct); err != nil || !bytes.Equal(pt, plaintext) {
+				if pt, err := unboundtest.Decrypt(ctx, reader, fuzzSets[set].scope, ct); err != nil || !bytes.Equal(pt, plaintext) {
 					t.Fatalf("%s: a value of generation %d does not open with %s: %v", name, cur.Version, cur.KeyID, err)
 				}
-				if pt, err := decryptOn(ctx, e, fuzzSets[set].scope, ct); err != nil || !bytes.Equal(pt, plaintext) {
+				if pt, err := unboundtest.Decrypt(ctx, e, fuzzSets[set].scope, ct); err != nil || !bytes.Equal(pt, plaintext) {
 					t.Fatalf("%s: a value does not open right after its seal: %v", name, err)
 				}
 			case 4: // a value is opened
@@ -288,7 +289,7 @@ func FuzzEngineStates(f *testing.F) {
 				v := values[int(detail)%len(values)]
 				own := fuzzSets[v.set]
 				st, _ := e.Status(own.name)
-				pt, err := decryptOn(ctx, e, own.scope, v.ct)
+				pt, err := unboundtest.Decrypt(ctx, e, own.scope, v.ct)
 				if err == nil {
 					m, ok := rowOf(store.history[own.name][st.Revision-1], generationOf(v.ct))
 					switch {
@@ -299,7 +300,7 @@ func FuzzEngineStates(f *testing.F) {
 					}
 				}
 				other := fuzzSets[(v.set+1)%len(fuzzSets)]
-				if _, err := decryptOn(ctx, e, other.scope, v.ct); err == nil {
+				if _, err := unboundtest.Decrypt(ctx, e, other.scope, v.ct); err == nil {
 					t.Fatalf("a value of %s opened under the scope of %s", own.name, other.name)
 				}
 			case 5: // the store fails, or works again

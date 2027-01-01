@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/moznion/go-reseal"
+	"github.com/moznion/go-reseal/internal/unboundtest"
 	"github.com/moznion/go-reseal/managed"
 )
 
@@ -441,7 +442,7 @@ func (d *joinedDriver) step(pre, post joinedModel) error {
 		p.cancel, p.sealing, p.set = cancel, done, post.num("wset", id)
 		scope := joinedScope(p.set)
 		go func() {
-			ct, err := encryptOn(ctx, p.e, scope, []byte("value"))
+			ct, err := unboundtest.Encrypt(ctx, p.e, scope, []byte("value"))
 			done <- mbtSealed{ct, err}
 		}()
 		if err := p.held(post, id, timeout); err != nil {
@@ -495,7 +496,7 @@ func (d *joinedDriver) step(pre, post joinedModel) error {
 		case int64(generationOf(got.ciphertext)) != pre.num("keyOf", s, revision):
 			return fmt.Errorf("sealed with generation %d, the model with the real key %d", generationOf(got.ciphertext), pre.num("keyOf", s, revision))
 		}
-		if pt, err := decryptOn(context.Background(), p.e, joinedScope(s), got.ciphertext); err != nil || !bytes.Equal(pt, []byte("value")) {
+		if pt, err := unboundtest.Decrypt(context.Background(), p.e, joinedScope(s), got.ciphertext); err != nil || !bytes.Equal(pt, []byte("value")) {
 			return fmt.Errorf("the sealed value does not open: %v", err)
 		}
 	case "crash":
@@ -538,7 +539,7 @@ func (d *joinedDriver) compare(m joinedModel) error {
 			ctx, cancel := context.WithCancel(context.WithValue(context.Background(), joinedWriter{}, true))
 			done := make(chan error, 1)
 			go func() {
-				_, err := encryptOn(ctx, p.e, joinedScope(s), []byte("probe"))
+				_, err := unboundtest.Encrypt(ctx, p.e, joinedScope(s), []byte("probe"))
 				done <- err
 			}()
 			var err error
