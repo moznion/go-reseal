@@ -741,6 +741,23 @@ func TestConflictingStateStopsEncryption(t *testing.T) {
 	}
 }
 
+// A generation whose status alone changed under the same Revision is other
+// content too: a store that withdraws the permission to decrypt without a
+// new Revision does not extend the lease.
+func TestChangedStatusUnderTheSameRevisionConflicts(t *testing.T) {
+	f := newEngine(t, newStore(piiV2(1)), "pii")
+	before, _ := f.e.Status("pii")
+	f.store.put(state("pii", 1, retired("pii", "k1", 1), row("pii", "k2", 2, true)))
+	f.clock.Advance(time.Second)
+	wantIs(t, f.e.Refresh(ctx), managed.ErrStoreUnavailable)
+	after, _ := f.e.Status("pii")
+	if !after.Conflict || !after.LeaseUntil.Equal(before.LeaseUntil) {
+		t.Fatalf("%+v", after)
+	}
+	_, err := encryptOn(ctx, f.e, email, nil)
+	wantIs(t, err, reseal.ErrKeyUnavailable)
+}
+
 // The real key behind a generation never changes. A higher Revision that
 // maps a known generation to another key is refused: the applied state
 // stays, encryption stops, the lease is not renewed, and no older answer
@@ -1447,5 +1464,33 @@ func TestNothingIsSealedAfterClose(t *testing.T) {
 		if out != nil || !errors.Is(err, managed.ErrClosed) {
 			t.Fatalf("Close at check %d of the context: got %x, %v, want ErrClosed", at, out, err)
 		}
+	}
+}
+
+// endingContext ends right after the next call of Err once it is armed:
+// that call still finds the context alive.
+type endingContext struct {
+	context.Context
+	armed, ended bool
+}
+
+func (c *endingContext) Err() error {
+	if c.ended {
+		return context.Canceled
+	}
+	c.ended = c.armed
+	return nil
+}
+
+// A context that ends after the check that follows Resolve is noticed by the
+// last check before the seal.
+func TestContextThatEndsBeforeTheSeal(t *testing.T) {
+	f := newEngine(t, newStore(piiV1()), "pii")
+	c := &endingContext{Context: ctx}
+	f.keys.whileResolving(func(string) { c.armed = true })
+	out, err := encryptOn(c, f.e, email, []byte("v"))
+	wantIs(t, err, context.Canceled)
+	if out != nil {
+		t.Fatalf("got %x", out)
 	}
 }
