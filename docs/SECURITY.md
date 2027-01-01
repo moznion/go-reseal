@@ -96,7 +96,7 @@ hides the cause, and a `KeyProvider` that caches limits the requests.
 | reads the metadata store | obtain a real key | see the key sets, the real key IDs, the permissions and the deadlines |
 | reads the wrapped keys | obtain a real key without the permission to unwrap it | keep a copy that opens if that permission is ever obtained |
 | cuts a process off from the metadata store or KMS | prolong a permission beyond the lease or the cache period | stop encryption and decryption when that time is over |
-| presents an old state of the metadata store | have a running `managed.Engine` go back to an earlier Revision, or a new one go below `MinRevisions` | repeat the state the Engine already has, which extends its lease and hides a revocation for as long as it is repeated; have an old state accepted at the start with `NoMinRevisions` |
+| presents an old state of the metadata store | have a running `managed.Engine` go back to an earlier Revision, or a new one go below `MinRevisions` | repeat the state the Engine already has, which extends its lease and hides a revocation for as long as it is repeated; have a starting Engine accept an old state: any at or above its `MinRevisions`, and every one with `NoMinRevisions` |
 | is another role of the same PostgreSQL database, without write access to the tables | have a function, an operator or, with `InSchema`, a temporary table used instead of the real one | without `InSchema` or a pinned trusted `search_path`, put a table of its own in the place of the ledger when it may create tables in an earlier schema of the path |
 | writes the wrapped keys, without permissions of AWS KMS | have the wrapped key of one real key unwrapped as another one: the real key ID is bound to it | make keys unavailable by removing or damaging wrapped keys |
 | writes the wrapped keys and may use `kms:Encrypt`, `kms:GenerateDataKey` or `kms:ReEncrypt*` | | have a process use a real key the attacker knows, or one that belongs to another ID |
@@ -118,8 +118,10 @@ hides the cause, and a `KeyProvider` that caches limits the requests.
 | `managed.Engine` | with the next `Refresh` that reads the changed state, and when the store cannot be reached, at the latest when the lease ends |
 | `contrib/awskms`, when access to every configured KMS key is withdrawn | at the latest one cache period, or `UseWithin` without a cache, after AWS applies the change everywhere. Until then a request can still succeed and begin a new period |
 
-The times assume that the process is not suspended between its last check and
-the seal. A revocation does not reach a plaintext or a key that was copied out
+The times of the Engines assume that the process is not suspended between its
+last check and the seal. The time of `contrib/awskms` bounds how long a key is
+handed out: an operation that already received the key still finishes with it,
+however long it is held up. A revocation does not reach a plaintext or a key that was copied out
 of the process. An immediate stop needs a block outside the library, for
 example in the database.
 
