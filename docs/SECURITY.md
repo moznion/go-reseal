@@ -29,8 +29,9 @@ flowchart LR
 ```
 
 Everything that comes from the store of the values is treated as input of an
-attacker. The ledger and the source of the keys are trusted to be honest, but
-not to be reachable or up to date.
+attacker. The ledger and the source of the keys are trusted to be honest, and
+the ledger to answer with its current state, but neither is trusted to be
+reachable.
 
 ## What is protected
 
@@ -39,7 +40,7 @@ not to be reachable or up to date.
 | Plaintext | Secret from everyone without the real key |
 | Binding of a value to its purpose, key set, record and generation | A value opens only where it was written for |
 | Real keys | Never in stored values, errors or the tables of `contrib/postgres` in plaintext |
-| Permissions of a key | Nothing is sealed after the deadline, and a revocation takes effect within a bounded time |
+| Permissions of a key | The last check before every seal finds the permission valid and the deadline not reached. [How long a withdrawn permission lasts](#how-long-a-withdrawn-permission-lasts) depends on the configuration |
 | Readability of old values | No ordinary operation replaces a key or reuses a generation |
 
 ## Assumptions
@@ -50,17 +51,26 @@ The protection ends where one of these does not hold:
   keys and plaintexts in memory.
 - **Whoever writes the ledger controls the keys.** They decide which
   generations exist and what each may be used for.
+- **The metadata store answers with its current state**, not from a cache or a
+  lagging replica. An Engine cannot tell an outdated answer that repeats the
+  Revision it already has from a current one.
 - **Real keys are 32 random bytes that no untrusted party chose or knows.**
   XAES-256-GCM is not key-committing: whoever knows two keys can build a value
   that opens under both.
-- **The random number generator of the system does not repeat its output.**
-  Repeated nonces under one key reveal how plaintexts differ and permit
-  forgeries.
+- **The random number generator does not repeat its output.** Repeated nonces
+  under one key reveal how plaintexts differ and permit forgeries. In the
+  WebAssembly module the numbers come from the runtime, which has to be
+  configured to supply those of the system.
+- **The host of the WebAssembly module checks permissions and deadlines.** The
+  module only seals and opens with the key it is given; see
+  [wasm.md](wasm.md).
 - **The wall clock is not set back.** The deadline of a generation is a
   wall-clock time.
 - **The Go standard library is correct** and kept up to date.
 - **The application passes the right identifiers.** The library cannot tell
-  that a value is written for the wrong record.
+  that a value is written for the wrong record. The ID of a purpose does not
+  begin with `reseal/bound/v1:`, which would let an unbound value pass for a
+  bound one.
 
 [operations.md](operations.md#what-the-operator-guarantees) lists what the
 operator has to do to keep the assumptions about keys true.
@@ -86,9 +96,10 @@ hides the cause, and a `KeyProvider` that caches limits the requests.
 | reads the metadata store | obtain a real key | see the key sets, the real key IDs, the permissions and the deadlines |
 | reads the wrapped keys | obtain a real key without the permission to unwrap it | keep a copy that opens if that permission is ever obtained |
 | cuts a process off from the metadata store or KMS | prolong a permission beyond the lease or the cache period | stop encryption and decryption when that time is over |
-| presents an old state of the metadata store | have a running `managed.Engine` go back to an earlier Revision, or a new one go below `MinRevisions` | have it accepted at the start with `NoMinRevisions` |
-| is another role of the same PostgreSQL database, without write access to the tables | have a function, an operator or, with `InSchema`, a temporary table used instead of the real one | what the privileges of the role permit otherwise |
-| presents the wrapped key of one real key as another one | have AWS KMS unwrap it: the real key ID is bound to it | |
+| presents an old state of the metadata store | have a running `managed.Engine` go back to an earlier Revision, or a new one go below `MinRevisions` | repeat the state the Engine already has, which extends its lease and hides a revocation for as long as it is repeated; have an old state accepted at the start with `NoMinRevisions` |
+| is another role of the same PostgreSQL database, without write access to the tables | have a function, an operator or, with `InSchema`, a temporary table used instead of the real one | without `InSchema` or a pinned trusted `search_path`, put a table of its own in the place of the ledger when it may create tables in an earlier schema of the path |
+| writes the wrapped keys, without permissions of AWS KMS | have the wrapped key of one real key unwrapped as another one: the real key ID is bound to it | make keys unavailable by removing or damaging wrapped keys |
+| writes the wrapped keys and may use `kms:Encrypt`, `kms:GenerateDataKey` or `kms:ReEncrypt*` | | have a process use a real key the attacker knows, or one that belongs to another ID |
 
 ### Access to the process or its surroundings
 
@@ -96,7 +107,7 @@ hides the cause, and a `KeyProvider` that caches limits the requests.
 |---|---|
 | reads the memory, a core dump or the swap space of the process | Obtains real keys and plaintexts. Not protected |
 | measures the time of encryption on the same machine | Learns nothing from AES on processors with AES instructions, where it runs in constant time. Without them, and in the WebAssembly module, the time depends on the key |
-| learned a real key | Reads every value of its generation, backups included, and can forge values. A new generation protects new values only |
+| learned a real key | Reads every value of its generation, backups included, and can forge values. A new generation keeps new values secret, but forged values of the old one are accepted in their place until the old one is `KeyDisabled` in every key set that names the key |
 | changes a release on its way to the user | The `go` command checks the module against the checksum database. Release files carry attestations; see [Releases](../SECURITY.md#releases) |
 
 ## How long a withdrawn permission lasts
@@ -104,8 +115,8 @@ hides the cause, and a `KeyProvider` that caches limits the requests.
 | Configuration | A revocation takes effect |
 |---|---|
 | `reseal.Engine` | when every process runs with the new ledger |
-| `managed.Engine` | with the next successful `Refresh`, and at the latest when the lease ends |
-| `contrib/awskms`, when access to every configured KMS key is withdrawn | at the latest when the cache period ends, or `UseWithin` without a cache |
+| `managed.Engine` | with the next `Refresh` that reads the changed state, and when the store cannot be reached, at the latest when the lease ends |
+| `contrib/awskms`, when access to every configured KMS key is withdrawn | at the latest one cache period, or `UseWithin` without a cache, after AWS applies the change everywhere. Until then a request can still succeed and begin a new period |
 
 The times assume that the process is not suspended between its last check and
 the seal. A revocation does not reach a plaintext or a key that was copied out

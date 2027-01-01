@@ -52,7 +52,8 @@ is nothing to negotiate or to downgrade.
 **5. The context is authenticated, not stored.** The purpose, the key set,
 the record and the header are authenticated with every value. Except for the
 header they come from the application. Their encoding is injective: two
-different contexts never give the same bytes.
+different contexts never give the same bytes, provided that no ID of a
+purpose begins with `reseal/bound/v1:`, the prefix of bound values.
 
 **6. A header is a hint until the value authenticates.** The generation
 selects one row of the ledger and nothing else. When authentication fails, no
@@ -84,13 +85,19 @@ an operation never sees a mixture of two states.
 
 ### Behavior towards the caller
 
-**12. All or nothing.** A failed operation returns no result. Inputs are
-neither changed nor kept, and the caller owns what is returned.
+**12. All or nothing.** A failed operation returns no result. The byte slices
+a caller passes in are neither changed nor kept, and the caller owns what is
+returned. A context can be used longer: a request that `contrib/awskms` shares
+among callers reads the values of the context that started it, also after that
+call returned.
 
 **13. Errors classify, and contain no secrets.** A caller distinguishes errors
 by their class. Errors of a `KeyProvider`, a store or KMS can contain secrets,
-so their text is not passed on; a hook such as `OnError` receives them where
-the operator needs the cause.
+so encrypting, decrypting and refreshing do not pass their text on; a hook
+such as `OnError` receives them where the operator needs the cause. Functions
+that a caller uses directly on a store of `contrib/postgres` or on KMS, such
+as `awskms.GenerateKey`, do return the cause, and the caller treats it as
+confidential.
 
 **14. No hidden work.** The core starts no goroutine. Background work in
 `managed` is switched on by configuration and ends with `Close`.
