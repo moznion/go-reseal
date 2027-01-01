@@ -422,10 +422,11 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
-      # Quint downloads its evaluator and Apalache from GitHub releases into
-      # ~/.quint on first use; the unauthenticated download is rate limited.
-      # Both are fixed by the Quint version, so it is the cache key.
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # Quint downloads its evaluator from GitHub releases into ~/.quint on
+      # first use; the unauthenticated download is rate limited. This job
+      # does not run quint verify, so it never has Apalache and must not
+      # save the cache: the jobs that do would then miss it on every run.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.quint
           key: quint-${{ env.QUINT_VERSION }}-${{ runner.os }}-${{ runner.arch }}
@@ -568,10 +569,11 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
-      # Quint downloads its evaluator and Apalache from GitHub releases into
-      # ~/.quint on first use; the unauthenticated download is rate limited.
-      # Both are fixed by the Quint version, so it is the cache key.
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # Quint downloads its evaluator from GitHub releases into ~/.quint on
+      # first use; the unauthenticated download is rate limited. This job
+      # does not run quint verify, so it never has Apalache and must not
+      # save the cache: the jobs that do would then miss it on every run.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.quint
           key: quint-${{ env.QUINT_VERSION }}-${{ runner.os }}-${{ runner.arch }}
