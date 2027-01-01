@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/moznion/go-reseal"
+	"github.com/moznion/go-reseal/internal/unboundtest"
 )
 
 // referenceOpen decodes format v1 for emailScope without using the package,
@@ -70,11 +71,11 @@ func FuzzDecoder(f *testing.F) {
 	e := mustEngine(f, clock, keys, ro("pii", "k1", 1), rw("pii", "k2", 2))
 
 	// A value from when generation 1 was the current one.
-	old, err := encryptOn(ctx, mustEngine(f, clock, keys, rw("pii", "k1", 1)), emailScope, []byte("alice"))
+	old, err := unboundtest.Encrypt(ctx, mustEngine(f, clock, keys, rw("pii", "k1", 1)), emailScope, []byte("alice"))
 	noErr(f, err)
 	seeds := [][]byte{old}
 	for _, pt := range [][]byte{nil, []byte("a"), bytes.Repeat([]byte{0xFF}, 100)} {
-		ct, err := encryptOn(ctx, e, emailScope, pt)
+		ct, err := unboundtest.Encrypt(ctx, e, emailScope, pt)
 		noErr(f, err)
 		seeds = append(seeds, ct)
 	}
@@ -107,7 +108,7 @@ func FuzzDecoder(f *testing.F) {
 	f.Fuzz(func(t *testing.T, data []byte) {
 		in := bytes.Clone(data)
 
-		pt, err := decryptOn(ctx, e, emailScope, data)
+		pt, err := unboundtest.Decrypt(ctx, e, emailScope, data)
 		var class error
 		if err != nil {
 			if pt != nil {
@@ -128,7 +129,7 @@ func FuzzDecoder(f *testing.F) {
 
 		generation, perr := reseal.ParseHeader(data)
 		calls := keys.TotalCalls()
-		need, nerr := needsRotationOn(ctx, e, emailScope, data)
+		need, nerr := unboundtest.NeedsRotation(ctx, e, emailScope, data)
 		switch {
 		case perr != nil:
 			if nerr == nil || classOf(t, nerr) != classOf(t, perr) || need {
@@ -147,7 +148,7 @@ func FuzzDecoder(f *testing.F) {
 			t.Fatal("NeedsRotation resolved a key")
 		}
 
-		out, rerr := reencryptOn(ctx, e, emailScope, data)
+		out, rerr := unboundtest.Reencrypt(ctx, e, emailScope, data)
 		if err != nil {
 			if rerr == nil || out != nil || classOf(t, rerr) != class {
 				t.Fatalf("Reencrypt: %v, Decrypt: %v", rerr, err)
@@ -160,7 +161,7 @@ func FuzzDecoder(f *testing.F) {
 			if keys.TotalCalls() != calls+2 || generationOf(out) != 2 {
 				t.Fatal("Reencrypt must seal once with the current generation")
 			}
-			back, err := decryptOn(ctx, e, emailScope, out)
+			back, err := unboundtest.Decrypt(ctx, e, emailScope, out)
 			noErr(t, err)
 			if !bytes.Equal(back, pt) {
 				t.Fatal("Reencrypt changed the plaintext")
@@ -185,7 +186,7 @@ func FuzzRoundTrip(f *testing.F) {
 	f.Fuzz(func(t *testing.T, id string, plaintext []byte) {
 		scope := reseal.Scope{ID: id, KeyName: "pii"}
 		in := bytes.Clone(plaintext)
-		ct, err := encryptOn(ctx, e, scope, plaintext)
+		ct, err := unboundtest.Encrypt(ctx, e, scope, plaintext)
 		if id == "" || len(id) > 65535 || !utf8.ValidString(id) {
 			wantErr(t, err, reseal.ErrInvalidScope)
 			if ct != nil {
@@ -201,13 +202,13 @@ func FuzzRoundTrip(f *testing.F) {
 		if len(ct) != len(plaintext)+reseal.MinCiphertextSize || !bytes.Equal(in, plaintext) {
 			t.Fatal("wrong length or modified input")
 		}
-		got, err := decryptOn(ctx, e, scope, ct)
+		got, err := unboundtest.Decrypt(ctx, e, scope, ct)
 		noErr(t, err)
 		if !bytes.Equal(got, plaintext) {
 			t.Fatal("round trip mismatch")
 		}
 		if len(id) < 65535 {
-			_, err = decryptOn(ctx, e, reseal.Scope{ID: id + "x", KeyName: "pii"}, ct)
+			_, err = unboundtest.Decrypt(ctx, e, reseal.Scope{ID: id + "x", KeyName: "pii"}, ct)
 			wantErr(t, err, reseal.ErrAuthenticationFailed)
 		}
 	})

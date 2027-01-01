@@ -4,6 +4,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/moznion/go-reseal/internal/unboundtest"
 	"github.com/moznion/go-reseal/managed"
 )
 
@@ -84,7 +85,7 @@ func TestMinRevisions(t *testing.T) {
 	if err := e2.Refresh(ctx); err != nil {
 		t.Fatal(err)
 	}
-	_, err = encryptOn(ctx, e2, email, []byte("v"))
+	_, err = unboundtest.Encrypt(ctx, e2, email, []byte("v"))
 	if err != nil {
 		t.Fatal(err)
 	}

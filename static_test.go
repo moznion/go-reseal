@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/moznion/go-reseal"
+	"github.com/moznion/go-reseal/internal/unboundtest"
 )
 
 func TestNewStaticValidation(t *testing.T) {
@@ -73,7 +74,7 @@ func TestLedgerIsCopied(t *testing.T) {
 	e, err := reseal.NewStaticWithClock(cfg, clock.Now)
 	noErr(t, err)
 	old := mustEngine(t, clock, keys, rw("pii", "k1", 1))
-	v1, err := encryptOn(ctx, old, emailScope, []byte("v1"))
+	v1, err := unboundtest.Encrypt(ctx, old, emailScope, []byte("v1"))
 	noErr(t, err)
 
 	rows[0] = rw("pii", "k1", 1)
@@ -81,12 +82,12 @@ func TestLedgerIsCopied(t *testing.T) {
 	rows[1] = reseal.KeyMetadata{KeyName: "other", KeyID: "k1", Version: 9}
 	cfg.Metadata[0].KeyID = "k2"
 
-	ct, err := encryptOn(ctx, e, emailScope, []byte("v2"))
+	ct, err := unboundtest.Encrypt(ctx, e, emailScope, []byte("v2"))
 	noErr(t, err)
 	if generationOf(ct) != 2 {
 		t.Fatalf("generation %d, want 2", generationOf(ct))
 	}
-	pt, err := decryptOn(ctx, e, emailScope, v1)
+	pt, err := unboundtest.Decrypt(ctx, e, emailScope, v1)
 	noErr(t, err)
 	if string(pt) != "v1" {
 		t.Fatalf("got %q", pt)
@@ -98,7 +99,7 @@ func TestReadOnly(t *testing.T) {
 	keys := keysOf(map[string]byte{"k1": 1})
 	clock := newClock()
 	writer := mustEngine(t, clock, keys, rw("pii", "k1", 1))
-	ct, err := encryptOn(ctx, writer, emailScope, []byte("value"))
+	ct, err := unboundtest.Encrypt(ctx, writer, emailScope, []byte("value"))
 	noErr(t, err)
 	before := keys.TotalCalls()
 
@@ -130,7 +131,7 @@ func TestReadOnly(t *testing.T) {
 
 	// A row that does not allow decryption is unavailable.
 	blocked := mustEngine(t, clock, keys, reseal.KeyMetadata{KeyName: "pii", KeyID: "k1", Version: 1})
-	_, err = decryptOn(ctx, blocked, emailScope, ct)
+	_, err = unboundtest.Decrypt(ctx, blocked, emailScope, ct)
 	wantErr(t, err, reseal.ErrKeyUnavailable)
 	if got := keys.TotalCalls() - before; got != 3 {
 		t.Fatalf("%d keys resolved, want 3: one for each value that was opened", got)
@@ -160,14 +161,14 @@ func TestGenerationSwitch(t *testing.T) {
 	}
 
 	// Generations 1 and 2 coexist.
-	v2, err := encryptOn(ctx, newWriter, emailScope, []byte("bob"))
+	v2, err := unboundtest.Encrypt(ctx, newWriter, emailScope, []byte("bob"))
 	noErr(t, err)
 	if generationOf(v2) != 2 {
 		t.Fatalf("generation %d, want 2", generationOf(v2))
 	}
 	for _, e := range []*reseal.Engine{oldWriterNewReader, newWriter} {
 		for ct, want := range map[string]string{string(v1): "alice", string(v2): "bob"} {
-			pt, err := decryptOn(ctx, e, emailScope, []byte(ct))
+			pt, err := unboundtest.Decrypt(ctx, e, emailScope, []byte(ct))
 			noErr(t, err)
 			if string(pt) != want {
 				t.Fatalf("got %q, want %q", pt, want)
@@ -175,21 +176,21 @@ func TestGenerationSwitch(t *testing.T) {
 		}
 	}
 	// A process that has not received the new key fails closed.
-	_, err = decryptOn(ctx, oldWriter, emailScope, v2)
+	_, err = unboundtest.Decrypt(ctx, oldWriter, emailScope, v2)
 	wantErr(t, err, reseal.ErrKeyUnavailable)
 
-	need, err := needsRotationOn(ctx, newWriter, emailScope, v1)
+	need, err := unboundtest.NeedsRotation(ctx, newWriter, emailScope, v1)
 	noErr(t, err)
 	if !need {
 		t.Fatal("generation 1 should need rotation")
 	}
-	need, err = needsRotationOn(ctx, newWriter, emailScope, v2)
+	need, err = unboundtest.NeedsRotation(ctx, newWriter, emailScope, v2)
 	noErr(t, err)
 	if need {
 		t.Fatal("generation 2 should not need rotation")
 	}
 	// Before the switch the roles are reversed.
-	need, err = needsRotationOn(ctx, oldWriterNewReader, emailScope, v2)
+	need, err = unboundtest.NeedsRotation(ctx, oldWriterNewReader, emailScope, v2)
 	noErr(t, err)
 	if !need {
 		t.Fatal("a generation other than the current one is a candidate")
@@ -197,7 +198,7 @@ func TestGenerationSwitch(t *testing.T) {
 
 	// The new writer never seals with the old key: it resolves each key once.
 	k1Before, k2Before := allKeys.Calls("k1"), allKeys.Calls("k2")
-	moved, err := reencryptOn(ctx, newWriter, emailScope, v1)
+	moved, err := unboundtest.Reencrypt(ctx, newWriter, emailScope, v1)
 	noErr(t, err)
 	if generationOf(moved) != 2 {
 		t.Fatalf("generation %d, want 2", generationOf(moved))
@@ -207,20 +208,20 @@ func TestGenerationSwitch(t *testing.T) {
 	}
 
 	// Re-encrypting a current value authenticates it and uses a new nonce.
-	again, err := reencryptOn(ctx, newWriter, emailScope, moved)
+	again, err := unboundtest.Reencrypt(ctx, newWriter, emailScope, moved)
 	noErr(t, err)
 	if bytes.Equal(again, moved) || generationOf(again) != 2 {
 		t.Fatal("Reencrypt must seal again with a fresh nonce")
 	}
 	forged := bytes.Clone(moved)
 	forged[len(forged)-1] ^= 0x80
-	need, err = needsRotationOn(ctx, newWriter, emailScope, forged)
+	need, err = unboundtest.NeedsRotation(ctx, newWriter, emailScope, forged)
 	noErr(t, err)
 	if need {
 		t.Fatal("forged value looks current to NeedsRotation by design")
 	}
 	before := allKeys.TotalCalls()
-	out, err := reencryptOn(ctx, newWriter, emailScope, forged)
+	out, err := unboundtest.Reencrypt(ctx, newWriter, emailScope, forged)
 	wantErr(t, err, reseal.ErrAuthenticationFailed)
 	if out != nil || allKeys.TotalCalls() != before+1 {
 		t.Fatal("a forged current value must be rejected before the sealing key is resolved")
@@ -228,10 +229,10 @@ func TestGenerationSwitch(t *testing.T) {
 
 	// After re-encryption the old key is no longer needed.
 	for _, ct := range [][]byte{moved, again, v2} {
-		_, err := decryptOn(ctx, newOnly, emailScope, ct)
+		_, err := unboundtest.Decrypt(ctx, newOnly, emailScope, ct)
 		noErr(t, err)
 	}
-	pt, err := decryptOn(ctx, newOnly, emailScope, moved)
+	pt, err := unboundtest.Decrypt(ctx, newOnly, emailScope, moved)
 	noErr(t, err)
 	if string(pt) != "alice" {
 		t.Fatalf("got %q", pt)
@@ -239,9 +240,9 @@ func TestGenerationSwitch(t *testing.T) {
 	if newOnlyKeys.Calls("k1") != 0 {
 		t.Fatal("old key was requested")
 	}
-	_, err = decryptOn(ctx, newOnly, emailScope, v1)
+	_, err = unboundtest.Decrypt(ctx, newOnly, emailScope, v1)
 	wantErr(t, err, reseal.ErrKeyUnavailable)
-	_, err = needsRotationOn(ctx, newOnly, emailScope, v1)
+	_, err = unboundtest.NeedsRotation(ctx, newOnly, emailScope, v1)
 	wantErr(t, err, reseal.ErrKeyUnavailable)
 
 	// A Cipher bound before the switch keeps using its own Engine.
@@ -260,10 +261,10 @@ func TestRestoreFromArchivedLedger(t *testing.T) {
 	keys := keysOf(map[string]byte{"k2": 2})
 	keys.keys["archived"] = fixedKey()
 	restore := mustEngine(t, newClock(), keys, ro("pii", "archived", 256), rw("pii", "k2", 257))
-	moved, err := reencryptOn(ctx, restore, emailScope, archived)
+	moved, err := unboundtest.Reencrypt(ctx, restore, emailScope, archived)
 	noErr(t, err)
 	service := mustEngine(t, newClock(), keysOf(map[string]byte{"k2": 2}), ro("pii", "k2", 257))
-	pt, err := decryptOn(ctx, service, emailScope, moved)
+	pt, err := unboundtest.Decrypt(ctx, service, emailScope, moved)
 	noErr(t, err)
 	if string(pt) != "alice" {
 		t.Fatalf("got %q", pt)

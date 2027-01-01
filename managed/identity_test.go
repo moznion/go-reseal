@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/moznion/go-reseal"
+	"github.com/moznion/go-reseal/internal/unboundtest"
 	"github.com/moznion/go-reseal/managed"
 )
 
@@ -52,9 +53,9 @@ func TestRealKeysKeepTheirIdentity(t *testing.T) {
 
 	// With another key afterwards that ID does not seal.
 	keys.set("k2", [32]byte{3})
-	_, err = encryptOn(ctx, e, email, []byte("v"))
+	_, err = unboundtest.Encrypt(ctx, e, email, []byte("v"))
 	wantIs(t, err, reseal.ErrKeyUnavailable)
-	_, err = reencryptOn(ctx, e, email, v1)
+	_, err = unboundtest.Reencrypt(ctx, e, email, v1)
 	wantIs(t, err, reseal.ErrKeyUnavailable)
 	keys.set("k2", [32]byte{1})
 	mustDecrypt(t, e, email, v2, "bob")

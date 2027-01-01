@@ -13,6 +13,7 @@ import (
 
 	"github.com/moznion/go-reseal"
 	"github.com/moznion/go-reseal/internal/lincheck"
+	"github.com/moznion/go-reseal/internal/unboundtest"
 	"github.com/moznion/go-reseal/managed"
 )
 
@@ -214,7 +215,7 @@ func TestEncryptAndRefreshAreLinearizable(t *testing.T) {
 					var resolved atomic.Int64
 					resolved.Store(r.Now())
 					generation := uint32(0)
-					ct, err := encryptOn(context.WithValue(ctx, linResolved{}, &resolved), e, email, []byte("value"))
+					ct, err := unboundtest.Encrypt(context.WithValue(ctx, linResolved{}, &resolved), e, email, []byte("value"))
 					if err == nil {
 						generation = generationOf(ct)
 						sealedValues.Add(1)
@@ -245,7 +246,7 @@ func TestEncryptAndRefreshAreLinearizable(t *testing.T) {
 			t.Fatalf("round %d: Refresh once the store stands still: %v", round, err)
 		}
 		var resolved atomic.Int64
-		ct, err := encryptOn(context.WithValue(ctx, linResolved{}, &resolved), e, email, []byte("value"))
+		ct, err := unboundtest.Encrypt(context.WithValue(ctx, linResolved{}, &resolved), e, email, []byte("value"))
 		if err != nil {
 			t.Fatalf("round %d: Encrypt once the store stands still: %v", round, err)
 		}

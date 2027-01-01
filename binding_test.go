@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/moznion/go-reseal"
+	"github.com/moznion/go-reseal/internal/unboundtest"
 )
 
 func TestBoundToEncoding(t *testing.T) {
@@ -69,9 +70,9 @@ func TestBoundValueDoesNotMoveToAnotherRecord(t *testing.T) {
 	purpose := reseal.Scope{ID: "account.email.v1", KeyName: "pii"}
 	alice, err := purpose.BoundTo("tenant-1", "alice")
 	noErr(t, err)
-	stored, err := encryptOn(ctx, e, alice, []byte("alice@example.com"))
+	stored, err := unboundtest.Encrypt(ctx, e, alice, []byte("alice@example.com"))
 	noErr(t, err)
-	if pt, err := decryptOn(ctx, e, alice, stored); err != nil || string(pt) != "alice@example.com" {
+	if pt, err := unboundtest.Decrypt(ctx, e, alice, stored); err != nil || string(pt) != "alice@example.com" {
 		t.Fatalf("%q, %v", pt, err)
 	}
 	for _, parts := range map[string][]string{
@@ -83,13 +84,13 @@ func TestBoundValueDoesNotMoveToAnotherRecord(t *testing.T) {
 	} {
 		other, err := purpose.BoundTo(parts...)
 		noErr(t, err)
-		_, err = decryptOn(ctx, e, other, stored)
+		_, err = unboundtest.Decrypt(ctx, e, other, stored)
 		wantErr(t, err, reseal.ErrAuthenticationFailed)
 	}
 	// Nor under the purpose without a binding, or a hand-made ID.
-	_, err = decryptOn(ctx, e, purpose, stored)
+	_, err = unboundtest.Decrypt(ctx, e, purpose, stored)
 	wantErr(t, err, reseal.ErrAuthenticationFailed)
-	_, err = decryptOn(ctx, e, reseal.Scope{ID: "account.email.v1/tenant-1/alice", KeyName: "pii"}, stored)
+	_, err = unboundtest.Decrypt(ctx, e, reseal.Scope{ID: "account.email.v1/tenant-1/alice", KeyName: "pii"}, stored)
 	wantErr(t, err, reseal.ErrAuthenticationFailed)
 	// A Cipher that takes the parts does the same.
 	c, err := e.For(purpose, "tenant", "user")

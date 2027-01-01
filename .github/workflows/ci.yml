@@ -31,6 +31,7 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ matrix.go }}
+      # gofmt takes the files of every module, not only of this one.
       - name: Format check
         run: |
           gofmt -l . | tee /tmp/fmt.out
@@ -191,10 +192,6 @@ jobs:
         with:
           go-version: stable
           cache-dependency-path: contrib/postgres/integration/go.sum
-      - name: Format check
-        run: |
-          gofmt -l . | tee /tmp/fmt.out
-          test ! -s /tmp/fmt.out
       - name: Vet
         run: go vet ./...
       - name: staticcheck
@@ -246,10 +243,6 @@ jobs:
         with:
           go-version: stable
           cache-dependency-path: contrib/awskms/go.sum
-      - name: Format check
-        run: |
-          gofmt -l . | tee /tmp/fmt.out
-          test ! -s /tmp/fmt.out
       - name: Vet
         run: go vet ./...
       - name: staticcheck

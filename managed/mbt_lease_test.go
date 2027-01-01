@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/moznion/go-reseal"
+	"github.com/moznion/go-reseal/internal/unboundtest"
 	"github.com/moznion/go-reseal/managed"
 )
 
@@ -270,7 +271,7 @@ func (d *leaseDriver) step(pre, post leaseModel) error {
 		done := make(chan mbtSealed, 1)
 		d.cancel, d.sealing = cancel, done
 		go func() {
-			ct, err := encryptOn(ctx, d.e, email, []byte("value"))
+			ct, err := unboundtest.Encrypt(ctx, d.e, email, []byte("value"))
 			done <- mbtSealed{ct, err}
 		}()
 		select {

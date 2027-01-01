@@ -9,9 +9,8 @@ import (
 // The stored format is specified in FORMAT.md and implemented in
 // internal/sealed.
 const (
-	maxPlaintextSize  = sealed.MaxPlaintextSize
-	minCiphertextSize = sealed.MinCiphertextSize
-	maxNameSize       = sealed.MaxNameSize
+	maxPlaintextSize = sealed.MaxPlaintextSize
+	maxNameSize      = sealed.MaxNameSize
 )
 
 // parseHeader validates the structure of a ciphertext and returns the

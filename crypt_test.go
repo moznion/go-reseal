@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/moznion/go-reseal"
+	"github.com/moznion/go-reseal/internal/unboundtest"
 )
 
 func v1Engine(t testing.TB) (*reseal.Engine, *testKeys) {
@@ -25,7 +26,7 @@ func TestRoundTrip(t *testing.T) {
 	for name, pt := range map[string][]byte{"nil": nil, "empty": {}, "binary": binary, "limit": largest} {
 		t.Run(name, func(t *testing.T) {
 			in := bytes.Clone(pt)
-			ct, err := encryptOn(ctx, e, emailScope, pt)
+			ct, err := unboundtest.Encrypt(ctx, e, emailScope, pt)
 			noErr(t, err)
 			if !bytes.Equal(in, pt) {
 				t.Fatal("Encrypt modified its input")
@@ -34,7 +35,7 @@ func TestRoundTrip(t *testing.T) {
 				t.Fatalf("ciphertext length %d, want %d", len(ct), len(pt)+reseal.MinCiphertextSize)
 			}
 			saved := bytes.Clone(ct)
-			got, err := decryptOn(ctx, e, emailScope, ct)
+			got, err := unboundtest.Decrypt(ctx, e, emailScope, ct)
 			noErr(t, err)
 			if !bytes.Equal(saved, ct) {
 				t.Fatal("Decrypt modified its input")
@@ -46,7 +47,7 @@ func TestRoundTrip(t *testing.T) {
 			for i := range got {
 				got[i] ^= 0xFF
 			}
-			again, err := decryptOn(ctx, e, emailScope, ct)
+			again, err := unboundtest.Decrypt(ctx, e, emailScope, ct)
 			noErr(t, err)
 			if !bytes.Equal(again, pt) {
 				t.Fatal("result shares memory with an earlier result or the input")
@@ -60,7 +61,7 @@ func TestEncryptUsesFreshNonce(t *testing.T) {
 	e, _ := v1Engine(t)
 	seen := map[string]bool{}
 	for range 64 {
-		ct, err := encryptOn(ctx, e, emailScope, []byte("same"))
+		ct, err := unboundtest.Encrypt(ctx, e, emailScope, []byte("same"))
 		noErr(t, err)
 		nonce := string(ct[5:29])
 		if seen[nonce] {
@@ -74,7 +75,7 @@ func TestLengthLimits(t *testing.T) {
 	ctx := context.Background()
 	e, keys := v1Engine(t)
 
-	out, err := encryptOn(ctx, e, emailScope, make([]byte, reseal.MaxPlaintextSize+1))
+	out, err := unboundtest.Encrypt(ctx, e, emailScope, make([]byte, reseal.MaxPlaintextSize+1))
 	wantErr(t, err, reseal.ErrInvalidLength)
 	if out != nil {
 		t.Fatal("partial result on failure")
@@ -83,7 +84,7 @@ func TestLengthLimits(t *testing.T) {
 		t.Fatal("oversized plaintext reached the key provider")
 	}
 
-	ct, err := encryptOn(ctx, e, emailScope, make([]byte, reseal.MaxPlaintextSize))
+	ct, err := unboundtest.Encrypt(ctx, e, emailScope, make([]byte, reseal.MaxPlaintextSize))
 	noErr(t, err)
 	tooLong := append(bytes.Clone(ct), 0)
 	for _, op := range decryptOps(e) {
@@ -134,7 +135,7 @@ func decryptOps(e *reseal.Engine) []ctOp {
 func TestTruncation(t *testing.T) {
 	ctx := context.Background()
 	e, keys := v1Engine(t)
-	ct, err := encryptOn(ctx, e, emailScope, []byte("truncate me"))
+	ct, err := unboundtest.Encrypt(ctx, e, emailScope, []byte("truncate me"))
 	noErr(t, err)
 	for n := range len(ct) {
 		for _, op := range decryptOps(e) {
@@ -164,7 +165,7 @@ func TestTruncation(t *testing.T) {
 func TestMalformedHeader(t *testing.T) {
 	ctx := context.Background()
 	e, keys := v1Engine(t)
-	ct, err := encryptOn(ctx, e, emailScope, []byte("payload"))
+	ct, err := unboundtest.Encrypt(ctx, e, emailScope, []byte("payload"))
 	noErr(t, err)
 	before := keys.TotalCalls()
 	set := func(i int, b byte) []byte {
@@ -208,13 +209,13 @@ func TestTamperDetection(t *testing.T) {
 	keys := keysOf(map[string]byte{"k1": 1, "k1-copy": 1, "k3": 3})
 	e := mustEngine(t, newClock(), keys,
 		rw("pii", "k1", 1), ro("pii", "k1-copy", 3), ro("pii", "k3", 5))
-	ct, err := encryptOn(ctx, e, emailScope, []byte("secret value"))
+	ct, err := unboundtest.Encrypt(ctx, e, emailScope, []byte("secret value"))
 	noErr(t, err)
 	for i := range ct {
 		for bit := range 8 {
 			mod := bytes.Clone(ct)
 			mod[i] ^= 1 << bit
-			pt, err := decryptOn(ctx, e, emailScope, mod)
+			pt, err := unboundtest.Decrypt(ctx, e, emailScope, mod)
 			if err == nil || pt != nil {
 				t.Fatalf("byte %d bit %d: tampering accepted", i, bit)
 			}
@@ -228,7 +229,7 @@ func TestTamperDetection(t *testing.T) {
 				t.Fatalf("byte %d bit %d: %v", i, bit, err)
 			}
 			before := keys.TotalCalls()
-			out, err := reencryptOn(ctx, e, emailScope, mod)
+			out, err := unboundtest.Reencrypt(ctx, e, emailScope, mod)
 			if keys.TotalCalls() > before+1 {
 				t.Fatalf("byte %d bit %d: Reencrypt resolved a second key for a value it refused", i, bit)
 			}
@@ -241,7 +242,7 @@ func TestTamperDetection(t *testing.T) {
 	for _, g := range []byte{3, 5} {
 		mod := bytes.Clone(ct)
 		mod[4] = g
-		_, err := decryptOn(ctx, e, emailScope, mod)
+		_, err := unboundtest.Decrypt(ctx, e, emailScope, mod)
 		wantErr(t, err, reseal.ErrAuthenticationFailed)
 	}
 }
@@ -253,7 +254,7 @@ func TestScopeSeparation(t *testing.T) {
 	keys := keysOf(map[string]byte{"k1": 1, "k1-other-id": 1})
 	e := mustEngine(t, newClock(), keys,
 		rw("pii", "k1", 1), rw("pii2", "k1", 1), rw("other", "k1-other-id", 1))
-	ct, err := encryptOn(ctx, e, emailScope, []byte("alice"))
+	ct, err := unboundtest.Encrypt(ctx, e, emailScope, []byte("alice"))
 	noErr(t, err)
 	for _, s := range []reseal.Scope{
 		{ID: "account.email.v2", KeyName: "pii"},
@@ -261,12 +262,12 @@ func TestScopeSeparation(t *testing.T) {
 		{ID: "account.email.v1", KeyName: "other"},
 		{ID: "account.email.v1\x00", KeyName: "pii"},
 	} {
-		pt, err := decryptOn(ctx, e, s, ct)
+		pt, err := unboundtest.Decrypt(ctx, e, s, ct)
 		wantErr(t, err, reseal.ErrAuthenticationFailed)
 		if pt != nil {
 			t.Fatal("partial result")
 		}
-		out, err := reencryptOn(ctx, e, s, ct)
+		out, err := unboundtest.Reencrypt(ctx, e, s, ct)
 		wantErr(t, err, reseal.ErrAuthenticationFailed)
 		if out != nil {
 			t.Fatal("partial result")
@@ -274,7 +275,7 @@ func TestScopeSeparation(t *testing.T) {
 	}
 	// The ID is independent of where the value is stored: the same Scope
 	// reads it back regardless of table or column names.
-	pt, err := decryptOn(ctx, e, emailScope, ct)
+	pt, err := unboundtest.Decrypt(ctx, e, emailScope, ct)
 	noErr(t, err)
 	if string(pt) != "alice" {
 		t.Fatalf("got %q", pt)
@@ -298,14 +299,14 @@ func TestScopeValidation(t *testing.T) {
 		noErr(t, err)
 		ct, err := c.Encrypt(ctx, []byte("v"))
 		noErr(t, err)
-		pt, err := decryptOn(ctx, e, s, ct)
+		pt, err := unboundtest.Decrypt(ctx, e, s, ct)
 		noErr(t, err)
 		if string(pt) != "v" {
 			t.Fatalf("got %q", pt)
 		}
 	}
 
-	ct, err := encryptOn(ctx, e, emailScope, []byte("v"))
+	ct, err := unboundtest.Encrypt(ctx, e, emailScope, []byte("v"))
 	noErr(t, err)
 	before := keys.TotalCalls()
 	invalid := []reseal.Scope{
@@ -325,22 +326,22 @@ func TestScopeValidation(t *testing.T) {
 		if c != nil {
 			t.Fatal("For returned a Cipher with an error")
 		}
-		out, err := encryptOn(ctx, e, s, []byte("v"))
+		out, err := unboundtest.Encrypt(ctx, e, s, []byte("v"))
 		wantErr(t, err, reseal.ErrInvalidScope)
 		if out != nil {
 			t.Fatal("partial result")
 		}
-		out, err = decryptOn(ctx, e, s, ct)
+		out, err = unboundtest.Decrypt(ctx, e, s, ct)
 		wantErr(t, err, reseal.ErrInvalidScope)
 		if out != nil {
 			t.Fatal("partial result")
 		}
-		out, err = reencryptOn(ctx, e, s, ct)
+		out, err = unboundtest.Reencrypt(ctx, e, s, ct)
 		wantErr(t, err, reseal.ErrInvalidScope)
 		if out != nil {
 			t.Fatal("partial result")
 		}
-		_, err = needsRotationOn(ctx, e, s, ct)
+		_, err = unboundtest.NeedsRotation(ctx, e, s, ct)
 		wantErr(t, err, reseal.ErrInvalidScope)
 	}
 	if keys.TotalCalls() != before {
@@ -369,6 +370,6 @@ func TestForKeepsScopeByValue(t *testing.T) {
 	scope.ID = "changed"
 	ct, err := c.Encrypt(ctx, []byte("v"))
 	noErr(t, err)
-	_, err = decryptOn(ctx, e, emailScope, ct)
+	_, err = unboundtest.Decrypt(ctx, e, emailScope, ct)
 	noErr(t, err)
 }
