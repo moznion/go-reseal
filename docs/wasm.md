@@ -160,7 +160,7 @@ program uses the same values.
 | 2 | A key name, purpose or record that is malformed or missing, or identifiers for an unbound value |
 | 3 | A stored value with an unknown format version or generation 0 |
 | 4 | A plaintext above 1 MiB, or a stored value of an impossible length |
-| 5 | The key cannot be used: encryption with a key of 32 zero bytes |
+| 5 | The key cannot be used: it is 32 zero bytes |
 | 6 | The value does not authenticate under this key, scope and record |
 
 The text of an error holds no key, plaintext or identifier. Decide by the

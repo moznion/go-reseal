@@ -17,7 +17,25 @@ import (
 // testdata/gen_vectors.rb produced with Ruby's OpenSSL binding. Never
 // regenerate them from this implementation.
 
-const specCiphertextHex = "0100000001101316191c1f2225282b2e3134373a3d404346494c4f5255d458a336228f1d86866f22c2446229d9383ccb1d95"
+// The ciphertexts of "alice" that FORMAT.md writes out, both of generation 1
+// under the key of 32 zero bytes: one for emailScope, and one for the record
+// "tenant-7", "user-42" of it. The tests of internal/sealed decrypt them.
+const (
+	zeroKeyCiphertextHex      = "0100000001101316191c1f2225282b2e3134373a3d404346494c4f5255d458a336228f1d86866f22c2446229d9383ccb1d95"
+	zeroKeyBoundCiphertextHex = "0100000001101316191c1f2225282b2e3134373a3d404346494c4f5255d458a336226200cfbc49fbce9d642bffe3715166aa"
+)
+
+// fixedCiphertextHex is the vector of "alice" for emailScope, generation 256
+// and fixedKey.
+const fixedCiphertextHex = "01000001002124272a2d303336393c3f4245484b4e5154575a5d6063668f2e34f6e687e26f8c963aafb5b69c51da5be4fa04"
+
+// fixedKey is the test-only key of the bytes 0 to 31.
+func fixedKey() (key oneKey) {
+	for i := range key {
+		key[i] = byte(i)
+	}
+	return key
+}
 
 func unhex(t testing.TB, s string) []byte {
 	t.Helper()
@@ -56,17 +74,6 @@ func TestHeaderAndAADFixedVectors(t *testing.T) {
 	}
 }
 
-func TestDecryptDesignDocumentVector(t *testing.T) {
-	keys := keysOf(map[string]byte{"zero": 0})
-	e, err := reseal.NewStatic(reseal.StaticConfig{Metadata: []reseal.KeyMetadata{ro("pii", "zero", 1)}, Keys: keys})
-	noErr(t, err)
-	pt, err := decryptOn(context.Background(), e, emailScope, unhex(t, specCiphertextHex))
-	noErr(t, err)
-	if string(pt) != "alice" {
-		t.Fatalf("plaintext %q, want alice", pt)
-	}
-}
-
 type vector struct {
 	// Purpose and Record are set when ID is the bound ID of a record.
 	Purpose       string   `json:"purpose"`
@@ -99,7 +106,8 @@ func recordVectors(t *testing.T) []vector {
 }
 
 // The Scope of a record is part of the stored format: BoundTo gives the
-// fixed ID, and a Cipher decrypts the fixed value for that record alone.
+// fixed ID, and a Cipher decrypts the fixed value for that record alone. It
+// refuses the vector with the key of 32 zero bytes.
 func TestRecordBindingFixedVectors(t *testing.T) {
 	ctx := context.Background()
 	for _, v := range recordVectors(t) {
@@ -126,6 +134,13 @@ func TestRecordBindingFixedVectors(t *testing.T) {
 		noErr(t, err)
 		ct := unhex(t, v.CiphertextHex)
 		pt, err := c.Decrypt(ctx, ct, ids...)
+		if key == (oneKey{}) {
+			wantErr(t, err, reseal.ErrKeyUnavailable)
+			if pt != nil {
+				t.Errorf("record %q: plaintext %x under the zero key", v.Record, pt)
+			}
+			continue
+		}
 		noErr(t, err)
 		if !bytes.Equal(pt, unhex(t, v.PlaintextHex)) {
 			t.Errorf("record %q: plaintext %x, want %s", v.Record, pt, v.PlaintextHex)
@@ -140,6 +155,8 @@ type oneKey [32]byte
 
 func (k oneKey) Resolve(context.Context, string) ([32]byte, error) { return k, nil }
 
+// An Engine decrypts every vector except those with the key of 32 zero bytes,
+// which it refuses.
 func TestDecryptIndependentVectors(t *testing.T) {
 	raw, err := os.ReadFile("testdata/v1_vectors.json")
 	noErr(t, err)
@@ -149,6 +166,7 @@ func TestDecryptIndependentVectors(t *testing.T) {
 		t.Fatalf("got %d vectors, want at least 7", len(vectors))
 	}
 	seen := map[uint32]bool{}
+	refused := 0
 	for _, v := range vectors {
 		seen[v.Generation] = true
 		var key oneKey
@@ -167,6 +185,14 @@ func TestDecryptIndependentVectors(t *testing.T) {
 		})
 		noErr(t, err)
 		pt, err := decryptOn(context.Background(), e, scope, ct)
+		if key == (oneKey{}) {
+			refused++
+			wantErr(t, err, reseal.ErrKeyUnavailable)
+			if pt != nil {
+				t.Errorf("generation %d: plaintext %x under the zero key", v.Generation, pt)
+			}
+			continue
+		}
 		noErr(t, err)
 		if !bytes.Equal(pt, unhex(t, v.PlaintextHex)) {
 			t.Errorf("generation %d: plaintext %x, want %s", v.Generation, pt, v.PlaintextHex)
@@ -176,6 +202,9 @@ func TestDecryptIndependentVectors(t *testing.T) {
 		}
 		_, err = decryptOn(context.Background(), e, reseal.Scope{ID: v.ID + "x", KeyName: v.KeyName}, ct)
 		wantErr(t, err, reseal.ErrAuthenticationFailed)
+	}
+	if refused != 2 {
+		t.Errorf("%d vectors with the zero key, want 2", refused)
 	}
 	for _, g := range []uint32{256, 0x01020304, 0xFFFFFFFF} {
 		if !seen[g] {

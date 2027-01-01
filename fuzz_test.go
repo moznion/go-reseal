@@ -66,13 +66,13 @@ func referenceOpen(data []byte, keys map[uint32][32]byte) ([]byte, bool) {
 func FuzzDecoder(f *testing.F) {
 	ctx := context.Background()
 	clock := newClock()
-	keys := keysOf(map[string]byte{"k1": 0, "k2": 2})
-	// Generation 1 has the key of the specification's test vector, 32 zero
-	// bytes. Nothing new is sealed under that key, so the vector is the
-	// seed of generation 1.
+	keys := keysOf(map[string]byte{"k1": 1, "k2": 2})
 	e := mustEngine(f, clock, keys, ro("pii", "k1", 1), rw("pii", "k2", 2))
 
-	seeds := [][]byte{unhex(f, specCiphertextHex)}
+	// A value from when generation 1 was the current one.
+	old, err := encryptOn(ctx, mustEngine(f, clock, keys, rw("pii", "k1", 1)), emailScope, []byte("alice"))
+	noErr(f, err)
+	seeds := [][]byte{old}
 	for _, pt := range [][]byte{nil, []byte("a"), bytes.Repeat([]byte{0xFF}, 100)} {
 		ct, err := encryptOn(ctx, e, emailScope, pt)
 		noErr(f, err)
@@ -121,7 +121,7 @@ func FuzzDecoder(f *testing.F) {
 		}
 		// Differential check against a decoder written independently with
 		// the block cipher and the plain AES-GCM API.
-		want, ok := referenceOpen(data, map[uint32][32]byte{1: fill(0), 2: fill(2)})
+		want, ok := referenceOpen(data, map[uint32][32]byte{1: fill(1), 2: fill(2)})
 		if ok != (err == nil) || !bytes.Equal(pt, want) {
 			t.Fatalf("Decrypt = %x, %v; reference = %x, %v", pt, err, want, ok)
 		}

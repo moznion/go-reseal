@@ -124,11 +124,35 @@
     "run": "XAES|Vectors"
   },
   {
-    "name": "sealed: the key of zero bytes seals",
+    "name": "sealed: the key of zero bytes is accepted",
     "module": ".",
     "file": "internal/sealed/sealed.go",
     "old": "subtle.ConstantTimeCompare(key[:], zero[:]) == 1",
     "new": "subtle.ConstantTimeCompare(key[:], zero[:]) == 2"
+  },
+  {
+    "name": "core: the key of zero bytes seals",
+    "module": ".",
+    "file": "internal/sealed/sealed.go",
+    "old": "subtle.ConstantTimeCompare(key[:], zero[:]) == 1",
+    "new": "subtle.ConstantTimeCompare(key[:], zero[:]) == 2",
+    "run": "^TestZeroKeyIsRefused$"
+  },
+  {
+    "name": "core: the key of zero bytes opens",
+    "module": ".",
+    "file": "internal/sealed/sealed.go",
+    "old": "subtle.ConstantTimeCompare(key[:], zero[:]) == 1",
+    "new": "subtle.ConstantTimeCompare(key[:], zero[:]) == 2",
+    "run": "^TestZeroKeyOpensNothing$"
+  },
+  {
+    "name": "engine: the key of zero bytes opens",
+    "module": ".",
+    "file": "internal/sealed/sealed.go",
+    "old": "subtle.ConstantTimeCompare(key[:], zero[:]) == 1",
+    "new": "subtle.ConstantTimeCompare(key[:], zero[:]) == 2",
+    "run": "^TestManagedZeroKeyOpensNothing$"
   },
   {
     "name": "engine: lease ignores wall clock",
@@ -664,9 +688,25 @@
   {
     "name": "wasm: the all-zero key seals",
     "module": ".",
+    "file": "internal/sealed/sealed.go",
+    "old": "subtle.ConstantTimeCompare(key[:], zero[:]) == 1",
+    "new": "subtle.ConstantTimeCompare(key[:], zero[:]) == 2",
+    "run": "^TestModuleZeroKeySealsNothing$"
+  },
+  {
+    "name": "wasm: the all-zero key opens",
+    "module": ".",
+    "file": "internal/sealed/sealed.go",
+    "old": "subtle.ConstantTimeCompare(key[:], zero[:]) == 1",
+    "new": "subtle.ConstantTimeCompare(key[:], zero[:]) == 2",
+    "run": "^TestModuleZeroKeyOpensNothing$"
+  },
+  {
+    "name": "wasm: a key that is refused is reported as a failed authentication",
+    "module": ".",
     "file": "internal/wasmabi/wasmabi.go",
-    "old": "sealed.NewSealingAEAD(",
-    "new": "sealed.NewAEAD("
+    "old": "\t\treturn KeyUnavailable\n",
+    "new": "\t\treturn AuthenticationFailed\n"
   },
   {
     "name": "wasm: an operation runs without a request",

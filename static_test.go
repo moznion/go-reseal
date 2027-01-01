@@ -256,12 +256,13 @@ func TestGenerationSwitch(t *testing.T) {
 // key reads an archived value and moves it to the current generation.
 func TestRestoreFromArchivedLedger(t *testing.T) {
 	ctx := context.Background()
-	archived := unhex(t, specCiphertextHex)
-	keys := keysOf(map[string]byte{"archive-zero": 0, "k2": 2})
-	restore := mustEngine(t, newClock(), keys, ro("pii", "archive-zero", 1), rw("pii", "k2", 2))
+	archived := unhex(t, fixedCiphertextHex)
+	keys := keysOf(map[string]byte{"k2": 2})
+	keys.keys["archived"] = fixedKey()
+	restore := mustEngine(t, newClock(), keys, ro("pii", "archived", 256), rw("pii", "k2", 257))
 	moved, err := reencryptOn(ctx, restore, emailScope, archived)
 	noErr(t, err)
-	service := mustEngine(t, newClock(), keysOf(map[string]byte{"k2": 2}), ro("pii", "k2", 2))
+	service := mustEngine(t, newClock(), keysOf(map[string]byte{"k2": 2}), ro("pii", "k2", 257))
 	pt, err := decryptOn(ctx, service, emailScope, moved)
 	noErr(t, err)
 	if string(pt) != "alice" {

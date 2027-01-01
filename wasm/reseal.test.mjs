@@ -53,16 +53,23 @@ test("every argument refuses every wrong type", () => {
   assert.equal(reseal.decrypt(scope(), stored).toString(), "alice"); // still usable
 });
 
-test("the fixed vectors decrypt", () => {
+test("the fixed vectors decrypt, except with the key of zero bytes", () => {
   const vectors = JSON.parse(readFileSync(new URL("../testdata/v1_vectors.json", import.meta.url)));
   assert.ok(vectors.some((v) => v.record) && vectors.some((v) => !v.record));
+  const refused = [];
   for (const v of vectors) {
     const s = { key: hex(v.key_hex), keyName: v.key_name, purpose: v.purpose ?? v.id, record: v.record };
     const decrypt = (s) => (v.record ? reseal.decrypt(s, hex(v.ciphertext_hex)) : reseal.decryptUnbound(s, hex(v.ciphertext_hex)));
-    assert.equal(decrypt(s).toString("hex"), v.plaintext_hex);
     assert.equal(reseal.generation(hex(v.ciphertext_hex)), v.generation);
+    if (s.key.every((b) => b === 0)) {
+      assert.throws(() => decrypt(s), { status: "key unavailable" });
+      refused.push(v.record ? "bound" : "unbound");
+      continue;
+    }
+    assert.equal(decrypt(s).toString("hex"), v.plaintext_hex);
     assert.throws(() => decrypt({ ...s, purpose: `${s.purpose}x` }), { status: "authentication failed" });
   }
+  assert.deepEqual(refused.sort(), ["bound", "unbound"]);
 });
 
 test("values round-trip, each with its own nonce", () => {

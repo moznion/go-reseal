@@ -32,9 +32,10 @@ type AEAD struct {
 	gcm func(cipher.Block) (cipher.AEAD, error)
 }
 
-// NewAEAD builds the AEAD of key. It keeps no reference to key; the caller
-// clears it. A non-nil error is an *Error.
-func NewAEAD(key *[KeySize]byte) (*AEAD, error) {
+// newUncheckedAEAD is NewAEAD for every key, also that of 32 zero bytes. Only
+// NewAEAD and the tests of this package call it: two of the test vectors of
+// FORMAT.md have that key.
+func newUncheckedAEAD(key *[KeySize]byte) (*AEAD, error) {
 	block, err := aes.NewCipher(key[:])
 	if err != nil {
 		return nil, errorf(KeyUnavailable, "cannot initialize AES")

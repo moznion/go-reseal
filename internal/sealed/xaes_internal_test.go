@@ -169,7 +169,7 @@ func TestXAESMatchesTheFixedVectors(t *testing.T) {
 // bit of AES(0) set, the reduction is added.
 func TestXAESSubkeyReduction(t *testing.T) {
 	seen := map[byte]bool{}
-	for b := 0; b < 64 && len(seen) < 2; b++ {
+	for b := 1; b < 64 && len(seen) < 2; b++ {
 		var key [KeySize]byte
 		key[0] = byte(b)
 		x, err := NewAEAD(&key)
