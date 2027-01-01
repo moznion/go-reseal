@@ -14,6 +14,14 @@ any PostgreSQL driver.
 Both are independent: use either one alone. Neither holds a real key in
 plaintext.
 
+The statements of the stores and the triggers use the functions and
+operators of `pg_catalog` only, whatever the `search_path` is: one that
+another role created in a schema of the `search_path` does not run with the
+privileges of the store or the administrator. For the triggers this depends
+on the database, not on the version of the Go module: each trigger function
+must have the setting `search_path = pg_catalog, pg_temp`, as the DDL of
+this version creates it.
+
 ## Key sets
 
 ```go
@@ -52,7 +60,9 @@ one statement per `Load`.
 - Give the store's role `SELECT` on the two tables and nothing else, and
   write access to the administrator's role only.
 - After a restore of the database to an older state, give every key set a
-  revision above the highest one the writers have seen. A process that
+  revision above the highest one the writers have seen. `Engine.Status`
+  reports the applied revision only; when it reports a `Conflict`, the
+  writer may have seen a higher one. A process that
   starts after the restore has seen nothing: pass the lowest revision it
   may accept as `EngineConfig.MinRevisions`, from a place the restore does
   not set back, and `NewEngine` refuses an older state.

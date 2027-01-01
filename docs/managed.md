@@ -74,9 +74,11 @@ defer engine.Close()
 - With a `PollInterval` the Engine calls `Refresh` in the background. Each
   wait is 90% to 100% of the interval, so that processes started together do
   not all ask at once. After a failure it tries again sooner, from 100 ms
-  doubling up to the interval. When a lease is shorter than that — the store
+  doubling up to the interval, and to 30 seconds at most. When a lease is shorter than that — the store
   can shorten it — the Engine refreshes `LoadTimeout` before the lease ends,
-  also when a `Refresh` by the caller shortened it meanwhile. With
+  also when a `Refresh` by the caller shortened it meanwhile. Keep
+  `LoadTimeout` well below the lease: when it is almost as long, the Engine
+  asks the store about every 100 ms. With
   `PollInterval` 0 the caller calls `Refresh`. `Close` stops the polling,
   ends a load in flight and makes every later operation fail with
   `managed.ErrClosed`; a call that is waiting for a key fails the same way
@@ -135,8 +137,10 @@ policy := managed.RotationPolicy{
 decision, err := policy.Evaluate(activatedAt, time.Now(), 4)
 ```
 
-- `RotationStop`: the deadline has come, and every Engine refuses to
-  encrypt; switch at once.
+- `RotationStop`: the deadline of the policy has come; switch at once. An
+  Engine refuses to encrypt from the `ExpiresAt` of the ledger row on. A
+  lower `MaxAge` does not change the rows that exist: set their `ExpiresAt`
+  too.
 - `RotationPrepare`: the deadline is within `PrepareWithin`; bring the next
   generation into use now.
 - `MigrationDue` reports more generations than the target. It asks for

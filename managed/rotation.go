@@ -43,8 +43,10 @@ const (
 	// RotationPrepare: the deadline is within PrepareWithin. Bring the next
 	// generation into use now; the current one can still be written with.
 	RotationPrepare
-	// RotationStop: the deadline has come, and every Engine refuses to
-	// encrypt with the generation. Switch at once.
+	// RotationStop: the deadline of the policy has come. Switch at once.
+	// An Engine refuses to encrypt from the ExpiresAt of the ledger row on,
+	// which is this deadline when Generation made the row with the same
+	// policy: a lower MaxAge does not change the rows that exist.
 	RotationStop
 )
 

@@ -159,7 +159,7 @@ The static ledger and the keys are injected at startup. Key material is supplied
 
 | Time | Action |
 |---|---|
-| Initialization | Validate the real key for writing, the generation and the expiry of the permission. Writing is impossible with no expiry or a contradiction |
+| Initialization | Validate the real key ID for writing, the generation and the expiry of the permission. The real key itself is not resolved yet. Writing is impossible with no expiry or a contradiction |
 | Start of a conversion | Select one generation and resolve the keys it needs. After waiting, check the permission and the expiry again |
 | Immediately before Seal | Check the expiry and the context again, because resolving the key may have waited. On failure, return an error without Seal |
 | Decryption | Resolve a permitted past generation with the read permission only |
@@ -226,7 +226,7 @@ keys:
       lease_duration: 120s
 ```
 
-The synchronization defaults are 30 seconds for poll_interval and 120 seconds for lease_duration. The other numbers are operating examples. 90d is defined as 90 × 24 hours. The age and the number of generations must be positive. A temporary excess of generations is no reason to stop the introduction of a safe new key. The configuration file holds only the policy; the current generation and the time the use began are persisted in the management system.
+All numbers are operating examples; the library has no default for them. 90d is defined as 90 × 24 hours. The age and the number of generations must be positive. A temporary excess of generations is no reason to stop the introduction of a safe new key. The configuration file holds only the policy; the current generation and the time the use began are persisted in the management system.
 
 | Trigger | Decision and action |
 |---|---|
@@ -357,7 +357,7 @@ The role of the KeyStore receives only the SELECT permission on the two tables; 
 
 #### Startup, periodic fetching and switching
 
-1. At startup, query the authoritative store at once and confirm a valid permission and key.
+1. At startup, query the authoritative store at once and confirm a valid permission. The real key is resolved at its first use.
 2. The synchronization is shared within the process per management source. The periodic runs after the first confirmation have a small random offset (jitter); for example, the interval to the next start is spread over 90 to 100% of the configured value. Queries for the same key set do not overlap and have a timeout.
 3. A store that supports it may fetch several key sets at once. Only the sets whose permission was obtained are updated. A missing set, a failed fetch, a delayed replica or the result of an old transaction is no reason to extend the lease. An explicit revocation is applied as soon as it is detected.
 4. After the preparation for decryption of §6.3, the management side atomically updates the current generation, the real key ID and the permission state on the condition of the key set name and the expected Revision, and increases the Revision. On a conflict, it fetches the authoritative state again. Each writer detects the change with its next successful query. Ordinary encryption makes no external query for synchronization.

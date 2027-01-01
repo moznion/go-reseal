@@ -536,6 +536,34 @@
     "new": "    BEFORE INSERT ON encryption_wrapped_keys"
   },
   {
+    "name": "postgres key sets: the trigger of the revision follows the search_path of the writer",
+    "module": "contrib/postgres/integration",
+    "file": "contrib/postgres/keyset_schema.sql",
+    "old": "CREATE FUNCTION reseal_bump_revision() RETURNS trigger LANGUAGE plpgsql\n    SET search_path = pg_catalog, pg_temp AS $$",
+    "new": "CREATE FUNCTION reseal_bump_revision() RETURNS trigger LANGUAGE plpgsql AS $$"
+  },
+  {
+    "name": "postgres wrapped keys: the trigger follows the search_path of the writer",
+    "module": "contrib/postgres/integration",
+    "file": "contrib/postgres/wrapped_keys_schema.sql",
+    "old": "CREATE FUNCTION reseal_guard_wrapped_key() RETURNS trigger LANGUAGE plpgsql\n    SET search_path = pg_catalog, pg_temp AS $$",
+    "new": "CREATE FUNCTION reseal_guard_wrapped_key() RETURNS trigger LANGUAGE plpgsql AS $$"
+  },
+  {
+    "name": "postgres key sets: the search_path decides which function reports a standby",
+    "module": "contrib/postgres/integration",
+    "file": "contrib/postgres/keystore.go",
+    "old": "SELECT pg_catalog.pg_is_in_recovery(),",
+    "new": "SELECT pg_is_in_recovery(),"
+  },
+  {
+    "name": "postgres wrapped keys: the search_path decides which operator finds the table",
+    "module": "contrib/postgres/integration",
+    "file": "contrib/postgres/wrappedkeys.go",
+    "old": "c.oid OPERATOR(pg_catalog.=) 'encryption_wrapped_keys'::pg_catalog.regclass::pg_catalog.oid",
+    "new": "c.oid = 'encryption_wrapped_keys'::pg_catalog.regclass"
+  },
+  {
     "name": "rotation: writing continues at the deadline",
     "module": ".",
     "file": "managed/rotation.go",
