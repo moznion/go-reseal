@@ -34,14 +34,20 @@ var ErrNotPrimary = errors.New("reseal/postgres: the database is in recovery")
 // without generations yields one row with NULL in the generation's columns.
 // It returns no row unless both names resolve to permanent tables: a
 // temporary table comes before every schema of the search_path.
+//
+// Like every statement of this package it names the schema of the functions,
+// the operators and the types it uses. Otherwise one that somebody created
+// in a schema of the search_path could run in their place: PostgreSQL
+// prefers the better match of the argument types to the order of the
+// schemas.
 const loadKeySets = `
-SELECT pg_is_in_recovery(), s.key_name, s.revision, s.lease_seconds,
+SELECT pg_catalog.pg_is_in_recovery(), s.key_name, s.revision, s.lease_seconds,
        v.version, v.key_id, v.status, v.expires_at
 FROM encryption_key_sets AS s
-LEFT JOIN encryption_key_versions AS v ON v.key_name = s.key_name
-WHERE s.key_name IN (SELECT jsonb_array_elements_text($1::jsonb))
-  AND (SELECT bool_and(c.relpersistence = 'p') FROM pg_catalog.pg_class AS c
-       WHERE c.oid IN ('encryption_key_sets'::pg_catalog.regclass, 'encryption_key_versions'::pg_catalog.regclass))
+LEFT JOIN encryption_key_versions AS v ON v.key_name OPERATOR(pg_catalog.=) s.key_name
+WHERE s.key_name OPERATOR(pg_catalog.=) ANY (SELECT pg_catalog.jsonb_array_elements_text($1::pg_catalog.jsonb))
+  AND (SELECT pg_catalog.bool_and(c.relpersistence OPERATOR(pg_catalog.=) 'p') FROM pg_catalog.pg_class AS c
+       WHERE c.oid OPERATOR(pg_catalog.=) ANY (ARRAY['encryption_key_sets'::pg_catalog.regclass, 'encryption_key_versions'::pg_catalog.regclass]::pg_catalog.oid[]))
 ORDER BY s.key_name, v.version`
 
 // KeyStore reads the state of key sets from PostgreSQL. It implements

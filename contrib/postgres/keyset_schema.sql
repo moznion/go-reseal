@@ -24,6 +24,10 @@
 --
 -- The triggers guard against mistakes, not against the table's owner. Give
 -- write access only to the administrator's role and SELECT to the writers.
+--
+-- The trigger functions run with the privileges of whoever writes. Each has
+-- a search_path of its own, so that a function or an operator that somebody
+-- else created in a schema of the writer's search_path is not run.
 CREATE TABLE encryption_key_sets (
     key_name text PRIMARY KEY CHECK (octet_length(key_name) BETWEEN 1 AND 65535),
     revision bigint NOT NULL DEFAULT 1 CHECK (revision >= 1),
@@ -53,7 +57,8 @@ CREATE TABLE encryption_key_versions (
 CREATE UNIQUE INDEX encryption_key_versions_current
     ON encryption_key_versions (key_name) WHERE status = 'current';
 
-CREATE FUNCTION reseal_guard_key_set() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE FUNCTION reseal_guard_key_set() RETURNS trigger LANGUAGE plpgsql
+    SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
     IF TG_OP <> 'UPDATE' THEN
         RAISE EXCEPTION 'reseal: a key set cannot be deleted';
@@ -75,7 +80,8 @@ CREATE TRIGGER encryption_key_sets_guard
     BEFORE UPDATE OR DELETE ON encryption_key_sets
     FOR EACH ROW EXECUTE FUNCTION reseal_guard_key_set();
 
-CREATE FUNCTION reseal_guard_key_version() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE FUNCTION reseal_guard_key_version() RETURNS trigger LANGUAGE plpgsql
+    SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
     IF TG_OP = 'DELETE' THEN
         RAISE EXCEPTION 'reseal: a generation cannot be deleted; set its status to disabled instead';
@@ -95,12 +101,13 @@ CREATE TRIGGER encryption_key_versions_guard
 -- row: an INSERT that ON CONFLICT skipped and an UPDATE that changed nothing
 -- leave it as it is. The key set is found in the schema of the table that
 -- was written, not through the search path of whoever wrote.
-CREATE FUNCTION reseal_bump_revision() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE FUNCTION reseal_bump_revision() RETURNS trigger LANGUAGE plpgsql
+    SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
     IF TG_OP = 'UPDATE' AND NEW IS NOT DISTINCT FROM OLD THEN
         RETURN NULL;
     END IF;
-    EXECUTE format('UPDATE %I.encryption_key_sets SET revision = revision + 1 WHERE key_name = $1', TG_TABLE_SCHEMA)
+    EXECUTE pg_catalog.format('UPDATE %I.encryption_key_sets SET revision = revision + 1 WHERE key_name = $1', TG_TABLE_SCHEMA)
         USING NEW.key_name;
     RETURN NULL;
 END
@@ -112,7 +119,8 @@ CREATE TRIGGER encryption_key_versions_revision
 
 -- encryption_key_sets is referenced by the foreign key above, so it can be
 -- truncated only together with encryption_key_versions.
-CREATE FUNCTION reseal_refuse_truncate() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE FUNCTION reseal_refuse_truncate() RETURNS trigger LANGUAGE plpgsql
+    SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
     RAISE EXCEPTION 'reseal: key set tables cannot be truncated';
 END

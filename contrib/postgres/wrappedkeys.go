@@ -60,10 +60,11 @@ type WrappedKeyStore struct {
 	load, add, replace, permanent string
 }
 
+// The statements name the schema of every operator, as loadKeySets does.
 const (
-	loadWrappedKey    = "SELECT " + permanentWrappedKeys + ", (SELECT wrapped_key FROM encryption_wrapped_keys WHERE key_id = $1 ORDER BY wrapping DESC LIMIT 1)"
-	addWrappedKey     = "INSERT INTO encryption_wrapped_keys (key_id, wrapping, wrapped_key) SELECT $1, 1, $2 WHERE NOT EXISTS (SELECT 1 FROM encryption_wrapped_keys WHERE key_id = $1) ON CONFLICT DO NOTHING"
-	replaceWrappedKey = "INSERT INTO encryption_wrapped_keys (key_id, wrapping, wrapped_key) SELECT l.key_id, l.wrapping + 1, $3 FROM encryption_wrapped_keys AS l WHERE l.key_id = $1 AND l.wrapped_key = $2 AND NOT EXISTS (SELECT 1 FROM encryption_wrapped_keys AS n WHERE n.key_id = l.key_id AND n.wrapping > l.wrapping) ON CONFLICT DO NOTHING"
+	loadWrappedKey    = "SELECT " + permanentWrappedKeys + ", (SELECT wrapped_key FROM encryption_wrapped_keys WHERE key_id OPERATOR(pg_catalog.=) $1 ORDER BY wrapping DESC LIMIT 1)"
+	addWrappedKey     = "INSERT INTO encryption_wrapped_keys (key_id, wrapping, wrapped_key) SELECT $1, 1, $2 WHERE NOT EXISTS (SELECT 1 FROM encryption_wrapped_keys WHERE key_id OPERATOR(pg_catalog.=) $1) ON CONFLICT DO NOTHING"
+	replaceWrappedKey = "INSERT INTO encryption_wrapped_keys (key_id, wrapping, wrapped_key) SELECT l.key_id, l.wrapping OPERATOR(pg_catalog.+) 1, $3 FROM encryption_wrapped_keys AS l WHERE l.key_id OPERATOR(pg_catalog.=) $1 AND l.wrapped_key OPERATOR(pg_catalog.=) $2 AND NOT EXISTS (SELECT 1 FROM encryption_wrapped_keys AS n WHERE n.key_id OPERATOR(pg_catalog.=) l.key_id AND n.wrapping OPERATOR(pg_catalog.>) l.wrapping) ON CONFLICT DO NOTHING"
 )
 
 // NewWrappedKeyStore returns a store that uses the table of
@@ -148,7 +149,7 @@ func (s *WrappedKeyStore) Replace(ctx context.Context, keyID string, old, replac
 
 // permanentWrappedKeys is an expression that tells whether the name of the
 // table resolves to a permanent table on the connection that evaluates it.
-const permanentWrappedKeys = "(SELECT c.relpersistence = 'p' FROM pg_catalog.pg_class AS c WHERE c.oid = 'encryption_wrapped_keys'::pg_catalog.regclass)"
+const permanentWrappedKeys = "(SELECT c.relpersistence OPERATOR(pg_catalog.=) 'p' FROM pg_catalog.pg_class AS c WHERE c.oid OPERATOR(pg_catalog.=) 'encryption_wrapped_keys'::pg_catalog.regclass::pg_catalog.oid)"
 
 // insert runs one INSERT in a transaction of its own and reports success
 // only after the commit: a wrapped key that was reported as stored is not
