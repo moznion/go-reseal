@@ -81,8 +81,13 @@ func TestLateAnswerWithoutACache(t *testing.T) {
 		<-x.kms.entered
 		x.clock.add(c.took)
 		close(x.kms.release)
-		if err := <-done; errors.Is(err, awskms.ErrUnavailable) != c.late || (err != nil) != c.late {
-			t.Fatalf("UseWithin %v, answer after %v: %v", c.within, c.took, err)
+		select {
+		case <-x.kms.entered:
+			t.Fatalf("UseWithin %v, answer after %v: a second request", c.within, c.took)
+		case err := <-done:
+			if errors.Is(err, awskms.ErrUnavailable) != c.late || (err != nil) != c.late {
+				t.Fatalf("UseWithin %v, answer after %v: %v", c.within, c.took, err)
+			}
 		}
 		if n := x.p.HeldKeys(); n != 0 {
 			t.Fatalf("%d keys in memory without a cache", n)
@@ -465,7 +470,11 @@ func TestForgetCoversARequestInFlight(t *testing.T) {
 	<-x.kms.entered
 	x.p.Forget("k1")
 	close(x.kms.release)
-	<-x.kms.entered // the second request
+	select {
+	case <-x.kms.entered: // the second request
+	case err := <-done:
+		t.Fatalf("the caller got the key from before Forget: %v", err)
+	}
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
