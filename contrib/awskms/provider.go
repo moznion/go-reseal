@@ -36,8 +36,8 @@
 // everywhere: a cached key is not handed out beyond that time. While
 // Config.PreviousKMSKeyIDs names a KMS key, that one has to be disabled
 // too. Until then a process encrypts and decrypts with the
-// key it holds; where that is too long, revoke the key in the key set
-// store as well.
+// key it holds; where that is too long, disable the key in the key set
+// store as well, in every key set that names it.
 //
 // The period of a key counts from before the request to KMS. An answer
 // that arrives after the period is not used: Resolve fails, and the callers
