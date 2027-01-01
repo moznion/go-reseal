@@ -82,7 +82,7 @@ operator has to do to keep the assumptions about keys true.
 | The attacker | Cannot | Still can |
 |---|---|---|
 | reads the store, a backup or a replica | read a plaintext, or tell whether two values of the same length are equal | see the length and the generation of each value, and when it changes |
-| writes the store | change a value, or move it to another purpose, key set or record, without an authentication error | delete a value, put back an older value of the same record, and exchange values of an `UnboundCipher` within one `Scope` |
+| writes the store | have a changed value, or one moved to another purpose, key set or record, decrypted: it is refused, with `ErrAuthenticationFailed` or, before the authentication, with the error for its format, its length or its key | delete a value, put back an older value of the same record, and exchange values of an `UnboundCipher` within one `Scope` |
 | submits values and sees the result | obtain a plaintext that does not authenticate, or have another key tried | learn from different errors whether a generation exists and may decrypt, and cause a request to the `KeyProvider` for every value when it does not cache |
 
 An application can close part of the last column: an identifier that the
