@@ -289,13 +289,14 @@ type entry struct {
 	pending   *request // the request in flight
 }
 
-// request is one request for a real key. Its result is written before done
-// is closed and read only after that.
+// request is one request for a real key. outcome, until and untilWall are
+// written before done is closed and read only after that. Provider.mu guards
+// key, waiting and dropped.
 type request struct {
 	done    chan struct{}
 	outcome int
 	key     [keySize]byte // only while a caller waits
-	waiting int           // the callers that wait, guarded by Provider.mu
+	waiting int           // the callers that wait
 	purges  uint64        // how often Purge had run when the request began
 	dropped bool          // Forget ran for the real key after the request began
 	// The key is used before these times, as in an entry.
@@ -310,7 +311,7 @@ const (
 )
 
 // errLate is the cause OnError receives for an answer that came too late.
-var errLate = errors.New("decrypt: the answer arrived after the cache period of the request")
+var errLate = errors.New("decrypt: the answer arrived after the period of the key")
 
 // errOvertaken reports inside the package that Purge or Forget ran while the
 // request was in flight: its key is not used, and the callers ask again.
@@ -663,10 +664,15 @@ func (p *Provider) search(ctx context.Context, keyID string, wrapped []byte) (*k
 		if err == nil {
 			return out, nil
 		}
-		failures = append(failures, readable(err))
+		failures = append(failures, err)
 		if ctx.Err() != nil {
 			break
 		}
+	}
+	// Read only now: a panic there must not keep the next KMS key from being
+	// asked.
+	for i, err := range failures {
+		failures[i] = readable(err)
 	}
 	return nil, errors.Join(failures...)
 }

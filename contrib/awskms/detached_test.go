@@ -529,6 +529,19 @@ func TestPanicOfAnErrorHidesItsValue(t *testing.T) {
 	}
 }
 
+// Nobody reads the error of a KMS key when a later one unwraps the key, so an
+// error whose text cannot be read does not end the search.
+func TestPanicOfAnErrorDoesNotEndTheSearch(t *testing.T) {
+	x := newFixture(t, func(c *awskms.Config) {
+		c.KMSKeyID, c.PreviousKMSKeyIDs = newKMSKey, []string{kmsKey}
+	}, "k1")
+	x.kms.failKey = map[string]error{newKMSKey: explosive{}}
+	key, err := x.p.Resolve(context.Background(), "k1")
+	if err != nil || key != x.key("k1") {
+		t.Fatalf("the previous KMS key unwraps the key: %v, causes %v", err, x.causes)
+	}
+}
+
 // fickle is an error that can be read once.
 type fickle struct{ reads *atomic.Int32 }
 

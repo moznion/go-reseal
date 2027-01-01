@@ -36,7 +36,7 @@ func TestLateAnswerIsNotUsed(t *testing.T) {
 		x.mu.Lock()
 		causes := x.causes
 		x.mu.Unlock()
-		if len(causes) != 1 || !strings.Contains(causes[0].Error(), "after the cache period") {
+		if len(causes) != 1 || !strings.Contains(causes[0].Error(), "after the period of the key") {
 			t.Fatalf("%s: causes %v", name, causes)
 		}
 		// The next caller asks at once and receives the key.

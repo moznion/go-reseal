@@ -53,13 +53,11 @@ Wrapped keys can be kept anywhere the processes can read them;
   `Wrapped`, every KMS key that is asked and the retries of the client.
 - A call to KMS that hangs holds up every caller of that key until
   `RequestTimeout`, and leaves no time to ask the KMS keys in
-  `PreviousKMSKeyIDs`. Give the HTTP client of the KMS client a timeout, for
-  example 1 second with `WithTimeout` of the SDK's `BuildableClient`. It has to
-  be so short that the attempts of the SDK, three by default for each KMS key,
-  and the pauses between them fit into `RequestTimeout` for all KMS keys and
-  `Wrapped` together; with many KMS keys, raise `RequestTimeout`. The SDK then ends the call and tries again
-  within the same request, and after its last attempt the Provider asks the
-  next KMS key.
+  `PreviousKMSKeyIDs`. Give the HTTP client of the KMS client a timeout
+  so short that all attempts for all KMS keys, the pauses between them and
+  `Wrapped` fit into `RequestTimeout` together. A call that hangs is then
+  ended and tried again within the same request, and the next KMS key is
+  asked after the last attempt.
 - `Wrapped` receives a context with the values of the context of the caller
   that started the request, but without its cancellation and deadline. It can
   run after that caller returned, so it must not use, for example, the
