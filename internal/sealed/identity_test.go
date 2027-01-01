@@ -22,18 +22,18 @@ func TestKeyRegistry(t *testing.T) {
 	a, b := [32]byte{1}, [32]byte{2}
 	for range 2 {
 		for id, key := range map[string]*[32]byte{"k1": &a, "k2": &b, "k3": &a} {
-			if err := r.Check(id, key); err != nil {
+			if err := r.Check(id, sealed.FingerprintOf(key)); err != nil {
 				t.Fatalf("%s: %v", id, err)
 			}
 		}
 	}
-	unavailable(t, "the key of k2 for k1", r.Check("k1", &b))
+	unavailable(t, "the key of k2 for k1", r.Check("k1", sealed.FingerprintOf(&b)))
 	// Keys that differ in one bit are different keys.
 	c := a
 	c[31] ^= 1
-	unavailable(t, "an unknown key for k1", r.Check("k1", &c))
+	unavailable(t, "an unknown key for k1", r.Check("k1", sealed.FingerprintOf(&c)))
 	// What was refused is not recorded.
-	if err := r.Check("k1", &a); err != nil {
+	if err := r.Check("k1", sealed.FingerprintOf(&a)); err != nil {
 		t.Fatalf("k1 after refusals: %v", err)
 	}
 }
@@ -50,7 +50,7 @@ func TestKeyRegistryConcurrently(t *testing.T) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				errs[i] = r.Check("k1", &keys[i%2])
+				errs[i] = r.Check("k1", sealed.FingerprintOf(&keys[i%2]))
 			}()
 		}
 		wg.Wait()

@@ -13,7 +13,7 @@ func TestFingerprint(t *testing.T) {
 		key[i] = byte(i)
 	}
 	const want = "042c6820f50bcbf45369a2d346c3102d3210d8f2b4a4af65ba25d5ce5bf9f39d"
-	if got := fingerprint(&key); hex.EncodeToString(got[:]) != want {
+	if got := FingerprintOf(&key); hex.EncodeToString(got[:]) != want {
 		t.Fatalf("got %x, want %s", got, want)
 	}
 }
