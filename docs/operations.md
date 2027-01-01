@@ -78,13 +78,14 @@ again:
 | Destroy the real key | No value of the generation is opened again by anyone, once [every way to recover the key](#destroying-a-real-key) is gone. | No. |
 
 A generation that must never be read again is retired for good only by
-destroying its real key. The row of the generation stays in the ledger
-either way: a `Version` is never reused.
+destroying its real key. In the store of a `managed.Engine` the row of the
+generation stays either way: the Engine stops encryption when it is missing.
+A static ledger can drop the row, but the `Version` is never reused.
 
 ## Before removing an old key
 
-Dropping a generation from the ledger makes every value of that generation
-unreadable (`ErrKeyUnavailable`). The library cannot see your stores, so
+Dropping a generation from a static ledger, or setting it to `KeyDisabled` in
+any ledger, makes every value of that generation unreadable (`ErrKeyUnavailable`). The library cannot see your stores, so
 confirm all of the following first:
 
 - Every store that holds values of the real key — all tables, columns, shards,

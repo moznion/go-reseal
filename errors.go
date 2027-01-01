@@ -14,8 +14,9 @@ var (
 	// ErrInvalidConfig reports a StaticConfig rejected by NewStatic.
 	ErrInvalidConfig = errors.New("reseal: invalid configuration")
 	// ErrInvalidScope reports a Scope whose ID or KeyName is malformed or
-	// whose KeyName is not in the ledger, and a record whose identifiers
-	// are all empty, malformed or not exactly those the Cipher takes.
+	// whose KeyName is not in the ledger, names given to Engine.For that
+	// are missing, empty or repeated, and a record whose identifiers are
+	// all empty, malformed or not exactly those the Cipher takes.
 	ErrInvalidScope = errors.New("reseal: invalid scope")
 	// ErrInvalidFormat reports a ciphertext with an unknown format version
 	// or the reserved generation 0.
@@ -25,8 +26,9 @@ var (
 	ErrInvalidLength = errors.New("reseal: invalid length")
 	// ErrKeyUnavailable reports that no usable key exists for the operation:
 	// the key set has no encryption key, the generation is unknown or not
-	// allowed to decrypt, or the KeyProvider failed or returned a key of 32
-	// zero bytes.
+	// allowed to decrypt, or the KeyProvider failed, returned a key of 32
+	// zero bytes or, for encryption, another key than the KeyID sealed with
+	// before.
 	ErrKeyUnavailable = errors.New("reseal: key unavailable")
 	// ErrEncryptionExpired reports that the encryption deadline of the
 	// current key has been reached. Decryption is not affected.

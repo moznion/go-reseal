@@ -14,11 +14,13 @@ steps that run at the same time, and seeded bugs that test the tests.
 | Test vectors | a stored format or a scheme that differs from its definition |
 | BoringCrypto build | code that works only with the AES of the standard library |
 | WebAssembly module | an interface that differs from its specification, a module that does not run |
+| PostgreSQL and a KMS emulator | statements, triggers and requests that the real service handles in another way than the stand-in of the tests |
 | Fuzz targets | inputs and orders of steps nobody thought of |
 | Quint models in `spec/` | an order of concurrent steps that breaks a rule of the design |
 | Replay of model traces | code that differs from its model |
 | Linearizability | results that no order of the calls explains |
 | Mutations | violations of the library's guarantees that the tests fail to detect |
+| Static analysis | code that `gofmt`, `go vet`, `staticcheck` or `golangci-lint` reports, dependencies with a known vulnerability (`govulncheck`) |
 | Complexity gate | functions that are too complex to review with confidence |
 
 ```sh
@@ -189,6 +191,19 @@ in `cccc.toml`. Split such a function; do not raise the threshold.
 ```sh
 mise exec -- cccc --violations .        # what CI runs: lists the functions over a threshold
 mise exec -- cccc --top-cognitive 10 .  # the most complex functions
+```
+
+## PostgreSQL
+
+The tests in `contrib/postgres/integration` run the stores and their triggers
+on a PostgreSQL, alone and under a `managed.Engine`. Each test works in a
+schema of its own. Without `RESEAL_TEST_POSTGRES_DSN` they are skipped, unless
+`RESEAL_REQUIRE_POSTGRES` is set, as in CI: then they fail. To run them:
+
+```sh
+docker run --rm -p 127.0.0.1:5432:5432 -e POSTGRES_PASSWORD=test postgres:16
+cd contrib/postgres/integration   # in another terminal
+RESEAL_TEST_POSTGRES_DSN='postgres://postgres:test@127.0.0.1:5432/postgres?sslmode=disable' go test ./...
 ```
 
 ## AWS KMS

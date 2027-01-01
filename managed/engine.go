@@ -121,7 +121,7 @@ type EngineConfig struct {
 // With a PollInterval the Engine refreshes in the background: each wait is
 // between 90% and 100% of the interval, so that processes started together
 // spread out, and after a failed Refresh it tries again sooner, backing off
-// from 100 ms up to the interval, and to 30 seconds at most. When a lease is shorter than the interval
+// from at most 100 ms up to the interval, and to 30 seconds at most. When a lease is shorter than the interval
 // leaves room for — the store can shorten it — the Engine refreshes earlier,
 // LoadTimeout before the lease ends; a Refresh by the caller makes it plan
 // its wait again. Polling extends nothing by itself; a
@@ -184,8 +184,9 @@ type setState struct {
 
 // NewEngine validates cfg, loads the state of every key set from the store
 // and returns an Engine. It fails with ErrInvalidConfig for a malformed
-// configuration and with ErrStoreUnavailable when the store does not confirm
-// a valid state for every key set. It resolves no keys. ctx bounds this
+// configuration, with ErrStoreUnavailable when the store does not confirm
+// a valid state for every key set, and with the error of ctx when that ended.
+// It resolves no keys. ctx bounds this
 // first load only.
 func NewEngine(ctx context.Context, cfg EngineConfig) (*Engine, error) {
 	return newEngine(ctx, cfg, time.Now, waitFor)
@@ -403,8 +404,8 @@ func (e *Engine) Close() error {
 //     knows is missing or names another real key — is not applied and stops
 //     encryption for the key set until a still higher Revision arrives
 //     without a contradiction. A generation keeps its real key for good and
-//     never leaves its key set: to retire it, the administrator clears its
-//     permissions. Otherwise values of one generation could need different
+//     never leaves its key set: to retire it, the administrator sets its
+//     status to KeyDisabled. Otherwise values of one generation could need different
 //     keys.
 //
 // A lease runs from the moment Refresh started the Load, so a slow answer

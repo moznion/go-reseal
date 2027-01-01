@@ -44,7 +44,7 @@ Wrapped keys can be kept anywhere the processes can read them;
 - KMS is called once per real key and cache period (`CacheDuration`, 5
   minutes by default), not once per value. Callers that need the same key
   at the same time share one request. With the cache off (a negative
-  `CacheDuration`) every call asks KMS, and a key is used within
+  `CacheDuration`) every call asks KMS or shares a request in flight, and a key is used within
   `UseWithin` (10 seconds by default) of its request.
 - A request belongs to none of its callers. A caller whose context ends
   returns at once, and the request goes on for at most `RequestTimeout` (10
@@ -80,7 +80,7 @@ Wrapped keys can be kept anywhere the processes can read them;
   request ends at `RequestTimeout`, and a request that returns an error for it
   has failed; so has one in which `Wrapped` or the
   client panicked; a caller that gave up is no failure. After a failed
-  request the Provider fails for a second without asking KMS. `OnError` is
+  request the Provider fails for that real key for a second without asking KMS. `OnError` is
   called also when no caller waits any more.
 
 ## Taking the keys away
