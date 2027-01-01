@@ -126,7 +126,8 @@ One real key encrypts every value of its generation, and an old generation
 stays readable in backups, replicas and logs after the stored values were
 encrypted again. When a real key is disclosed: switch to a new generation,
 encrypt every value again with `Reencrypt`, set the old
-generation to `KeyDisabled`, and treat every copy of the old stored values as disclosed.
+generation to `KeyDisabled` in every key set that names the real key, since
+a status applies to its own key set only, and treat every copy of the old stored values as disclosed.
 
 ## Keys in memory
 

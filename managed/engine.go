@@ -121,7 +121,7 @@ type EngineConfig struct {
 // With a PollInterval the Engine refreshes in the background: each wait is
 // between 90% and 100% of the interval, so that processes started together
 // spread out, and after a failed Refresh it tries again sooner, backing off
-// from 100 ms up to the interval. When a lease is shorter than the interval
+// from 100 ms up to the interval, and to 30 seconds at most. When a lease is shorter than the interval
 // leaves room for — the store can shorten it — the Engine refreshes earlier,
 // LoadTimeout before the lease ends; a Refresh by the caller makes it plan
 // its wait again. Polling extends nothing by itself; a

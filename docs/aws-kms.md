@@ -61,7 +61,8 @@ Wrapped keys can be kept anywhere the processes can read them;
 ## Taking the keys away
 
 - Disabling the KMS key or removing `kms:Decrypt` stops every process
-  within the cache period. The Provider hands out no key beyond it. The
+  within the cache period. While `PreviousKMSKeyIDs` is set, do so for each
+  of those KMS keys as well. The Provider hands out no key beyond it. The
   period counts from before the request to KMS, and an answer that arrives
   after it is not used. For a Provider without a cache the period is
   `UseWithin`. The Provider decides this when it hands the key to the
