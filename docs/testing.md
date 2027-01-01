@@ -168,12 +168,14 @@ set is switched and revoked while callers encrypt and refresh.
 `internal/mutate` checks the tests themselves: `mutations.json` lists bugs
 that each break one promise of the library, such as a value that is not
 authenticated or a check that is skipped. `.github/workflows/mutation.yml`
-seeds them one at a time, for the core and `managed`, for `contrib/awskms`
-and for the stores of `contrib/postgres` on a PostgreSQL. A bug counts as
-found when a test fails on it. The run fails when the tests pass with a bug
-in place, when the text of a bug is no longer in the source, when the
-changed source does not compile, when `go test` fails without a failing
-test, or when the tests a bug selects do not pass on the unchanged source:
+seeds them one at a time, for the core and `managed`, for `contrib/awskms` and
+for the stores of `contrib/postgres` on a PostgreSQL. A bug counts as found
+when a test fails on it; the tests of `internal/mutate` itself do not count,
+because they fail on every change of such a text. The run fails when the tests
+pass with a bug in place, when the text of a bug is no longer in the source,
+when the changed source does not compile, when `go test` fails without a
+failing test, or when the tests a bug selects do not pass on the unchanged
+source:
 
 ```sh
 go run ./internal/mutate -module .
