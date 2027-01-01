@@ -73,10 +73,11 @@ defer engine.Close()
   `Refresh` and `NewEngine` return an error.
 - With a `PollInterval` the Engine calls `Refresh` in the background. Each
   wait is 90% to 100% of the interval, so that processes started together do
-  not all ask at once. After a failure it tries again sooner: the longest
-  wait is 100 ms at first and doubles up to the interval, and to 30 seconds at
-  most, and each wait is a random time between half of it and all of it. When a lease is shorter than that — the store
-  can shorten it — the Engine refreshes `LoadTimeout` before the lease ends,
+  not all ask at once. After a failure it tries again sooner: it
+  takes a random time between half and all of a delay that is 100 ms at first
+  and doubles with every further failure up to 30 seconds, and waits for that
+  time or for the interval, whichever is shorter. When a lease is shorter than that — the store can
+  shorten it — the Engine refreshes `LoadTimeout` before the lease ends,
   also when a `Refresh` by the caller shortened it meanwhile. Keep
   `LoadTimeout` well below the lease: when it is almost as long, the Engine
   asks the store about every 100 ms. With

@@ -184,7 +184,7 @@ Classify errors with `errors.Is`:
 | `ErrInvalidScope` | Malformed `ID` or `KeyName`, a `KeyName` not in the ledger, names for `Engine.For` that are missing, empty or repeated, or a record whose identifiers are all empty, malformed or not exactly those the `Cipher` takes. |
 | `ErrInvalidFormat` | Unknown format version, or generation 0. |
 | `ErrInvalidLength` | Plaintext above 1 MiB, or an impossible ciphertext length. |
-| `ErrKeyUnavailable` | Read-only key set, unknown generation, decryption not allowed, or the `KeyProvider` failed, returned a key of 32 zero bytes or, for encryption, another key than the `KeyID` sealed with before. |
+| `ErrKeyUnavailable` | Read-only key set, unknown generation, decryption not allowed, or the `KeyProvider` failed, returned a key of 32 zero bytes or, for encryption, another key than the `KeyID` came with at an earlier encryption, including one that failed after that. |
 | `ErrEncryptionExpired` | The encryption deadline of the current key was reached. |
 | `ErrAuthenticationFailed` | The value does not authenticate under this `Scope`, record and generation. |
 | `context.Canceled`, `context.DeadlineExceeded` | The context ended. |

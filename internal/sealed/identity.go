@@ -15,9 +15,10 @@ const keyReplaced = "the real key ID came with another key than before"
 // with a real key.
 const identityLabel = "reseal/v1 real key identity"
 
-// KeyRegistry remembers which key each real key ID sealed with, for as long
-// as its Engine lives, so that the Engine notices a provider that hands out
-// two keys under one ID, for example after a secret was overwritten.
+// KeyRegistry remembers the key each real key ID came with for encryption,
+// whether or not a value was sealed with it in the end, for as long as its
+// Engine lives, so that the Engine notices a provider that hands out two
+// keys under one ID, for example after a secret was overwritten.
 //
 // Without the check the Engine would seal with both keys under one
 // generation. The header names the generation only, so nothing would tell
@@ -34,7 +35,7 @@ type KeyRegistry struct {
 	prints map[string][sha256.Size]byte // real key ID to fingerprint
 }
 
-// Check records that keyID seals with key, or reports that this
+// Check records that keyID comes with key, or reports that this
 // contradicts what it recorded before, with an error of the class
 // KeyUnavailable. A refused pair is not recorded.
 func (r *KeyRegistry) Check(keyID string, key *[KeySize]byte) error {

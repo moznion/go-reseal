@@ -133,7 +133,7 @@ type Engine struct {
 	cfg  EngineConfig
 	now  func() time.Time
 	sets map[string]*keySet
-	// identity holds which key each real key ID sealed with.
+	// identity holds the key each real key ID came with for encryption.
 	identity sealed.KeyRegistry
 
 	// refreshing holds one token: the Refresh that has it runs, the others

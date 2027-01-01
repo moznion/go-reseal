@@ -26,7 +26,8 @@ below.
   generation with the same key replaces nothing, and a disclosed key has to
   be found under every `KeyID` it has. The library does not check this.
 - A `KeyID` never comes with another key. An Engine refuses to seal with
-  another key than the `KeyID` sealed with before (`ErrKeyUnavailable`). It
+  another key than the `KeyID` came with at an earlier encryption, including
+  one that failed after that (`ErrKeyUnavailable`). It
   compares fingerprints that it keeps in memory, so the check covers one
   Engine for as long as it lives, and no other process and no earlier run.
 - Before a process begins to write, it decrypts a stored value of the

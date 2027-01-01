@@ -80,8 +80,9 @@ func (c *Cipher) bind(ids []Identifier) (Scope, error) {
 //
 // Errors: ErrInvalidScope, ErrInvalidLength (plaintext above 1 MiB),
 // ErrKeyUnavailable (read-only key set, or the KeyProvider failed, returned a
-// key of 32 zero bytes or another key than the KeyID sealed with before),
-// ErrEncryptionExpired, context.Canceled and context.DeadlineExceeded.
+// key of 32 zero bytes or another key than the KeyID came with at an
+// earlier encryption), ErrEncryptionExpired, context.Canceled and
+// context.DeadlineExceeded.
 func (c *Cipher) Encrypt(ctx context.Context, plaintext []byte, record ...Identifier) ([]byte, error) {
 	scope, err := c.bind(record)
 	if err != nil {
