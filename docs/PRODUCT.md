@@ -66,8 +66,9 @@ takes an explicit step that can be found in the code:
 
 When the library cannot establish that an operation is permitted, the
 operation fails. There is no fallback to another key, to plaintext or to a
-permission whose time is over. Availability is given up for this on purpose: a process
-that cannot confirm its permissions stops when its lease ends.
+permission whose time is over. Availability is given up for this on purpose: a
+process that follows a store and cannot confirm its permissions stops when its
+lease ends.
 
 ### 4. Independent of the store
 

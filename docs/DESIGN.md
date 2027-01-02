@@ -91,11 +91,10 @@ state in turn: `Reencrypt` may open under one and seal under the next.
 
 **12. All or nothing.** A failed operation on a value returns no result. A
 `Refresh` works per key set: those that were confirmed are updated even when
-it returns an error for another. The byte slices
-a caller passes in are neither changed nor kept, and the caller owns what is
-returned. A context can be used longer: a request that `contrib/awskms` shares
-among callers reads the values of the context that started it, also after that
-call returned.
+it returns an error for another. The byte slices a caller passes in are
+neither changed nor kept, and the caller owns what is returned. A context can
+be used longer: a request that `contrib/awskms` shares among callers reads the
+values of the context that started it, also after that call returned.
 
 **13. Errors classify, and contain no secrets.** A caller distinguishes errors
 by their class. Errors of a `KeyProvider`, a store or KMS can contain secrets,
