@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("(\xe88\xf6\xc8\xef8\xf38")
