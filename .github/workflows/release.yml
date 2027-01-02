@@ -7,7 +7,11 @@ name: Release
 # a statement signed through Sigstore with the identity of this workflow
 # says which commit and which run produced them (SLSA provenance).
 #
-#   gh attestation verify <file> --repo moznion/go-reseal
+#   gh attestation verify <file> --repo moznion/go-reseal \
+#     --signer-workflow moznion/go-reseal/.github/workflows/release.yml \
+#     --source-digest <commit of the tag>
+#
+# Without the commit a file of an older release passes under a newer name.
 #
 # The tag of the root module comes from the tagpr workflow, which calls this
 # one; a tag that is pushed by hand starts it directly.

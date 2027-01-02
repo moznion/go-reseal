@@ -88,13 +88,26 @@ A release holds
 Each file but the sums carries an attestation: a statement, signed through
 Sigstore with the identity of the workflow, of the commit and the workflow
 run that produced them (SLSA provenance). A second attestation binds the
-SBOM to the source archive. Verify a downloaded file with the GitHub CLI:
+SBOM to the source archive. Verify a downloaded file with the GitHub CLI,
+against the commit of the tag you want:
 
 ```sh
-gh attestation verify go-reseal-v1.2.3.tar.gz --repo moznion/go-reseal
+commit=$(gh api repos/moznion/go-reseal/commits/refs/tags/v1.2.3 --jq .sha)
 gh attestation verify go-reseal-v1.2.3.tar.gz --repo moznion/go-reseal \
+  --signer-workflow moznion/go-reseal/.github/workflows/release.yml \
+  --source-digest "$commit"
+gh attestation verify go-reseal-v1.2.3.tar.gz --repo moznion/go-reseal \
+  --signer-workflow moznion/go-reseal/.github/workflows/release.yml \
+  --source-digest "$commit" \
   --predicate-type https://cyclonedx.org/bom
 ```
+
+`--source-digest` ties the file to the version. Without it the command accepts
+a file of any release, whatever its name says: it finds the attestation by the
+content of the file, and an outdated file has one too. The check is as
+reliable as the commit: whoever can move the tag can make an outdated file
+pass. To rule that out, take the commit from a source that you trust already,
+such as a clone of your own.
 
 The `go` command does not use these files. It verifies a module it
 downloads against the Go checksum database.
