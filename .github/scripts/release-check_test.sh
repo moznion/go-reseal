@@ -97,15 +97,18 @@ for replacement in example.com/fork@v1.0.0 ../b/v2 ../missing ../../..; do
 done
 (cd contrib/a && go mod edit -replace="$root=../..")
 accepts contrib/a/v1.4.0 "dir=contrib/a version=v1.4.0 prerelease="
-# A version that is refused changes no go.mod.
-pinned=$(cat go.mod contrib/*/go.mod contrib/b/v2/go.mod)
+if [ "$(cat .github/release-version)" != v1.4.0 ]; then
+  echo "FAIL pin: .github/release-version is '$(cat .github/release-version)', want v1.4.0"; failures=$((failures + 1))
+fi
+# A version that is refused changes no go.mod and not the version to release.
+pinned=$(cat .github/release-version go.mod contrib/*/go.mod contrib/b/v2/go.mod)
 for version in 1.4.0 v1.4 v1.4.0-01 v1.4.0-rc.01; do
   if .github/scripts/pin-modules.sh "$version" > /dev/null 2>&1; then
     echo "FAIL pin: accepted $version"; failures=$((failures + 1))
   fi
 done
-if [ "$pinned" != "$(cat go.mod contrib/*/go.mod contrib/b/v2/go.mod)" ]; then
-  echo "FAIL pin: a refused version changed a go.mod"; failures=$((failures + 1))
+if [ "$pinned" != "$(cat .github/release-version go.mod contrib/*/go.mod contrib/b/v2/go.mod)" ]; then
+  echo "FAIL pin: a refused version changed a file"; failures=$((failures + 1))
 fi
 .github/scripts/pin-modules.sh v1.5.0-rc.1 > /dev/null
 accepts contrib/a/v1.5.0-rc.1 "dir=contrib/a version=v1.5.0-rc.1 prerelease=true"

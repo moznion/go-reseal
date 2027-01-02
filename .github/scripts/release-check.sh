@@ -56,7 +56,7 @@ own='def own: . == $root or startswith($root + "/");'
 while IFS=$'\t' read -r old new; do
   target=''
   # Only a directory has no version; git refuses one outside the repository.
-  if [[ $new == ./* || $new == ../* ]] && [ -n "$(cd "$dir" && git ls-files -- "$new/go.mod" 2> /dev/null)" ]; then
+  if [[ $new/ == ./* || $new/ == ../* ]] && [ -n "$(cd "$dir" && git ls-files -- "$new/go.mod" 2> /dev/null)" ]; then
     target=$(cd "$dir/$new" && go mod edit -json | jq -r .Module.Path)
   fi
   if [ "$target" != "$old" ]; then

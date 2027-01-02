@@ -41,9 +41,24 @@ jobs:
           go-version: stable
           cache: false
       # Before anything is tagged: tagpr tags the version in this file, and
-      # every module has to be pinned to it.
+      # every module has to be pinned to it. tagpr would drop the suffix of a
+      # prerelease. A tag of a module under contrib that is there before that
+      # of the root module belongs to no release of all modules.
       - name: Every module can be released at the version
-        run: .github/scripts/release-tags.sh "$(cat .github/release-version)"
+        run: |
+          version=$(cat .github/release-version)
+          case "$version" in
+            *-*) echo "::error::tagpr cannot release the prerelease $version"; exit 1 ;;
+          esac
+          tags=$(.github/scripts/release-tags.sh "$version")
+          if ! git show-ref --verify --quiet "refs/tags/$version"; then
+            while read -r tag; do
+              if git show-ref --verify --quiet "refs/tags/$tag"; then
+                echo "::error::the tag $tag exists, but $version does not"
+                exit 1
+              fi
+            done <<< "$tags"
+          fi
       - id: tagpr
         uses: Songmu/tagpr@73186501bab29a71f1a712b7b2268ee84ba29ed4 # v1.22.1
         env:
@@ -61,7 +76,10 @@ jobs:
           while read -r tag; do
             [ "$tag" != "$TAG" ] || continue
             if commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$tag" --jq .sha 2> /dev/null); then
-              test "$commit" = "$GITHUB_SHA"
+              if [ "$commit" != "$GITHUB_SHA" ]; then
+                echo "::error::the tag $tag points to $commit, not to $GITHUB_SHA"
+                exit 1
+              fi
             else
               gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA" --silent
             fi

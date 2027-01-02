@@ -4,7 +4,7 @@
 [tagpr]
 	releaseBranch = main
 	# The version of a Go module is its tag. This file holds the version that
-	# tagpr tags, so that it is the one the modules were pinned to.
+	# tagpr tags; pin-modules.sh writes it together with the go.mod files.
 	versionFile = .github/release-version
 	postVersionCommand = .github/scripts/pin-modules.sh $TAGPR_NEXT_VERSION
 	vPrefix = true

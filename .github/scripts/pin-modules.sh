@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Makes the modules of this repository require each other at a version: in
 # every go.mod below the current directory it sets the requirements on those
-# modules to the version.
+# modules to the version. It writes the version to .github/release-version, the
+# one that tagpr tags, so that the two cannot differ.
 #
 #   pin-modules.sh <version>
 #
@@ -38,3 +39,4 @@ find . -name go.mod -not -path './_*' -not -path '*/node_modules/*' | sort | whi
     echo "$file"
   fi
 done
+echo "$version" > .github/release-version

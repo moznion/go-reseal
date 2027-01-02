@@ -81,8 +81,10 @@ The next version is a patch release, unless a pull request with the label
 `minor` or `major` was merged since the last release, or the release pull
 request has the label `tagpr:minor` or `tagpr:major`. A label on the
 release pull request takes effect when the `tagpr` workflow runs again,
-either on the next push to `main` or when a maintainer re-runs it. The
-version in `.github/release-version` is the one that is released.
+either on the next push to `main` or when a maintainer re-runs it. To
+release another version, a maintainer runs `pin-modules.sh` with it on the
+branch of the release pull request and commits the result. `tagpr` releases
+no prerelease versions.
 
 A release holds:
 
