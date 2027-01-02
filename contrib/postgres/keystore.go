@@ -30,9 +30,11 @@ var KeySetSchema string
 var ErrNotPrimary = errors.New("reseal/postgres: the database is in recovery")
 
 // loadKeySets reads the named key sets ($1, a JSON array of names) with
-// their generations in one statement, and so in one snapshot. A key set
+// their generations in one statement, and so in one snapshot. Every row says
+// whether the server is in recovery, and there is at least one: when no key
+// set is found, a single row with NULL in all other columns. A key set
 // without generations yields one row with NULL in the generation's columns.
-// It returns no row unless both names resolve to permanent tables: a
+// No key set is found unless both names resolve to permanent tables: a
 // temporary table comes before every schema of the search_path.
 //
 // Like every statement of this package it names the schema of the functions,
@@ -41,13 +43,14 @@ var ErrNotPrimary = errors.New("reseal/postgres: the database is in recovery")
 // prefers the better match of the argument types to the order of the
 // schemas.
 const loadKeySets = `
-SELECT pg_catalog.pg_is_in_recovery(), s.key_name, s.revision, s.lease_seconds,
+SELECT r.recovery, s.key_name, s.revision, s.lease_seconds,
        v.version, v.key_id, v.status, v.expires_at
-FROM encryption_key_sets AS s
-LEFT JOIN encryption_key_versions AS v ON v.key_name OPERATOR(pg_catalog.=) s.key_name
-WHERE s.key_name OPERATOR(pg_catalog.=) ANY (SELECT pg_catalog.jsonb_array_elements_text($1::pg_catalog.jsonb))
+FROM (SELECT pg_catalog.pg_is_in_recovery() AS recovery) AS r
+LEFT JOIN encryption_key_sets AS s
+   ON s.key_name OPERATOR(pg_catalog.=) ANY (SELECT pg_catalog.jsonb_array_elements_text($1::pg_catalog.jsonb))
   AND (SELECT pg_catalog.bool_and(c.relpersistence OPERATOR(pg_catalog.=) 'p') FROM pg_catalog.pg_class AS c
        WHERE c.oid OPERATOR(pg_catalog.=) ANY (ARRAY['encryption_key_sets'::pg_catalog.regclass, 'encryption_key_versions'::pg_catalog.regclass]::pg_catalog.oid[]))
+LEFT JOIN encryption_key_versions AS v ON v.key_name OPERATOR(pg_catalog.=) s.key_name
 ORDER BY s.key_name, v.version`
 
 // KeyStore reads the state of key sets from PostgreSQL. It implements
@@ -138,11 +141,14 @@ func readKeySets(rows *sql.Rows) (states []managed.KeySetState, bad map[string]b
 		if r.recovery {
 			return nil, nil, ErrNotPrimary
 		}
+		if !r.keyName.Valid {
+			continue // none of the named key sets was found
+		}
 		st, ok := r.state()
 		if !ok {
-			bad[r.keyName] = true
+			bad[r.keyName.String] = true
 		}
-		if n := len(states); n == 0 || states[n-1].KeyName != r.keyName {
+		if n := len(states); n == 0 || states[n-1].KeyName != r.keyName.String {
 			states = append(states, st)
 		}
 		if !r.version.Valid {
@@ -150,7 +156,7 @@ func readKeySets(rows *sql.Rows) (states []managed.KeySetState, bad map[string]b
 		}
 		meta, ok := r.metadata()
 		if !ok {
-			bad[r.keyName] = true
+			bad[r.keyName.String] = true
 			continue
 		}
 		set := &states[len(states)-1]
@@ -165,8 +171,8 @@ func readKeySets(rows *sql.Rows) (states []managed.KeySetState, bad map[string]b
 // keySetRow is one row of loadKeySets.
 type keySetRow struct {
 	recovery  bool
-	keyName   string
-	revision  int64
+	keyName   sql.NullString
+	revision  sql.NullInt64
 	lease     sql.NullInt64
 	version   sql.NullInt64
 	keyID     sql.NullString
@@ -185,11 +191,11 @@ var keyStatuses = map[string]reseal.KeyStatus{
 const maxLeaseSeconds = math.MaxInt64 / int64(time.Second)
 
 func (r *keySetRow) state() (managed.KeySetState, bool) {
-	st := managed.KeySetState{KeyName: r.keyName}
-	if r.revision < 1 {
+	st := managed.KeySetState{KeyName: r.keyName.String}
+	if r.revision.Int64 < 1 { // also when it is NULL
 		return st, false
 	}
-	st.Revision = uint64(r.revision)
+	st.Revision = uint64(r.revision.Int64)
 	if r.lease.Valid {
 		if r.lease.Int64 < 1 || r.lease.Int64 > maxLeaseSeconds {
 			return st, false
@@ -206,7 +212,7 @@ func (r *keySetRow) metadata() (reseal.KeyMetadata, bool) {
 		return reseal.KeyMetadata{}, false
 	}
 	meta := reseal.KeyMetadata{
-		KeyName: r.keyName,
+		KeyName: r.keyName.String,
 		KeyID:   r.keyID.String,
 		Version: uint32(r.version.Int64),
 		Status:  status,
