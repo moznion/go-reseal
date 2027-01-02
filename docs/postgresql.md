@@ -14,18 +14,33 @@ any PostgreSQL driver.
 Both are independent: use either one alone. Neither holds a real key in
 plaintext.
 
+Both stores require the option `postgres.InSchema`, which names the schema of
+their tables, and refuse to be created without it. Their statements then do
+not depend on the `search_path`: no temporary table, and no table or view of
+another schema, stands in for a table. Let only the administrator own that
+schema and create objects in it.
+
 The statements of the stores and the triggers use the functions and
-operators of `pg_catalog` only, whatever the `search_path` is: one that
-another role created in a schema of the `search_path` does not run with the
-privileges of the store or the administrator. For the triggers this depends
-on the database, not on the version of the Go module: each trigger function
-must have the setting `search_path = pg_catalog, pg_temp`, as the DDL of
-this version creates it.
+operators of `pg_catalog` only, whatever the `search_path` is. A function, an
+operator or a view that another role created in another schema therefore does
+not run with the privileges of the store, nor in a trigger with those of the
+administrator. For the triggers this depends on the database, not on the
+version of the Go module: each trigger function must have the setting
+`search_path = pg_catalog, pg_temp`, as the DDL of this version creates it.
+
+To create the tables, run the DDL with their schema as the only one of the
+`search_path`: it names no schema itself.
+
+Other SQL of the administrator is not protected that way. Run it with
+`SET search_path = pg_catalog, pg_temp` and put the schema before the name of
+each table, as the examples below do. Otherwise a table, a view, a function or
+an operator that another role created in a schema of the `search_path` can be
+used, and its code runs with the privileges of the administrator.
 
 ## Key sets
 
 ```go
-store, err := postgres.NewKeyStore(db) // connected to the primary
+store, err := postgres.NewKeyStore(db, postgres.InSchema("reseal")) // connected to the primary
 ```
 
 Create the tables from `postgres.KeySetSchema` once. The administrator
@@ -61,20 +76,13 @@ one statement per `Load`.
   `decrypt_only` and then that of the new one to `current`, in one
   transaction. To change a key set only if
   nobody else changed it, begin that transaction with
-  `UPDATE encryption_key_sets SET revision = revision + 1 WHERE key_name = $1 AND revision = $2`
+  `UPDATE reseal.encryption_key_sets SET revision = revision + 1 WHERE key_name = $1 AND revision = $2`
   and go on only when it updated a row.
 - An answer from a database in recovery, such as a standby, is refused. A
   logical replica, and a server that was promoted while the primary still
   runs, answer like a primary: keep both out of the store's connection
   settings.
-- Name the schema of the tables with the option `postgres.InSchema`
-  (`postgres.NewKeyStore(db, postgres.InSchema("reseal"))`, likewise for
-  the store of wrapped keys): the statements then do not depend on the
-  `search_path`, and no temporary table stands in for a table. Without the
-  option, pin one schema as the `search_path` in the connection settings so
-  that it also holds after a reconnect.
-- The store returns no key set when a table name resolves to a temporary
-  or an unlogged table. Revoke `TEMPORARY` on the database from its role.
+- The store returns no key set when a table is an unlogged one.
 - Give the store's role `SELECT` on the two tables and nothing else, and
   write access to the administrator's role only.
 - After a restore of the database to an older state, give every key set a
@@ -93,7 +101,7 @@ user's choice. `contrib/postgres` provides one ready place, a
 `WrappedKeyStore` on the table of `WrappedKeySchema`:
 
 ```go
-store, err := postgres.NewWrappedKeyStore(db)
+store, err := postgres.NewWrappedKeyStore(db, postgres.InSchema("reseal"))
 
 err = store.Add(ctx, "pii-key-001", wrapped)             // the administrator, once per real key
 err = store.Replace(ctx, "pii-key-001", wrapped, again)  // after wrapping the same key again
@@ -114,8 +122,8 @@ wrapped, err = store.Load(ctx, "pii-key-001")            // every process: the n
 - Give the role of the processes `SELECT` on the table and nothing else, and
   the administrator's role `SELECT` and `INSERT`: `Add`, `Replace` and the
   trigger read the table as well.
-- The store fails with `postgres.ErrNotPermanent` when the table name resolves
-  to a temporary or an unlogged table.
+- The store fails with `postgres.ErrNotPermanent` when the table is an
+  unlogged one.
 - The store does not interpret the bytes and needs no key management
   service. A wrapped key is useless without the service that unwraps it,
   so it may live in the same database as the data and be read from a

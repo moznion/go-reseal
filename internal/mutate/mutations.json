@@ -628,7 +628,14 @@
     "module": "contrib/postgres/integration",
     "file": "contrib/postgres/keystore.go",
     "old": "load: o.in(loadKeySets)",
-    "new": "load: options{}.in(loadKeySets + o.in(\"\"))"
+    "new": "load: loadKeySets + o.in(\"\")"
+  },
+  {
+    "name": "postgres wrapped keys: Load ignores InSchema",
+    "module": "contrib/postgres/integration",
+    "file": "contrib/postgres/wrappedkeys.go",
+    "old": "load: o.in(loadWrappedKey)",
+    "new": "load: loadWrappedKey"
   },
   {
     "name": "postgres key sets: a revision can go back",
@@ -671,6 +678,13 @@
     "file": "contrib/postgres/keyset_schema.sql",
     "old": "CREATE UNIQUE INDEX encryption_key_versions_current",
     "new": "CREATE INDEX encryption_key_versions_current"
+  },
+  {
+    "name": "postgres: a store without a schema leaves its tables to the search_path",
+    "module": "contrib/postgres",
+    "file": "contrib/postgres/schema.go",
+    "old": "\tif o.err == nil && o.schema == \"\" {",
+    "new": "\tif false {"
   },
   {
     "name": "postgres wrapped keys: a temporary table is read",

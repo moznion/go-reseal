@@ -21,7 +21,7 @@ func openWrappedKeys(t *testing.T) (*sql.DB, *postgres.WrappedKeyStore) {
 	if _, err := db.Exec(postgres.WrappedKeySchema); err != nil {
 		t.Fatal(err)
 	}
-	s, err := postgres.NewWrappedKeyStore(db)
+	s, err := postgres.NewWrappedKeyStore(db, inSchema())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -252,7 +252,7 @@ func TestWrappedKeyWritesAreCommitted(t *testing.T) {
 		t.Fatal(err)
 	}
 	writerDB := sql.OpenDB(pinned{conn})
-	writer, err := postgres.NewWrappedKeyStore(writerDB)
+	writer, err := postgres.NewWrappedKeyStore(writerDB, inSchema())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -294,8 +294,7 @@ type unclosed struct{ driver.Conn }
 
 func (unclosed) Close() error { return nil }
 
-// A temporary table of the same name comes before every schema of the
-// search_path and ends with its session; a crash empties an unlogged table.
+// A temporary table ends with its session; a crash empties an unlogged table.
 // The store neither reads a wrapped key from such a table nor stores the
 // only copy of a real key there.
 func TestWrappedKeysNeedAPermanentTable(t *testing.T) {
@@ -305,7 +304,7 @@ func TestWrappedKeysNeedAPermanentTable(t *testing.T) {
 	if err := s.Add(ctx, "k1", []byte{1}); err != nil {
 		t.Fatal(err)
 	}
-	refused := func(why string) {
+	refused := func(why string, s *postgres.WrappedKeyStore) {
 		t.Helper()
 		if got, err := s.Load(ctx, "k1"); !errors.Is(err, postgres.ErrNotPermanent) || got != nil {
 			t.Fatalf("%s: Load returned %x, %v", why, got, err)
@@ -323,7 +322,12 @@ func TestWrappedKeysNeedAPermanentTable(t *testing.T) {
 	if _, err := db.Exec("INSERT INTO encryption_wrapped_keys (key_id, wrapping, wrapped_key) VALUES ('k1', 1, '\\x09')"); err != nil {
 		t.Fatal(err)
 	}
-	refused("a temporary table")
+	temporary, err := postgres.NewWrappedKeyStore(db, postgres.InSchema("pg_temp"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused("a temporary table", temporary)
+	wrappedKeyIs(t, s, "k1", []byte{1}) // it does not stand in for the table of the schema
 	var rows int
 	if err := db.QueryRow("SELECT count(*) FROM pg_temp.encryption_wrapped_keys").Scan(&rows); err != nil || rows != 1 {
 		t.Fatalf("%d rows in the temporary table, %v: a wrapped key was stored there", rows, err)
@@ -337,5 +341,5 @@ func TestWrappedKeysNeedAPermanentTable(t *testing.T) {
 	if _, err := db.Exec("ALTER TABLE encryption_wrapped_keys SET UNLOGGED"); err != nil {
 		t.Fatal(err)
 	}
-	refused("an unlogged table")
+	refused("an unlogged table", s)
 }

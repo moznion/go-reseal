@@ -25,11 +25,10 @@ var (
 	// ErrWrappedKeyExists reports that a wrapped key is stored for the
 	// real key ID already. Add never replaces it.
 	ErrWrappedKeyExists = errors.New("reseal/postgres: the real key ID has a wrapped key")
-	// ErrNotPermanent reports that the connection resolves the table to a
-	// temporary or an unlogged one. A temporary table comes before every
-	// schema of the search_path and ends with its session, and a crash
-	// empties an unlogged table: a wrapped key stored there, the only copy
-	// of its real key, would be lost.
+	// ErrNotPermanent reports that the table is a temporary or an unlogged
+	// one. A temporary table ends with its session, and a crash empties an
+	// unlogged table: a wrapped key stored there, the only copy of its real
+	// key, would be lost.
 	ErrNotPermanent = errors.New("reseal/postgres: the table is not a permanent table")
 	// ErrWrappedKeyChanged reports that the newest wrapped key is not the
 	// one Replace was told to replace, or that none is stored.
@@ -60,7 +59,8 @@ type WrappedKeyStore struct {
 	load, add, replace, permanent string
 }
 
-// The statements name the schema of every operator, as loadKeySets does.
+// The statements name the schema of every operator, as loadKeySets does, and
+// options.in puts the schema before the name of the table.
 const (
 	loadWrappedKey    = "SELECT " + permanentWrappedKeys + ", (SELECT wrapped_key FROM encryption_wrapped_keys WHERE key_id OPERATOR(pg_catalog.=) $1 ORDER BY wrapping DESC LIMIT 1)"
 	addWrappedKey     = "INSERT INTO encryption_wrapped_keys (key_id, wrapping, wrapped_key) SELECT $1, 1, $2 WHERE NOT EXISTS (SELECT 1 FROM encryption_wrapped_keys WHERE key_id OPERATOR(pg_catalog.=) $1) ON CONFLICT DO NOTHING"
@@ -68,8 +68,9 @@ const (
 )
 
 // NewWrappedKeyStore returns a store that uses the table of
-// [WrappedKeySchema] through db, in the schema of [InSchema] when that
-// option is given.
+// [WrappedKeySchema] through db. The option [InSchema] is required and names
+// the schema of the table; without it NewWrappedKeyStore fails with
+// [ErrInvalidArgument].
 func NewWrappedKeyStore(db *sql.DB, opts ...Option) (*WrappedKeyStore, error) {
 	if db == nil {
 		return nil, fmt.Errorf("%w: nil database", ErrInvalidArgument)
@@ -147,8 +148,8 @@ func (s *WrappedKeyStore) Replace(ctx context.Context, keyID string, old, replac
 	return s.insert(ctx, "replace a wrapped key", ErrWrappedKeyChanged, s.replace, keyID, old, replacement)
 }
 
-// permanentWrappedKeys is an expression that tells whether the name of the
-// table resolves to a permanent table on the connection that evaluates it.
+// permanentWrappedKeys is an expression that tells whether the table
+// is a permanent one.
 const permanentWrappedKeys = "(SELECT c.relpersistence OPERATOR(pg_catalog.=) 'p' FROM pg_catalog.pg_class AS c WHERE c.oid OPERATOR(pg_catalog.=) 'encryption_wrapped_keys'::pg_catalog.regclass::pg_catalog.oid)"
 
 // insert runs one INSERT in a transaction of its own and reports success
@@ -164,8 +165,6 @@ func (s *WrappedKeyStore) insert(ctx context.Context, what string, none error, q
 	}
 	// After a commit this does nothing.
 	defer func() { _ = tx.Rollback() }()
-	// The transaction keeps the connection, so the INSERT resolves the
-	// name to the table this statement examined.
 	var permanent sql.NullBool
 	if err := tx.QueryRowContext(ctx, s.permanent).Scan(&permanent); err != nil {
 		return fmt.Errorf("reseal/postgres: %s: %w", what, err)

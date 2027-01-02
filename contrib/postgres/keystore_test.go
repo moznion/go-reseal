@@ -22,7 +22,7 @@ import (
 
 func newKeyStore(t *testing.T, db *sql.DB) *postgres.KeyStore {
 	t.Helper()
-	s, err := postgres.NewKeyStore(db)
+	s, err := postgres.NewKeyStore(db, postgres.InSchema("reseal"))
 	if err != nil {
 		t.Fatal(err)
 	}

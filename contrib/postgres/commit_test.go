@@ -32,8 +32,19 @@ func (c statementConn) QueryContext(_ context.Context, query string, _ []driver.
 
 // InSchema puts the schema, as a quoted identifier, before every name of a
 // table: in the statement and in the names whose kind of table is checked.
-// Names the statements cannot hold are refused.
+// Names the statements cannot hold are refused, and so is a store without
+// the option: the search_path would choose its tables.
 func TestInSchema(t *testing.T) {
+	for name, opts := range map[string][]postgres.Option{"no option": nil, "nil option": {nil}} {
+		db := sql.OpenDB(&statements{})
+		if s, err := postgres.NewKeyStore(db, opts...); !errors.Is(err, postgres.ErrInvalidArgument) || s != nil {
+			t.Errorf("KeyStore, %s: %v", name, err)
+		}
+		if s, err := postgres.NewWrappedKeyStore(db, opts...); !errors.Is(err, postgres.ErrInvalidArgument) || s != nil {
+			t.Errorf("WrappedKeyStore, %s: %v", name, err)
+		}
+		_ = db.Close()
+	}
 	for name, schema := range map[string]string{"empty": "", "NUL": "a\x00b", "quote": "a'b", "backslash": "a\\b", "invalid UTF-8": "\xff"} {
 		db := sql.OpenDB(&statements{})
 		if _, err := postgres.NewKeyStore(db, postgres.InSchema(schema)); !errors.Is(err, postgres.ErrInvalidArgument) {
@@ -44,29 +55,20 @@ func TestInSchema(t *testing.T) {
 		}
 		_ = db.Close()
 	}
-	statement := func(opts ...postgres.Option) string {
-		t.Helper()
-		d := &statements{}
-		db := sql.OpenDB(d)
-		defer func() { _ = db.Close() }()
-		s, err := postgres.NewKeyStore(db, opts...)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := s.Load(context.Background(), []string{"pii"}); !errors.Is(err, errNoAnswer) || len(d.seen) != 1 {
-			t.Fatalf("%v, %d statements", err, len(d.seen))
-		}
-		return d.seen[0]
+	d := &statements{}
+	db := sql.OpenDB(d)
+	defer func() { _ = db.Close() }()
+	s, err := postgres.NewKeyStore(db, nil, postgres.InSchema(`Re"seal`))
+	if err != nil {
+		t.Fatal(err)
 	}
-	plain, named := statement(nil), statement(nil, postgres.InSchema(`Re"seal`))
+	if _, err := s.Load(context.Background(), []string{"pii"}); !errors.Is(err, errNoAnswer) || len(d.seen) != 1 {
+		t.Fatalf("%v, %d statements", err, len(d.seen))
+	}
 	for _, table := range []string{"encryption_key_sets", "encryption_key_versions"} {
 		qualified := `"Re""seal".` + table
-		if n := strings.Count(plain, table); n != 2 || strings.Count(named, table) != n || strings.Count(named, qualified) != n || !strings.Contains(named, "'"+qualified+"'::pg_catalog.regclass") {
-			t.Fatalf("%s in the statement:\n%s", table, named)
+		if n := strings.Count(d.seen[0], table); n != 2 || strings.Count(d.seen[0], qualified) != n || !strings.Contains(d.seen[0], "'"+qualified+"'::pg_catalog.regclass") {
+			t.Fatalf("%s in the statement:\n%s", table, d.seen[0])
 		}
-	}
-	// Without the option the statement is the one of the package.
-	if strings.Contains(plain, `".`) {
-		t.Fatalf("statement:\n%s", plain)
 	}
 }

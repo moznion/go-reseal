@@ -15,11 +15,14 @@ type options struct {
 	err    error
 }
 
-// InSchema makes the statements name their tables in the given schema
-// instead of leaving the choice to the search_path of the connection. A
-// name with a schema does not depend on the settings of the role, the
-// database or the session, and a temporary table, which comes before every
-// schema of the search_path, cannot stand in for it.
+// InSchema names the schema of the tables. Both stores require it: their
+// statements name every table in this schema, so that the search_path of the
+// connection does not choose it. Otherwise another role that may create
+// objects in an earlier schema of the path could put a view of the same name
+// there, and the functions the view calls would run with the privileges of
+// the store.
+//
+// Only the administrator may own the schema or create objects in it.
 //
 // The name is used as it is written, also in upper case, as a quoted
 // identifier. It must be non-empty UTF-8 without NUL, single quote or
@@ -43,20 +46,19 @@ func apply(opts []Option) (options, error) {
 			opt(&o)
 		}
 	}
+	if o.err == nil && o.schema == "" {
+		o.err = fmt.Errorf("%w: the option InSchema is missing", ErrInvalidArgument)
+	}
 	return o, o.err
 }
 
 // tables matches the names of the tables in the statements of this package.
 var tables = regexp.MustCompile(`\bencryption_(?:key_sets|key_versions|wrapped_keys)\b`)
 
-// in returns the statement with every table named in the schema of o, or
-// unchanged when o names none. The quoted identifier is valid inside the
-// string literals of the statements as well: a schema name holds no quote
-// and no backslash.
+// in returns the statement with every table named in the schema of o. The
+// quoted identifier is valid inside the string literals of the statements as
+// well: a schema name holds no quote and no backslash.
 func (o options) in(statement string) string {
-	if o.schema == "" {
-		return statement
-	}
 	schema := `"` + strings.ReplaceAll(o.schema, `"`, `""`) + `".`
 	return tables.ReplaceAllStringFunc(statement, func(table string) string { return schema + table })
 }
