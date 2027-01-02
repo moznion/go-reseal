@@ -44,12 +44,15 @@ func TestDriverErrorStopsAtTheEngine(t *testing.T) {
 	connector := &failing{err: cause}
 	db := sql.OpenDB(connector)
 	defer func() { _ = db.Close() }()
-	store := newKeyStore(t, db)
+	store, err := postgres.NewKeyStore(db, postgres.InSchema("reseal"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err := store.Load(context.Background(), []string{"pii"}); !errors.Is(err, cause) {
 		t.Fatalf("the store's own error should keep the cause for the operator: %v", err)
 	}
 	before := connector.calls.Load()
-	_, err := managed.NewEngine(context.Background(), managed.EngineConfig{
+	_, err = managed.NewEngine(context.Background(), managed.EngineConfig{
 		NoMinRevisions: true,
 		Store:          store, Keys: keys{"k": {1}}, KeyNames: []string{"pii"},
 		LeaseDuration: time.Minute, LoadTimeout: 10 * time.Second,
@@ -89,7 +92,7 @@ func TestManagedEngineOnPostgres(t *testing.T) {
 	exec("INSERT INTO encryption_key_sets (key_name) VALUES ('pii')")
 	exec("INSERT INTO encryption_key_versions (key_name, version, key_id, status, expires_at) VALUES ('pii', 1, 'k1', 'current', $1)", expires)
 
-	store, err := postgres.NewKeyStore(db)
+	store, err := postgres.NewKeyStore(db, inSchema())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -199,7 +202,7 @@ func TestPollingOnPostgres(t *testing.T) {
 	if _, err := db.Exec("INSERT INTO encryption_key_versions (key_name, version, key_id, status, expires_at) VALUES ('pii', 1, 'k1', 'current', $1), ('pii', 2, 'k2', 'decrypt_only', $1)", expires); err != nil {
 		t.Fatal(err)
 	}
-	store, err := postgres.NewKeyStore(db)
+	store, err := postgres.NewKeyStore(db, inSchema())
 	if err != nil {
 		t.Fatal(err)
 	}

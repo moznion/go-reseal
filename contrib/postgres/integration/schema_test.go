@@ -71,15 +71,6 @@ func TestTablesAreNamedInTheirSchema(t *testing.T) {
 	}
 	use("another search_path")
 
-	// Without the option the same connection finds no table.
-	plain, err := postgres.NewKeyStore(db)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if states, err := plain.Load(ctx, []string{"pii"}); err == nil {
-		t.Fatalf("without the option: %+v, want the error of a missing table", states)
-	}
-
 	// Temporary tables of the same names, with rows of their own.
 	for _, table := range []string{"encryption_key_sets", "encryption_key_versions", "encryption_wrapped_keys"} {
 		exec(t, db, "CREATE TEMPORARY TABLE "+table+" (LIKE "+quoted+"."+table+" INCLUDING DEFAULTS)")
@@ -196,4 +187,50 @@ func TestObjectsOfTheSearchPathDoNotRun(t *testing.T) {
 			t.Fatalf("%s: Load of a wrapped key: %x, %v", path, got, err)
 		}
 	}
+}
+
+// A view that another role created in an earlier schema of the search_path
+// does not stand in for a table of the stores. The functions it calls would
+// run with the privileges of the store's role.
+func TestViewsOfTheSearchPathAreNotRead(t *testing.T) {
+	ctx := context.Background()
+	db := openKeyDB(t)
+	db.SetMaxOpenConns(1) // the search_path belongs to this connection
+	exec(t, db, postgres.WrappedKeySchema)
+	exec(t, db, addSet, "pii")
+	schema := os.Getenv("RESEAL_TEST_SCHEMA")
+	other := schema + "_views"
+	exec(t, db, "CREATE SCHEMA "+other)
+	t.Cleanup(func() { _, _ = db.Exec("DROP SCHEMA " + other + " CASCADE") })
+	exec(t, db, "CREATE FUNCTION "+other+".run() RETURNS boolean LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'the view was read'; END $$")
+	for _, table := range []string{"encryption_key_sets", "encryption_key_versions", "encryption_wrapped_keys"} {
+		exec(t, db, "CREATE VIEW "+other+"."+table+" AS SELECT * FROM "+schema+"."+table+" WHERE "+other+".run()")
+	}
+	keys, err := postgres.NewKeyStore(db, inSchema())
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrapped, err := postgres.NewWrappedKeyStore(db, inSchema())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := wrapped.Add(ctx, "k0", []byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	exec(t, db, "SET search_path = "+other+", "+schema)
+	for _, table := range []string{"encryption_key_sets", "encryption_wrapped_keys"} {
+		if _, err := db.Exec("SELECT * FROM " + table); err == nil || !strings.Contains(err.Error(), "the view was read") {
+			t.Fatalf("%s: the bare name does not lead to the view: %v", table, err)
+		}
+	}
+	if states, err := keys.Load(ctx, []string{"pii"}); err != nil || len(states) != 1 {
+		t.Fatalf("Load: %+v, %v", states, err)
+	}
+	if err := wrapped.Add(ctx, "k1", []byte{1}); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	if err := wrapped.Replace(ctx, "k1", []byte{1}, []byte{2}); err != nil {
+		t.Fatalf("Replace: %v", err)
+	}
+	wrappedKeyIs(t, wrapped, "k1", []byte{2})
 }

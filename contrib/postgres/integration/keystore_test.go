@@ -32,7 +32,7 @@ func openKeyDB(t *testing.T) *sql.DB {
 
 func newKeyStore(t *testing.T, db *sql.DB) *postgres.KeyStore {
 	t.Helper()
-	s, err := postgres.NewKeyStore(db)
+	s, err := postgres.NewKeyStore(db, inSchema())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -550,27 +550,27 @@ func TestRevisionFollowsTheWrittenSchema(t *testing.T) {
 }
 
 // A temporary table with the name of a key set table does not stand in for
-// it: the KeyStore returns no key set from such a connection.
+// it, and a KeyStore on temporary tables returns no key set.
 func TestTemporaryTableDoesNotShadowTheKeySets(t *testing.T) {
 	db := openKeyDB(t)
-	db.SetMaxOpenConns(1) // the temporary table belongs to this connection
+	db.SetMaxOpenConns(1) // the temporary tables belong to this connection
 	exec(t, db, "INSERT INTO encryption_key_sets (key_name) VALUES ('pii')")
 	s := newKeyStore(t, db)
-	if states := load(t, s, "pii"); len(states) != 1 {
-		t.Fatalf("got %v", states)
-	}
 	for _, table := range []string{"encryption_key_sets", "encryption_key_versions"} {
 		exec(t, db, "CREATE TEMPORARY TABLE "+table+" (LIKE "+table+" INCLUDING DEFAULTS)")
 		if table == "encryption_key_sets" {
-			exec(t, db, "INSERT INTO encryption_key_sets (key_name, revision) VALUES ('pii', 99)")
+			exec(t, db, "INSERT INTO pg_temp.encryption_key_sets (key_name, revision) VALUES ('pii', 99)")
 		}
-		if states := load(t, s, "pii"); len(states) != 0 {
+		if states := load(t, s, "pii"); len(states) != 1 || states[0].Revision != 1 {
 			t.Fatalf("with a temporary %s: got %v", table, states)
 		}
-		exec(t, db, "DROP TABLE pg_temp."+table)
 	}
-	if states := load(t, s, "pii"); len(states) != 1 || states[0].Revision != 1 {
-		t.Fatalf("without them: got %v", states)
+	temporary, err := postgres.NewKeyStore(db, postgres.InSchema("pg_temp"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if states := load(t, temporary, "pii"); len(states) != 0 {
+		t.Fatalf("a store on temporary tables: got %v", states)
 	}
 }
 
