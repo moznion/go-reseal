@@ -364,7 +364,7 @@ The role of the KeyStore receives only the SELECT permission on the two tables; 
 #### Startup, periodic fetching and switching
 
 1. At startup, the authoritative store is queried at once to confirm a valid permission at or above the configured MinRevisions floor for each key set (unless NoMinRevisions is set). The real key is resolved at its first use.
-2. One Engine synchronizes all its key sets together and shares the result between its bound objects. The periodic runs after the first confirmation have a small random offset (jitter): the interval to the next start is spread over 90% to 100% of the configured value. Queries for the same key set do not overlap and have a timeout.
+2. One Engine synchronizes all its key sets together and shares the result between its bound objects. The periodic runs after the first confirmation have a small random offset (jitter): after a successful query, the wait until the next one is 90% to 100% of poll_interval, and shorter when a lease has to be renewed earlier. Queries for the same key set do not overlap and have a timeout.
 3. One query asks for all key sets of the Engine. Only the sets whose permission was obtained are updated. A missing set, a failed fetch, a delayed replica or the result of an old transaction is no reason to extend the lease. An explicit revocation is applied as soon as it is detected.
 4. After the preparation for decryption of §6.3, the management side atomically updates the current generation, the real key ID and the permission state on the condition of the key set name and the expected Revision, and increases the Revision. On a conflict, it fetches the authoritative state again. Each writer detects the change with its next successful query. Ordinary encryption makes no external query for synchronization.
 5. When a fetch fails, it is retried without extending the deadline. The deadline is checked immediately before encryption even if the synchronization loop has stopped.
@@ -409,7 +409,7 @@ After a new state is applied, the old state does not return even if the new real
   | Requests do not pile up while KMS fails | Simultaneous requests for the same real key ID are combined into one. For 1 second after a failure, a failure is returned without calling KMS |
   | Callers that give up do not keep a real key from being obtained or a failure from being noticed | The combined request runs independently of the contexts of its callers, with a time limit of its own (10 seconds by default, at most the cache period or, without a cache, the time a key may be used for). Its result goes to the remaining callers and the cache; a request that returns an error because of the limit is a failure |
   | The plaintext real key does not reach the administrator's machine | GenerateDataKeyWithoutPlaintext is used to generate a real key |
-  | The content of an AWS error does not leave the module | A failure is returned as awskms.ErrUnavailable, and the cause is passed only to Config.OnError |
+  | The KeyProvider does not return the content of an AWS error | A failure is returned as awskms.ErrUnavailable, and the cause is passed only to Config.OnError. GenerateKey and RewrapKey, which an administrator calls, return the error of KMS itself: treat it as sensitive |
 
   KMS keys and real keys are switched separately. Real keys are switched with the switch of generations of §6.3, which involves re-encrypting the values. A switch of the KMS key does not change the real key, so the ciphertexts of the values and the key generation stay the same.
 
