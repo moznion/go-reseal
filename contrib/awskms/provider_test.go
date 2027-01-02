@@ -378,6 +378,22 @@ func TestFailures(t *testing.T) {
 	unavailable(t, "no OnError", key, err)
 }
 
+// A wrapped key of the largest size that KMS accepts is sent to it. A larger
+// one is not, as every request would hold another copy of it.
+func TestLargeWrappedKeyIsNotSent(t *testing.T) {
+	x := newFixture(t, nil)
+	x.kms.plaintext = make([]byte, 32)
+	x.store["k1"], x.store["k2"] = make([]byte, 6144), make([]byte, 6145)
+	if _, err := x.p.Resolve(context.Background(), "k1"); err != nil || x.kms.calls() != 1 {
+		t.Fatalf("6144 bytes: %v, %d requests", err, x.kms.calls())
+	}
+	key, err := x.p.Resolve(context.Background(), "k2")
+	unavailable(t, "6145 bytes", key, err)
+	if x.kms.calls() != 1 {
+		t.Fatalf("6145 bytes: %d requests", x.kms.calls()-1)
+	}
+}
+
 type nilOutput struct{}
 
 func (nilOutput) Decrypt(context.Context, *kms.DecryptInput, ...func(*kms.Options)) (*kms.DecryptOutput, error) {

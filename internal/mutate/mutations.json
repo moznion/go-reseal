@@ -722,6 +722,13 @@
     "new": "CHECK (octet_length(wrapped_key) >= 1)"
   },
   {
+    "name": "postgres wrapped keys: Add and Replace accept one of any size",
+    "module": "contrib/postgres",
+    "file": "contrib/postgres/wrappedkeys.go",
+    "old": "len(wrapped) == 0 || len(wrapped) > maxWrappedKeyBytes {",
+    "new": "len(wrapped) == 0 {"
+  },
+  {
     "name": "awskms: a wrapped key of any size is sent to KMS",
     "module": "contrib/awskms",
     "file": "contrib/awskms/provider.go",
