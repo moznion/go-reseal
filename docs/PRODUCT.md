@@ -13,9 +13,10 @@ without any visible error. `reseal` takes these parts over for single values.
 
 ## Overview
 
-The library converts one value at a time. It decides whether a key may be
-used; people and systems outside it decide everything that needs knowledge of
-the stores and the organization.
+The library converts one value at a time. Its Engines decide whether a key may
+be used; people and systems outside decide everything that needs knowledge of
+the stores and the organization. The WebAssembly module checks no permission
+and no deadline: [its host does](wasm.md).
 
 ```mermaid
 flowchart LR

@@ -98,8 +98,10 @@ values of the context that started it, also after that call returned.
 
 **13. Errors classify, and contain no secrets.** A caller distinguishes errors
 by their class. Errors of a `KeyProvider`, a store or KMS can contain secrets,
-so encrypting, decrypting and refreshing do not pass their text on; a hook
-such as `OnError` receives them where the operator needs the cause. Functions
+so encrypting, decrypting and refreshing do not pass their text on. The
+`OnError` hook of `contrib/awskms` receives the cause of a failed request.
+`managed` has no such hook: a store that needs its failures known reports them
+itself. Functions
 that a caller uses directly on a store of `contrib/postgres` or on KMS, such
 as `awskms.GenerateKey`, do return the cause, and the caller treats it as
 confidential.

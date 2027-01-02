@@ -41,7 +41,7 @@ reachable.
 | Binding of a value to its purpose, key set, record and generation | A value opens only where it was written for |
 | Real keys | Never in plaintext in stored values, in the tables of `contrib/postgres` or in the errors of encrypting, decrypting and refreshing. The causes that `OnError` and [direct calls](DESIGN.md#behavior-towards-the-caller) to a store or KMS report come from elsewhere and are confidential |
 | Permissions of a key | The last check before every seal finds the permission valid and the deadline not reached. [How long a withdrawn permission lasts](#how-long-a-withdrawn-permission-lasts) depends on the configuration |
-| Readability of old values | No ordinary operation replaces a key or reuses a generation |
+| Readability of old values | No operation of the library replaces a key or reuses a generation. Whether the ledger does is [an assumption](#assumptions) |
 
 ## Assumptions
 
@@ -51,6 +51,11 @@ The protection ends where one of these does not hold:
   keys and plaintexts in memory.
 - **Whoever writes the ledger controls the keys.** They decide which
   generations exist and what each may be used for.
+- **Whoever writes the ledger never reuses a generation or gives it another
+  key.** Otherwise old values become unreadable. `NewStatic` sees one ledger
+  and not those of earlier deployments, a `managed.Engine` notices a
+  contradiction with the states it read while it runs, and the triggers of
+  `contrib/postgres` refuse such a change in its tables.
 - **The metadata store answers with its current state**, not from a cache or a
   lagging replica. An Engine cannot tell an outdated answer that repeats the
   Revision it already has from a current one.
@@ -110,7 +115,7 @@ hides the cause, and a `KeyProvider` that caches limits the requests.
 |---|---|
 | reads the memory, a core dump or the swap space of the process | Obtains real keys and plaintexts. Not protected |
 | measures the time of encryption on the same machine | Learns nothing from AES where Go uses the AES instructions of the processor, which run in constant time. Where it does not, because the processor has none or the build or the runtime settings turn them off, and in the WebAssembly module, the time can depend on the key |
-| learned a real key | Reads every value of each generation that names the key, in every key set, backups included, and can forge values. A new generation keeps new values secret, but forged values of the old one are accepted in their place until the old one is `KeyDisabled` in every key set that names the key |
+| learned a real key | Reads every value of each generation that names the key, in every key set, backups included, and can forge values. A new generation keeps new values secret, but forged values of the old one are accepted in their place until the old one is `KeyDisabled` in every key set that names the key. `Reencrypt` accepts a forged value too and seals it under the new generation, where disabling the old one no longer stops it: only a comparison with a trusted source finds it |
 | changes a release on its way to the user | The `go` command checks the module against the checksum database. Release files carry attestations; see [Releases](../SECURITY.md#releases) |
 
 ## How long a withdrawn permission lasts
