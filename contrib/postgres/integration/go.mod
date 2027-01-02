@@ -8,8 +8,8 @@ go 1.25.0
 
 require (
 	github.com/jackc/pgx/v5 v5.14.1
-	github.com/moznion/go-reseal v0.0.1
-	github.com/moznion/go-reseal/contrib/postgres v0.0.1
+	github.com/moznion/go-reseal v0.0.2
+	github.com/moznion/go-reseal/contrib/postgres v0.0.2
 )
 
 require (
