@@ -1,9 +1,12 @@
-# tagpr proposes and tags the releases of the root module. The modules under
-# contrib are tagged by hand; see "Releases" in SECURITY.md.
+# tagpr proposes the releases of this repository and tags the root module. The
+# modules under contrib are released with it, at the same version; see
+# "Releases" in SECURITY.md.
 [tagpr]
 	releaseBranch = main
-	# The version of a Go module is its tag; no file holds it.
-	versionFile = -
+	# The version of a Go module is its tag. This file holds the version that
+	# tagpr tags; pin-modules.sh writes it together with the go.mod files.
+	versionFile = .github/release-version
+	postVersionCommand = .github/scripts/pin-modules.sh $TAGPR_NEXT_VERSION
 	vPrefix = true
-	# The Release workflow creates the GitHub release with its assets.
+	# The Release workflow creates the GitHub releases with their assets.
 	release = false

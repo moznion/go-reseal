@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # Rehearses a release of every module without publishing anything: it
 # checks that each module of the commit that is checked out builds when it
-# is required the way a user requires it, at a version from a module proxy
-# and without a replace directive.
+# is required the way a user requires it, at a version from a module proxy.
 #
 #   release-rehearsal.sh [parent directory]
 #
@@ -16,8 +15,10 @@
 #   2. checks each module with release-check.sh, as the release does,
 #   3. puts each module into a module proxy on disk, as the zip file the
 #      public proxy would serve,
-#   4. builds and vets each module, with its tests, from that zip alone,
-#      with the other modules taken from the proxy.
+#   4. requires each module from a new module, and builds and vets its
+#      packages, with their tests. The go command ignores the replace
+#      directives of a required module, so the other modules come from the
+#      proxy too.
 #
 # It works in a directory of its own that it creates below the parent
 # directory, or below the directory for temporary files without one, and
@@ -79,7 +80,7 @@ for dir in $dirs; do
   echo "{\"Version\":\"$version\",\"Time\":\"2000-01-01T00:00:00Z\"}" > "$out/$version.info"
 done
 
-# 4. Each module from its zip alone. The modules of the repository come
+# 4. Each module as a requirement of a new one. The modules of the repository come
 # from the proxy on disk, everything else from the module cache of the user
 # or from the public proxy.
 cache=$(go env GOMODCACHE)/cache/download
@@ -89,10 +90,17 @@ status=0
 for dir in $dirs; do
   path=$root
   [ "$dir" = . ] || path=$root/$dir
-  if (cd "$stage/$path@$version" && go build ./... && go vet ./... && go test -count=1 -run '^$' ./... > /dev/null); then
+  user=$work/user/$dir
+  mkdir -p "$user"
+  : > "$work/get.log"
+  if (cd "$user" && go mod init example.com/user 2> /dev/null && go get -t "$path/...@$version" 2> "$work/get.log" &&
+    test "$(go list -m -f '{{.Version}}{{if .Replace}} replaced{{end}}' "$path")" = "$version" &&
+    test "$(go list -m -f '{{.Version}}{{if .Replace}} replaced{{end}}' "$root")" = "$version" &&
+    go build "$path/..." && go vet "$path/..." && go test -count=1 -run '^$' "$path/..." > /dev/null); then
     echo "ok    $path"
   else
     echo "FAIL  $path"
+    cat "$work/get.log" >&2
     status=1
   fi
 done
