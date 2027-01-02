@@ -104,6 +104,7 @@ func decoys(t *testing.T, db *sql.DB, schema, tables string) {
 		{"format", "text, name", "text"},
 		{"format", "text, name, name", "text"},
 		{"pg_is_in_recovery", "", "boolean"},
+		{"octet_length", "bytea", "integer"},
 		{"jsonb_array_elements_text", "jsonb", "SETOF text"},
 	} {
 		exec(t, db, "CREATE FUNCTION "+schema+"."+f.name+"("+f.args+") RETURNS "+f.returns+body(f.name+"("+f.args+")"))
@@ -125,6 +126,7 @@ func decoys(t *testing.T, db *sql.DB, schema, tables string) {
 		{"<>", "text", "text", "boolean"},
 		{"<>", "bigint", "bigint", "boolean"},
 		{"<", "bigint", "bigint", "boolean"},
+		{"<=", "integer", "integer", "boolean"},
 		{">", "bigint", "bigint", "boolean"},
 		{"+", "bigint", "integer", "bigint"},
 	} {

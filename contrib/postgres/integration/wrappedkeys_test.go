@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -119,6 +120,7 @@ func TestWrappedKeySchemaRefuses(t *testing.T) {
 		"emptied wrapped key":            "UPDATE encryption_wrapped_keys SET wrapped_key = ''::bytea WHERE key_id = 'k1'",
 		"empty real key ID":              "INSERT INTO encryption_wrapped_keys (key_id, wrapping, wrapped_key) VALUES ('', 1, '\\x01'::bytea)",
 		"empty wrapped key":              "INSERT INTO encryption_wrapped_keys (key_id, wrapping, wrapped_key) VALUES ('k9', 1, ''::bytea)",
+		"too large wrapped key":          "INSERT INTO encryption_wrapped_keys (key_id, wrapping, wrapped_key) VALUES ('k9', 1, decode(repeat('00', 65537), 'hex'))",
 		"no wrapped key":                 "INSERT INTO encryption_wrapped_keys (key_id, wrapping, wrapped_key) VALUES ('k9', 1, NULL)",
 		"the same wrapping again":        "INSERT INTO encryption_wrapped_keys (key_id, wrapping, wrapped_key) VALUES ('k1', 1, '\\x01'::bytea)",
 		"a wrapping left out":            "INSERT INTO encryption_wrapped_keys (key_id, wrapping, wrapped_key) VALUES ('k1', 3, '\\x01'::bytea)",
@@ -342,4 +344,39 @@ func TestWrappedKeysNeedAPermanentTable(t *testing.T) {
 		t.Fatal(err)
 	}
 	refused("an unlogged table", s)
+}
+
+// A wrapped key of the largest size is stored and loaded. A larger one, which
+// a table without the limit can hold, is refused and not fetched: whoever can
+// add a row must not exhaust the memory of the processes that load it.
+func TestTooLargeWrappedKeyIsNotFetched(t *testing.T) {
+	ctx := context.Background()
+	db, s := openWrappedKeys(t)
+	largest := bytes.Repeat([]byte{7}, 65536)
+	if err := s.Add(ctx, "k1", largest); err != nil {
+		t.Fatal(err)
+	}
+	wrappedKeyIs(t, s, "k1", largest)
+
+	exec(t, db, "ALTER TABLE encryption_wrapped_keys DROP CONSTRAINT encryption_wrapped_keys_wrapped_key_check")
+	const add = "INSERT INTO encryption_wrapped_keys (key_id, wrapping, wrapped_key) VALUES ('k1', $1, decode(repeat('00', $2), 'hex'))"
+	exec(t, db, add, 2, 65537)
+	if got, err := s.Load(ctx, "k1"); !errors.Is(err, postgres.ErrWrappedKeyTooLarge) || got != nil {
+		t.Fatalf("65537 bytes: %d bytes, %v", len(got), err)
+	}
+	const size = 64 << 20
+	exec(t, db, add, 3, size)
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	got, err := s.Load(ctx, "k1")
+	runtime.ReadMemStats(&after)
+	if !errors.Is(err, postgres.ErrWrappedKeyTooLarge) || got != nil {
+		t.Fatalf("%d bytes: %d bytes, %v", size, len(got), err)
+	}
+	if n := after.TotalAlloc - before.TotalAlloc; n > size/8 {
+		t.Fatalf("Load allocated %d bytes for a wrapped key it refuses", n)
+	}
+	// The administrator adds the earlier one again.
+	exec(t, db, "INSERT INTO encryption_wrapped_keys (key_id, wrapping, wrapped_key) SELECT key_id, 4, wrapped_key FROM encryption_wrapped_keys WHERE key_id = 'k1' AND wrapping = 1")
+	wrappedKeyIs(t, s, "k1", largest)
 }

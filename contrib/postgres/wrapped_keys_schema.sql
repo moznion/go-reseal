@@ -24,7 +24,7 @@ CREATE TABLE encryption_wrapped_keys (
     -- The real key. Use the key_id of encryption_key_versions.
     key_id text NOT NULL CHECK (key_id <> ''),
     wrapping bigint NOT NULL CHECK (wrapping >= 1),
-    wrapped_key bytea NOT NULL CHECK (octet_length(wrapped_key) > 0),
+    wrapped_key bytea NOT NULL CHECK (octet_length(wrapped_key) BETWEEN 1 AND 65536),
     PRIMARY KEY (key_id, wrapping)
 );
 

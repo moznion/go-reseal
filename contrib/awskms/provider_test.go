@@ -358,6 +358,7 @@ func TestFailures(t *testing.T) {
 	}{
 		"unknown real key":   {func(x *fixture) { delete(x.store, "k1") }, "read the wrapped key: no such row"},
 		"empty wrapped key":  {func(x *fixture) { x.store["k1"] = nil }, "read the wrapped key: it is empty"},
+		"large wrapped key":  {func(x *fixture) { x.store["k1"] = make([]byte, 6145) }, "read the wrapped key: it has 6145 bytes, KMS accepts 6144"},
 		"KMS fails":          {func(x *fixture) { x.kms.fail = errors.New("AccessDeniedException: " + detail) }, "decrypt: AccessDeniedException"},
 		"short key":          {func(x *fixture) { x.kms.plaintext = make([]byte, 31) }, "decrypt: the result has 31 bytes"},
 		"long key":           {func(x *fixture) { x.kms.plaintext = make([]byte, 33) }, "decrypt: the result has 33 bytes"},

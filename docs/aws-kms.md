@@ -66,6 +66,10 @@ Wrapped keys can be kept anywhere the processes can read them;
   after the call, as those of some web frameworks are. `Wrapped` and the client must return when
   their context ends: until they do, no other request for the key begins,
   and callers wait until their own contexts end.
+- A result of `Wrapped` above 6144 bytes, the limit of KMS, fails the request
+  without a call of KMS. The Provider cannot bound what `Wrapped` itself reads
+  into memory: a function of your own has to check the size in the store.
+  `WrappedKeyStore` does.
 - A wrapped key is bound to its real key ID and to the KMS key: KMS refuses
   one that is presented for another real key ID. The binding is the
   encryption context `reseal:key_id`, which appears in CloudTrail; pairs of

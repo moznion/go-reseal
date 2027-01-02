@@ -34,7 +34,7 @@ func TestWrappedKeyStoreArguments(t *testing.T) {
 			t.Errorf("Replace, %s: %v", name, err)
 		}
 	}
-	for name, wrapped := range map[string][]byte{"nil": nil, "empty": {}} {
+	for name, wrapped := range map[string][]byte{"nil": nil, "empty": {}, "too large": make([]byte, 65537)} {
 		if err := s.Add(ctx, "k1", wrapped); !errors.Is(err, postgres.ErrInvalidArgument) {
 			t.Errorf("Add, %s: %v", name, err)
 		}

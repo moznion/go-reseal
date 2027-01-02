@@ -124,6 +124,11 @@ wrapped, err = store.Load(ctx, "pii-key-001")            // every process: the n
   trigger read the table as well.
 - The store fails with `postgres.ErrNotPermanent` when the table is an
   unlogged one.
+- A wrapped key has at most 65536 bytes. `Add`, `Replace` and the table refuse
+  a larger one. `Load` checks the size in the database and fails with
+  `postgres.ErrWrappedKeyTooLarge` instead of fetching it, also from a table
+  that lacks the limit, so a row cannot exhaust the memory of the processes.
+  To recover, insert the earlier wrapped key again as the next `wrapping`.
 - The store does not interpret the bytes and needs no key management
   service. A wrapped key is useless without the service that unwraps it,
   so it may live in the same database as the data and be read from a

@@ -708,6 +708,27 @@
     "new": "ORDER BY wrapping LIMIT 1"
   },
   {
+    "name": "postgres wrapped keys: one of any size is fetched",
+    "module": "contrib/postgres/integration",
+    "file": "contrib/postgres/wrappedkeys.go",
+    "old": "CASE WHEN n.fits THEN n.wrapped_key END",
+    "new": "n.wrapped_key"
+  },
+  {
+    "name": "postgres wrapped keys: one of any size can be added with SQL",
+    "module": "contrib/postgres/integration",
+    "file": "contrib/postgres/wrapped_keys_schema.sql",
+    "old": "CHECK (octet_length(wrapped_key) BETWEEN 1 AND 65536)",
+    "new": "CHECK (octet_length(wrapped_key) >= 1)"
+  },
+  {
+    "name": "awskms: a wrapped key of any size is sent to KMS",
+    "module": "contrib/awskms",
+    "file": "contrib/awskms/provider.go",
+    "old": "\tif len(wrapped) > maxWrappedBytes {",
+    "new": "\tif false {"
+  },
+  {
     "name": "postgres wrapped keys: one can be changed or deleted",
     "module": "contrib/postgres/integration",
     "file": "contrib/postgres/wrapped_keys_schema.sql",

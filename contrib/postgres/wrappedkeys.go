@@ -30,6 +30,9 @@ var (
 	// unlogged table: a wrapped key stored there, the only copy of its real
 	// key, would be lost.
 	ErrNotPermanent = errors.New("reseal/postgres: the table is not a permanent table")
+	// ErrWrappedKeyTooLarge reports that the newest wrapped key has more
+	// than 65536 bytes. Load does not fetch it from the database.
+	ErrWrappedKeyTooLarge = errors.New("reseal/postgres: the stored wrapped key is too large")
 	// ErrWrappedKeyChanged reports that the newest wrapped key is not the
 	// one Replace was told to replace, or that none is stored.
 	ErrWrappedKeyChanged = errors.New("reseal/postgres: the stored wrapped key is another one")
@@ -60,12 +63,20 @@ type WrappedKeyStore struct {
 }
 
 // The statements name the schema of every operator, as loadKeySets does, and
-// options.in puts the schema before the name of the table.
+// options.in puts the schema before the name of the table. loadWrappedKey
+// leaves out a wrapped key above maxWrappedKeyBytes, so that whoever can add
+// a row cannot exhaust the memory of the processes that load it.
 const (
-	loadWrappedKey    = "SELECT " + permanentWrappedKeys + ", (SELECT wrapped_key FROM encryption_wrapped_keys WHERE key_id OPERATOR(pg_catalog.=) $1 ORDER BY wrapping DESC LIMIT 1)"
+	loadWrappedKey = "SELECT " + permanentWrappedKeys + ", n.fits, CASE WHEN n.fits THEN n.wrapped_key END FROM (SELECT 1) AS one LEFT JOIN (SELECT wrapped_key, pg_catalog.octet_length(wrapped_key) OPERATOR(pg_catalog.<=) 65536 AS fits" +
+		" FROM encryption_wrapped_keys WHERE key_id OPERATOR(pg_catalog.=) $1 ORDER BY wrapping DESC LIMIT 1) AS n ON true"
 	addWrappedKey     = "INSERT INTO encryption_wrapped_keys (key_id, wrapping, wrapped_key) SELECT $1, 1, $2 WHERE NOT EXISTS (SELECT 1 FROM encryption_wrapped_keys WHERE key_id OPERATOR(pg_catalog.=) $1) ON CONFLICT DO NOTHING"
 	replaceWrappedKey = "INSERT INTO encryption_wrapped_keys (key_id, wrapping, wrapped_key) SELECT l.key_id, l.wrapping OPERATOR(pg_catalog.+) 1, $3 FROM encryption_wrapped_keys AS l WHERE l.key_id OPERATOR(pg_catalog.=) $1 AND l.wrapped_key OPERATOR(pg_catalog.=) $2 AND NOT EXISTS (SELECT 1 FROM encryption_wrapped_keys AS n WHERE n.key_id OPERATOR(pg_catalog.=) l.key_id AND n.wrapping OPERATOR(pg_catalog.>) l.wrapping) ON CONFLICT DO NOTHING"
 )
+
+// maxWrappedKeyBytes is the largest wrapped key of the store, as in
+// loadWrappedKey and in [WrappedKeySchema]. A key management service needs
+// far less for a key of 32 bytes.
+const maxWrappedKeyBytes = 65536
 
 // NewWrappedKeyStore returns a store that uses the table of
 // [WrappedKeySchema] through db. The option [InSchema] is required and names
@@ -83,25 +94,30 @@ func NewWrappedKeyStore(db *sql.DB, opts ...Option) (*WrappedKeyStore, error) {
 }
 
 // Load returns the newest wrapped key of a real key ID. It fails with
-// [ErrNoWrappedKey] when none is stored, with [ErrNotPermanent] when the
-// table is not a permanent one and with [ErrInvalidArgument] for an ID the
+// [ErrNoWrappedKey] when none is stored, with [ErrWrappedKeyTooLarge] when
+// it has more than 65536 bytes, with [ErrNotPermanent] when the table is not
+// a permanent one and with [ErrInvalidArgument] for an ID the
 // table cannot hold; other errors wrap the driver's error.
 func (s *WrappedKeyStore) Load(ctx context.Context, keyID string) ([]byte, error) {
 	if err := checkWrappedKeyID(keyID); err != nil {
 		return nil, err
 	}
-	// One row in every case: whether the table is permanent, and the
-	// newest wrapped key or NULL.
+	// One row in every case: whether the table is permanent, whether the
+	// newest wrapped key is within the limit, or NULL when there is none, and
+	// the wrapped key if it is.
 	var (
-		permanent sql.NullBool
-		wrapped   []byte
+		permanent, fits sql.NullBool
+		wrapped         []byte
 	)
-	err := s.db.QueryRowContext(ctx, s.load, keyID).Scan(&permanent, &wrapped)
+	err := s.db.QueryRowContext(ctx, s.load, keyID).Scan(&permanent, &fits, &wrapped)
 	if err != nil {
 		return nil, fmt.Errorf("reseal/postgres: load a wrapped key: %w", err)
 	}
 	if !permanent.Bool {
 		return nil, ErrNotPermanent
+	}
+	if fits.Valid && !fits.Bool {
+		return nil, ErrWrappedKeyTooLarge
 	}
 	if len(wrapped) == 0 {
 		return nil, ErrNoWrappedKey
@@ -195,8 +211,8 @@ func checkWrappedKeyID(keyID string) error {
 }
 
 func checkWrappedKey(wrapped []byte) error {
-	if len(wrapped) == 0 {
-		return fmt.Errorf("%w: a wrapped key must have 1 byte or more", ErrInvalidArgument)
+	if len(wrapped) == 0 || len(wrapped) > maxWrappedKeyBytes {
+		return fmt.Errorf("%w: a wrapped key must have 1 to %d bytes", ErrInvalidArgument, maxWrappedKeyBytes)
 	}
 	return nil
 }
