@@ -2,7 +2,7 @@
 
 This document specifies the WebAssembly module of `reseal`: what it does,
 what the program that embeds it has to do, and its interface. The module lets
-a program in another language than Go read and write the values of
+a program in a language other than Go read and write the values of
 [FORMAT.md](../FORMAT.md) without an implementation of its own of the
 encoding, the record binding and XAES-256-GCM.
 
@@ -132,8 +132,8 @@ needs a new one.
 
 `reseal_encrypt` and `reseal_decrypt` need the identifiers of the record, as
 `Engine.For` does. Values that belong to no record have functions of their
-own, as `Engine.ForUnbound`, so that a list that is empty by mistake is an
-error.
+own, as `Engine.ForUnbound` does, so that a list that is empty by mistake is
+an error.
 
 ### Fields
 

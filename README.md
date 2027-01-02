@@ -11,6 +11,14 @@ where the value is stored: database columns, caches, queues or files. The core d
 go get github.com/moznion/go-reseal
 ```
 
+The modules under `contrib/` require the root module at `v0.0.0`, a version
+that does not exist, so `go get` refuses them until your module replaces it:
+
+```sh
+go mod edit -replace github.com/moznion/go-reseal@v0.0.0=github.com/moznion/go-reseal@main
+go get github.com/moznion/go-reseal/contrib/awskms@main   # or contrib/postgres
+```
+
 ## Overview
 
 | Piece | Role |
@@ -18,13 +26,13 @@ go get github.com/moznion/go-reseal
 | `Scope` | What a value is for (`ID`) and which key set protects it (`KeyName`). Both are authenticated. |
 | `KeyMetadata` | One ledger row: generation `Version` of key set `KeyName` is the real key `KeyID`. |
 | `KeyProvider` | Returns the 32-byte key for a `KeyID`. |
-| `Engine` | Built by `NewStatic` from the above. Never changes afterwards. |
+| `Engine` | Built by `NewStatic` from the above. Its ledger never changes afterwards. |
 | `Cipher` | The values of one purpose, built by `Engine.For`. Every value is bound to its record. |
 | `UnboundCipher` | Values that belong to no record, built by `Engine.ForUnbound`. |
 
 Both Ciphers offer the same four operations:
 
-| Operation | Behaviour |
+| Operation | Behavior |
 |---|---|
 | `Encrypt` | Seals with the current generation and a fresh random nonce. |
 | `Decrypt` | Authenticates with the key of the generation named in the header. Never falls back to another key or to plaintext. |
@@ -105,7 +113,7 @@ value with AES-CMAC code of its own, outside the Go Cryptographic Module.
 It also works in programs built with `GOEXPERIMENT=boringcrypto`. Programs
 built with and without it read each other's values.
 
-A key set without a `KeyCurrent` row is read-only: `Decrypt` works, `Encrypt`,
+A key set without a `KeyCurrent` row is read-only: `Decrypt` works; `Encrypt`,
 `Reencrypt` and `NeedsRotation` fail with `ErrKeyUnavailable`.
 
 Runnable versions of the snippets on this page are in
@@ -113,7 +121,7 @@ Runnable versions of the snippets on this page are in
 
 ## Switching the key
 
-An `Engine` is immutable. A generation switch is a redeployment:
+The ledger of an `Engine` is immutable. A generation switch is a redeployment:
 
 1. Add the new generation as `KeyDecryptOnly` and deploy it to **every** reader.
 2. Stop the old writers and drain their in-flight work, transactions and
@@ -142,7 +150,7 @@ return store.Replace(ctx, id, stored, candidate)
 ```
 
 Receive the result in a separate variable. On any error — a failed
-authentication, a reached deadline, a cancelled context — the result is nil,
+authentication, a reached deadline, a canceled context — the result is nil,
 and assigning it to the variable that holds the stored value would lose that
 value. The input slice itself is never modified.
 
@@ -257,7 +265,7 @@ authenticated, not stored: the reader supplies them again.
   be changed, in `Engine.For` and in every call at the same time.
 - A value given under the wrong name, as in `reseal.ID("tenant", userID)`,
   cannot be noticed when it is written. Keep the calls of one purpose in one
-  place, in functions that take a type of its own for each identifier.
+  place, in functions that take a distinct type for each identifier.
 - An identifier may be empty when another one is not. When all are empty the
   call fails with `ErrInvalidScope`: an identifier that was never set would
   otherwise bind every such record alike. No other wrong identifier is
@@ -269,7 +277,7 @@ authenticated, not stored: the reader supplies them again.
   another language.
 
 An older stored value of the same record still decrypts. To detect a
-roll-back, add an identifier that the storage cannot set back, such as a
+rollback, add an identifier that the storage cannot set back, such as a
 counter of the record that is kept elsewhere.
 
 Values that belong to no record, such as one secret of a whole service, need

@@ -14,8 +14,8 @@
 // that confirmed it, and no longer: a process that cannot reach the store
 // stops encrypting and decrypting when its lease has run out. A revocation
 // therefore reaches every process within one lease duration at the latest,
-// provided its clock runs; an immediate stop needs a block outside this
-// package.
+// provided its clock runs and the store does not answer with an earlier
+// state; an immediate stop needs a block outside this package.
 //
 // An Engine remembers the Revisions it has seen only while it runs.
 // EngineConfig.MinRevisions therefore names, for every key set, the lowest

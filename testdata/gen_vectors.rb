@@ -14,8 +14,7 @@
 # Tested with Ruby 4.0.10, its openssl gem 4.0.2 and OpenSSL 3.5.5. The
 # script needs Ruby 3.0 or later; the Ruby 2.6 of macOS cannot parse it.
 #
-# From the first release on, the committed vectors are never generated
-# again.
+# The committed vectors are never generated again.
 require "openssl"
 require "json"
 
