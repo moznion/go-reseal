@@ -75,8 +75,10 @@ defer engine.Close()
 - A state whose lease has already run out when the answer arrives — a slow
   store, or a short lease set by the administrator — is not a confirmation:
   `Refresh` and `NewEngine` return `managed.ErrStoreUnavailable`. A higher
-  `Revision` is still applied, so nothing more is sealed under the previous
-  state.
+  `Revision` without a contradiction is still applied, so nothing more is
+  sealed under the previous state. This holds only for an answer within
+  `LoadTimeout`: a later one is discarded and applies nothing, so the
+  previous state can be used until its lease ends.
 - With a `PollInterval` the Engine calls `Refresh` in the background. Each
   wait is 90% to 100% of the interval, so that processes started together do
   not all ask at once. After a failure it tries again sooner: it takes a

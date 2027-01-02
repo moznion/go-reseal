@@ -129,9 +129,10 @@ encrypted again. When a real key is disclosed:
 
 1. Switch to a new generation so that new values are sealed with a new real
    key.
-2. When others could write the store, compare existing values with a trusted
-   source, such as a backup from before the disclosure, before calling
-   `Reencrypt`. Whoever knows the key and can write the store can also have
+2. When others could write the store, end their access first. Then compare
+   existing values with a trusted source, such as a backup from before the
+   disclosure, before calling `Reencrypt`, and pass it the same bytes that
+   were compared: a value read again can have been replaced. Whoever knows the key and can write the store can also have
    forged values; `Reencrypt` accepts such a value like any other and seals
    it under the new generation, where disabling the old one no longer stops
    it. A value without a trusted source cannot be told from a forged one.
