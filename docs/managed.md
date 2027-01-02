@@ -52,14 +52,18 @@ defer engine.Close()
 
 - The store returns, per key set, a `Revision` and the rows of the ledger.
   The administrator increases the `Revision` with every change, including
-  a roll-back and a revocation, and never lets it go back.
+  a rollback and a revocation, and never lets it go back.
 - `Refresh` applies a higher `Revision` at once: from then on nothing is
   sealed under the previous state, also by calls that were waiting for a
-  key. A lower `Revision` is never applied.
+  key. When the state is replaced while `Encrypt` or the sealing half of
+  `Reencrypt` waits for a key, it starts over with the new state; when that
+  happens three times in one call, it fails with `reseal.ErrKeyUnavailable`.
+  A lower `Revision` is never applied.
 - Each state has a lease of `LeaseDuration`, counted from the start of the
   `Refresh` that confirmed it. When no `Refresh` succeeds in that time,
-  encryption and decryption fail with `managed.ErrLeaseExpired`. A failed,
-  late or outdated answer extends nothing.
+  `Encrypt`, `Decrypt`, `NeedsRotation` and `Reencrypt` fail with
+  `managed.ErrLeaseExpired`. A failed, late or outdated answer extends
+  nothing.
 - An answer that leaves out a key set extends the lease of the key sets it
   contains and of no other; `Refresh` then returns an error.
 - A state that contradicts the applied one is not applied, and encryption
@@ -70,21 +74,24 @@ defer engine.Close()
   set; to retire it, set its status to `KeyDisabled`.
 - A state whose lease has already run out when the answer arrives — a slow
   store, or a short lease set by the administrator — is not a confirmation:
-  `Refresh` and `NewEngine` return an error.
+  `Refresh` and `NewEngine` return `managed.ErrStoreUnavailable`. A higher
+  `Revision` is still applied, so nothing more is sealed under the previous
+  state.
 - With a `PollInterval` the Engine calls `Refresh` in the background. Each
   wait is 90% to 100% of the interval, so that processes started together do
-  not all ask at once. After a failure it tries again sooner: it
-  takes a random time between half and all of a delay that is 100 ms at first
-  and doubles with every further failure up to 30 seconds, and waits for that
-  time or for the interval, whichever is shorter. When a lease is shorter than that — the store can
-  shorten it — the Engine refreshes `LoadTimeout` before the lease ends,
-  also when a `Refresh` by the caller shortened it meanwhile. Keep
-  `LoadTimeout` well below the lease: when it is almost as long, the Engine
-  asks the store about every 100 ms. With
-  `PollInterval` 0 the caller calls `Refresh`. `Close` stops the polling,
-  ends a load in flight and makes every later operation fail with
-  `managed.ErrClosed`; a call that is waiting for a key fails the same way
-  when its wait ends.
+  not all ask at once. After a failure it tries again sooner: it takes a
+  random time between half and all of a delay that is 100 ms at first and
+  doubles with every further failure up to 30 seconds, and waits for that
+  time or for the interval, whichever is shorter. When a lease is shorter
+  than that — the store can shorten it — the Engine refreshes `LoadTimeout`
+  before the lease ends, also when a `Refresh` by the caller shortened it
+  meanwhile. Keep `LoadTimeout` well below the lease: when it is almost as
+  long, the Engine asks the store about every 100 ms. With `PollInterval` 0
+  the caller calls `Refresh`.
+- `Close` stops background polling, ends a load in flight and makes every
+  later operation and `Refresh` fail with `managed.ErrClosed`; a call that
+  is waiting for a key fails the same way when its wait ends. `Close` does
+  not close the store or the `KeyProvider`.
 - A switch reaches a process with its next successful `Refresh`. Until
   then it keeps sealing with the previous generation, for at most the rest
   of its lease. A revocation that must take effect at once needs a block
@@ -105,7 +112,7 @@ that state, with the generations and permissions of that time.
 
 - Keep the Revision that `Status` reports in a place a restore of the store
   does not set back, and pass it at the next start. A store below it is
-  refused: `NewEngine` fails with `ErrStoreUnavailable`.
+  refused: `NewEngine` fails with `managed.ErrStoreUnavailable`.
 - Pass 1 for a key set that no process has read yet.
 - `NoMinRevisions: true` accepts every Revision at the start and gives the
   check up. `NewEngine` fails with `managed.ErrInvalidConfig` when a key set has no
@@ -152,6 +159,6 @@ decision, err := policy.Evaluate(activatedAt, time.Now(), 4)
   re-encryption of old values and never holds back a new generation.
 - `policy.Generation` returns the ledger row of a new generation with the
   policy's deadline.
-- Records that cannot be true, such as a real key enabled in the
-  future, are an error: treat the key as not usable until the records are
-  corrected.
+- Records that cannot be true, such as a real key enabled in the future,
+  fail with `managed.ErrInvalidState`: treat the key as not usable until the
+  records are corrected.

@@ -72,8 +72,9 @@ requested and once more immediately before the seal. In `managed`, the last
 check and the seal hold the same lock, so no new state comes between them.
 
 **9. Time counts from the question, not from the answer.** A lease and the
-cache period of a key begin when the request starts, so a slow answer extends
-nothing. They end on the monotonic or the wall clock, whichever comes first.
+period of a key (its cache period, or `UseWithin` without a cache) begin
+when the request starts, so a slow answer extends nothing. They end on the
+monotonic or the wall clock, whichever comes first.
 
 **10. A contradiction stops encryption.** When two states of a store cannot
 both be true, `managed` does not choose one: it refuses to encrypt until a

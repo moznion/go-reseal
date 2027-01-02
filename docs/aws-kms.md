@@ -71,17 +71,20 @@ Wrapped keys can be kept anywhere the processes can read them;
   encryption context `reseal:key_id`, which appears in CloudTrail; pairs of
   your own can be added with `Context`.
 - A key leaves the Provider's memory when its cache period ends, also when
-  nobody asks for it again. `MaxKeys` limits how many keys are held,
-  `Forget` erases the key of a retired real key, and `Purge` all of
+  nobody asks for it again. `MaxKeys` (1024 by default) limits how many keys
+  are held: when a further key arrives at the limit, the key whose cache
+  period ends first is erased, and it is requested again when it is needed.
+  `Forget` erases the key of a retired real key, and `Purge` erases all of
   them. Copies that were handed to an Engine are not reached, and Go does
   not promise to overwrite freed memory.
-- Failures are reported as `awskms.ErrUnavailable` without the error of
-  AWS, which `Config.OnError` receives. The context of a
-  request ends at `RequestTimeout`, and a request that returns an error for it
-  has failed; so has one in which `Wrapped` or the
-  client panicked; a caller that gave up is no failure. After a failed
-  request the Provider fails for that real key for a second without asking KMS. `OnError` is
-  called also when no caller waits any more.
+- Failures are reported as `awskms.ErrUnavailable` without the error of AWS.
+  `Config.OnError` receives the cause, which can contain sensitive AWS
+  details. `OnError` must not block, because callers wait for their error
+  until it returns, and it is called also when no caller waits any more. The
+  context of a request ends at `RequestTimeout`; a request that returns an
+  error for it, or in which `Wrapped` or the client panicked, has failed. A
+  caller that gave up is no failure. After a failed request the Provider
+  fails for that real key for a second without asking KMS.
 
 ## Taking the keys away
 
@@ -93,15 +96,15 @@ Wrapped keys can be kept anywhere the processes can read them;
   `UseWithin`. The Provider decides this when it hands the key to the
   Engine. An encryption whose process or host is suspended between that and
   its seal still seals with that key when it resumes.
-- A value is readable only while both the wrapped key and the KMS key
-  exist. Back the wrapped keys up with the data. To take the keys away,
-  disable the KMS key; schedule its deletion only when no value under it
-  has to be read again, because a deleted KMS key cannot be restored.
+- The wrapped key is the only copy of the real key, and a value is readable
+  only while both the wrapped key and the KMS key exist. Keep wrapped keys
+  and back them up with the data for as long as any value encrypted with
+  them must be readable. To take the keys away, disable the KMS key;
+  schedule its deletion only when no value under it has to be read again,
+  because a deleted KMS key cannot be restored.
 - Deleting one KMS key does not destroy a real key if another KMS key
   can still unwrap a remaining copy. See
   [Destroying a real key](operations.md#destroying-a-real-key).
-- The wrapped key is the only copy of the real key. Keep it for as long as
-  a value encrypted with it must be readable.
 
 ## Another KMS key
 

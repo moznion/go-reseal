@@ -125,17 +125,20 @@ under, can be too little. Account for all of the following:
 
 One real key encrypts every value of its generation, and an old generation
 stays readable in backups, replicas and logs after the stored values were
-encrypted again. When a real key is disclosed: switch to a new generation,
-encrypt every value again with `Reencrypt`, set the old
-generation to `KeyDisabled` in every key set that names the real key, since
-a status applies to its own key set only, and treat every copy of the old stored values as disclosed.
+encrypted again. When a real key is disclosed:
 
-Whoever knows the key and can write the store can also have forged values.
-`Reencrypt` accepts such a value like any other and seals it under the new
-generation, where disabling the old one no longer stops it. When others could
-write the store, compare the values with a trusted source, such as a backup
-from before the disclosure, before encrypting them again. A value without
-such a source cannot be told from a forged one.
+1. Switch to a new generation so that new values are sealed with a new real
+   key.
+2. When others could write the store, compare existing values with a trusted
+   source, such as a backup from before the disclosure, before calling
+   `Reencrypt`. Whoever knows the key and can write the store can also have
+   forged values; `Reencrypt` accepts such a value like any other and seals
+   it under the new generation, where disabling the old one no longer stops
+   it. A value without a trusted source cannot be told from a forged one.
+3. Encrypt every value again with `Reencrypt`.
+4. Set the old generation to `KeyDisabled` in every key set that names the
+   real key, since a status applies to its own key set only.
+5. Treat every copy of the old stored values as disclosed.
 
 ## Keys in memory
 
@@ -154,7 +157,7 @@ have them.
 | What fails | What stops |
 |---|---|
 | The `KeyProvider` | Every operation that needs a key the provider does not return. |
-| The metadata store of a `managed.Engine`, for longer than the lease | Encryption and decryption of the key sets whose lease ran out. |
+| The metadata store of a `managed.Engine`, for longer than the lease | `Encrypt`, `Decrypt`, `NeedsRotation` and `Reencrypt` for the key sets whose lease ran out. |
 
 The lease stops decryption too, so that a revocation takes effect in a
 process that cannot reach the store. Choose the lease with both in mind:

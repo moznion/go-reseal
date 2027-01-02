@@ -10,7 +10,7 @@ steps that run at the same time, and seeded bugs that test the tests.
 
 | Check | Finds |
 |---|---|
-| `go test -race ./...` | broken behaviour of one module, data races |
+| `go test -race ./...` | broken behavior of one module, data races |
 | Test vectors | a stored format or a scheme that differs from its definition |
 | BoringCrypto build | code that works only with the AES of the standard library |
 | WebAssembly module | an interface that differs from its specification, a module that does not run |
@@ -71,15 +71,15 @@ RESEAL_WASM=/tmp/reseal.wasm node --test wasm/reseal.test.mjs
 
 CI fuzzes every target for 30 seconds per run. `.github/workflows/fuzz.yml`
 fuzzes them daily for 10 minutes each, keeps the corpus on the `fuzz-corpus`
-branch, and opens an issue labelled `fuzz-failure` when a target fails.
+branch, and opens an issue labeled `fuzz-failure` when a target fails.
 
 Two targets read their input as a list of steps and check after every step
 what must hold in all states. `FuzzEngineStates` in `managed` drives an
 Engine with two key sets that share their real keys through Revisions,
 refreshes with stale, partial, failing, slow and contradicting answers,
-time, restarts and a provider that fails; it checks among others that a
-value is sealed only with the current generation of the applied Revision,
-within its lease and its deadline.
+time, restarts and a provider that fails; it checks among other properties
+that a value is sealed only with the current generation of the applied
+Revision, within its lease and its deadline.
 `FuzzProviderStates` in `contrib/awskms` drives a Provider through
 requests, callers that give up, time, `Purge`, `Forget`, a failing KMS and
 withdrawn keys, and checks that no key is answered after its cache period
@@ -110,15 +110,15 @@ explores every reachable state of a small size (`--backend=tlc`), and a
 simulation covers a larger one. Variants that drop one rule each must
 violate a property.
 
-Further sizes of the same model add what the environment may do, one
-assumption at a time: two key sets that share the real keys, a wall clock
-that is set back, and an encryption deadline that is reached. They check in
-addition that a lease ends although the wall clock went back, and that
-nothing is sealed when the wall clock is at or after the deadline, also when
-the deadline passes while a writer waits for its key. One size has both the
-deadline and the clock that is set back. The model does not contain a store
-whose Revisions go back, or the time for which a provider gives out a key;
-`spec/keyperiod.qnt` covers the last.
+Further sizes of the same model add one environment condition at a time: two
+key sets that share the real keys, a wall clock that is set back, and an
+encryption deadline that is reached. They check in addition that a lease
+ends although the wall clock went back, and that nothing is sealed when the
+wall clock is at or after the deadline, also when the deadline passes while
+a writer waits for its key. One size has both the deadline and the clock
+that is set back. The model does not contain a store whose Revisions go
+back, or the time for which a provider gives out a key; `spec/keyperiod.qnt`
+covers the latter.
 
 `spec/keyperiod.qnt` models a provider that gives out a real key for a
 period after a key management service allowed it, as `contrib/awskms` does:
@@ -171,7 +171,7 @@ set is switched and revoked while callers encrypt and refresh.
 that each break one promise of the library, such as a value that is not
 authenticated or a check that is skipped. `.github/workflows/mutation.yml`
 seeds them one at a time, for the core and `managed`, for `contrib/awskms` and
-for the stores of `contrib/postgres` on a PostgreSQL. A bug counts as found
+for the stores of `contrib/postgres` on PostgreSQL. A bug counts as found
 when a test fails on it; the tests of `internal/mutate` itself do not count,
 because they fail on every change of such a text. The run fails when the tests
 pass with a bug in place, when the text of a bug is no longer in the source,
@@ -198,7 +198,7 @@ mise exec -- cccc --top-cognitive 10 .  # the most complex functions
 ## PostgreSQL
 
 The tests in `contrib/postgres/integration` run the stores and their triggers
-on a PostgreSQL, alone and under a `managed.Engine`. Each test works in a
+on PostgreSQL, alone and under a `managed.Engine`. Each test works in a
 schema of its own. Without `RESEAL_TEST_POSTGRES_DSN` they are skipped, unless
 `RESEAL_REQUIRE_POSTGRES` is set, as in CI: then they fail. To run them:
 
