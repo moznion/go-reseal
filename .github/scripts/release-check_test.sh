@@ -13,10 +13,14 @@ root=github.com/moznion/go-reseal
 printf 'module %s\n\ngo 1.25\n' "$root" > go.mod
 printf 'module %s/contrib/a\n\ngo 1.25\n\nrequire %s v0.0.0\n\nreplace %s => ../..\n' "$root" "$root" "$root" > contrib/a/go.mod
 printf 'module %s/contrib/b/v2\n\ngo 1.25\n' "$root" > contrib/b/v2/go.mod
-printf 'module %s/contrib/c\n\ngo 1.25\n\nrequire (\n\texample.com/other v1.0.0\n\t%s v0.0.0\n\t%s/contrib/a v0.0.0\n)\n\nreplace (\n\texample.com/other => ../other\n\t%s => ../..\n\t%s/contrib/a => ../a\n)\n' "$root" "$root" "$root" "$root" "$root" > contrib/c/go.mod
+printf 'module %s/contrib/c\n\ngo 1.25\n\nrequire (\n\texample.com/other v1.0.0\n\t%s v0.0.0\n\t%s/contrib/a v0.0.0\n)\n\nreplace (\n\texample.com/other => ../../copies/other\n\t%s => ../..\n\t%s/contrib/a => ../a\n)\n' "$root" "$root" "$root" "$root" "$root" > contrib/c/go.mod
+# A copy of a module of someone else, and one of a module of this repository.
+mkdir -p copies/other copies/root
+printf 'module example.com/other\n\ngo 1.25\n' > copies/other/go.mod
+cp go.mod copies/root/go.mod
 printf 'module %s/untracked\n\ngo 1.25\n' "$root" > untracked/go.mod
 printf 'module %s/contrib/a/integration\n\ngo 1.25\n' "$root" > contrib/a/integration/go.mod
-git add go.mod contrib .github
+git add go.mod contrib copies .github
 
 failures=0
 # accepts <tag> <expected output on one line>
@@ -91,7 +95,7 @@ if [ "$got" != "$want" ]; then
 fi
 # A replace directive may only put a module of this repository in the place of
 # itself.
-for replacement in example.com/fork@v1.0.0 ../b/v2 ../missing ../../..; do
+for replacement in example.com/fork@v1.0.0 ../b/v2 ../missing ../../.. ../../copies/root; do
   (cd contrib/a && go mod edit -replace="$root=$replacement")
   refuses contrib/a/v1.4.0 "has a replace directive for $root"
 done

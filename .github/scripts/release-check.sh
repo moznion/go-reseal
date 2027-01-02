@@ -54,12 +54,14 @@ root=github.com/moznion/go-reseal
 # shellcheck disable=SC2016 # $root is a variable of jq
 own='def own: . == $root or startswith($root + "/");'
 while IFS=$'\t' read -r old new; do
-  target=''
-  # Only a directory has no version; git refuses one outside the repository.
-  if [[ $new/ == ./* || $new/ == ../* ]] && [ -n "$(cd "$dir" && git ls-files -- "$new/go.mod" 2> /dev/null)" ]; then
-    target=$(cd "$dir/$new" && go mod edit -json | jq -r .Module.Path)
+  # The path of a module names its directory. A replacement that is another
+  # module has no "./" or "../"; git refuses a directory outside the
+  # repository.
+  expected=${old#"$root"}/go.mod target=''
+  if [[ $old == "$root" || $old == "$root"/* ]] && [[ $new/ == ./* || $new/ == ../* ]]; then
+    target=$(cd "$dir" && git ls-files --full-name -- "$new/go.mod" 2> /dev/null) || target=''
   fi
-  if [ "$target" != "$old" ]; then
+  if [ "$target" != "${expected#/}" ]; then
     fail "$dir/go.mod has a replace directive for $old"
   fi
 done < <(jq -r '(.Replace // [])[] | [.Old.Path, .New.Path + (if .New.Version then "@" + .New.Version else "" end)] | @tsv' <<< "$mod")

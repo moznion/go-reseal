@@ -112,18 +112,19 @@ gh attestation verify go-reseal-v1.2.3.tar.gz --repo moznion/go-reseal \
 The `go` command does not use these files. It verifies a module it
 downloads against the Go checksum database.
 
-The `go.mod` files under `contrib` have `replace` directives for the
-modules of this repository, so that the modules are tested together. When
-another module requires one of these modules, the `go` command ignores its
-`replace` directives and downloads the version listed in `go.mod`. The
-`Release` workflow therefore refuses a tag when the module requires a
-module of this repository at another version, or has a `replace` directive
-that does not point to the directory of the replaced module in this
-repository. It also refuses a tag whose major version does not match the
-module path, a tag that is not for the root module or a module directly
-under `contrib`, and a tag on a commit that is not on `main`. Before it
-tags anything, the `tagpr` workflow verifies that every module to be
-released passes `.github/scripts/release-check.sh` for the version in
+The `go.mod` files under `contrib` have `replace` directives for the modules
+of this repository, so that the modules are tested together. When another
+module requires one of these modules, the `go` command ignores its `replace`
+directives and downloads the version listed in `go.mod`. The `Release`
+workflow therefore refuses a tag when the module requires a module of this
+repository at another version, or has a `replace` directive that does not
+point to the directory of the replaced module in this repository. It also
+refuses a tag whose major version does not match the module path, a tag that
+is not for the root module or a module directly under `contrib`, a tag on a
+commit that is not on `main`, and a tag of a module under `contrib` when the
+root module has no tag of that version on the same commit. Before it tags
+anything, the `tagpr` workflow verifies that every module to be released
+passes `.github/scripts/release-check.sh` for the version in
 `.github/release-version`.
 
 The `Supply chain` workflow rehearses a release on every change without
