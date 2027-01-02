@@ -15,10 +15,12 @@
 -- To change a key set only if nobody else changed it, start the transaction
 -- with
 --
---     UPDATE encryption_key_sets SET revision = revision + 1
+--     UPDATE reseal.encryption_key_sets SET revision = revision + 1
 --     WHERE key_name = $1 AND revision = $2;
 --
--- and go on only when it updated a row. To switch the current generation,
+-- where reseal is the schema of the tables, and go on only when it updated a
+-- row. Run such statements with the search_path pg_catalog, pg_temp, so that
+-- no object that somebody else created takes part in them. To switch the current generation,
 -- set the status of the old row to 'decrypt_only' before setting that of the
 -- new one to 'current', in one transaction.
 --

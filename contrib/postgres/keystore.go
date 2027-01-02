@@ -34,8 +34,8 @@ var ErrNotPrimary = errors.New("reseal/postgres: the database is in recovery")
 // whether the server is in recovery, and there is at least one: when no key
 // set is found, a single row with NULL in all other columns. A key set
 // without generations yields one row with NULL in the generation's columns.
-// No key set is found unless both names resolve to permanent tables: a
-// temporary table comes before every schema of the search_path.
+// No key set is found unless both tables are permanent ones. options.in puts
+// the schema before the names of the tables.
 //
 // Like every statement of this package it names the schema of the functions,
 // the operators and the types it uses. Otherwise one that somebody created
@@ -63,9 +63,9 @@ type KeyStore struct {
 var _ managed.KeyMetadataStore = (*KeyStore)(nil)
 
 // NewKeyStore returns a KeyStore that reads through db. db must connect to
-// the primary, and every connection must resolve the tables of
-// [KeySetSchema] to the ones the administrator maintains: name their schema
-// with [InSchema], or see the package documentation.
+// the primary. The option [InSchema] is required and names the schema of the
+// tables of [KeySetSchema]; without it NewKeyStore fails with
+// [ErrInvalidArgument].
 func NewKeyStore(db *sql.DB, opts ...Option) (*KeyStore, error) {
 	if db == nil {
 		return nil, fmt.Errorf("%w: nil database", ErrInvalidArgument)
@@ -80,8 +80,8 @@ func NewKeyStore(db *sql.DB, opts ...Option) (*KeyStore, error) {
 // Load returns the current state of the named key sets, read with one
 // statement outside any transaction of the caller. A key set that has no
 // row, or whose rows hold values outside the ranges of [KeySetSchema], is
-// left out, and so is every key set when the connection resolves a table
-// to a temporary or unlogged one. Load fails with [ErrNotPrimary] when the database is in
+// left out, and so is every key set when a table is a temporary or an
+// unlogged one. Load fails with [ErrNotPrimary] when the database is in
 // recovery and with [ErrInvalidArgument] for a name PostgreSQL cannot
 // store; other errors wrap the driver's error.
 func (s *KeyStore) Load(ctx context.Context, keyNames []string) ([]managed.KeySetState, error) {

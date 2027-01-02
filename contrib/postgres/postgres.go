@@ -6,26 +6,16 @@
 //
 // # One set of tables for all processes
 //
-// Every connection of every process must resolve the names of the tables to
-// the ones the key administrator maintains.
+// Every process must use the tables the key administrator maintains. Both
+// stores therefore require the option [InSchema], and their statements name
+// the tables in that schema. Such a name does not depend on the
+// search_path: no table or view of another schema, and no temporary table,
+// stands in for it. Let only the administrator own that schema and create
+// objects in it.
 //
-// With the option [InSchema] the statements of a KeyStore or a
-// WrappedKeyStore name their tables in one schema. Such a name does not depend on the search_path, and no temporary table stands
-// in for it: use the option wherever the schema is known when the program
-// is written.
-//
-// Without it the statements name the tables without a schema: pin one
-// trusted schema as the search_path in the connection settings (the DSN or
-// the role's configuration), so that it also holds after a reconnect, and
-// do not let the role create tables in a schema that comes earlier in the
-// path. A temporary table comes before every schema of the search_path,
-// whatever the setting: use pools that run no other statements, and revoke
-// TEMPORARY on the database from their roles.
-//
-// Either way the KeyStore uses a table only when it is a permanent one: a
-// temporary table that the name resolves to, or an unlogged table, which a
-// crash empties, is answered like a table without rows. The WrappedKeyStore
-// fails with [ErrNotPermanent] for such a table.
+// The KeyStore uses a table only when it is a permanent one: an unlogged
+// table, which a crash empties, is answered like a table without rows. The
+// WrappedKeyStore fails with [ErrNotPermanent] for such a table.
 //
 // # Key set store
 //
@@ -40,8 +30,7 @@
 // recognized that way: a logical replica, and a server that was promoted
 // while the primary still runs, answer like a primary, so keep both out of
 // the KeyStore's connection settings. A connection pooler or proxy
-// that answers from a cache must not sit in between. The note on the
-// search_path above applies to these tables as well.
+// that answers from a cache must not sit in between.
 //
 // The triggers of [KeySetSchema] increase a key set's revision with every
 // change and refuse to change the real key of a generation, to delete a
@@ -73,6 +62,7 @@ package postgres
 
 import "errors"
 
-// ErrInvalidArgument reports a nil database, or a name or an ID the tables
-// cannot hold.
+// ErrInvalidArgument reports a nil database, a missing or invalid schema, a
+// name, an ID or a wrapped key the tables cannot hold, or a replacement that
+// is the wrapped key it replaces.
 var ErrInvalidArgument = errors.New("reseal/postgres: invalid argument")

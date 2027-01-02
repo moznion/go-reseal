@@ -8,6 +8,8 @@ import (
 	"time"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
+
+	"github.com/moznion/go-reseal/contrib/postgres"
 )
 
 // openDB connects to the PostgreSQL named by RESEAL_TEST_POSTGRES_DSN and
@@ -38,6 +40,9 @@ func openDB(t *testing.T) *sql.DB {
 	t.Setenv("RESEAL_TEST_SCHEMA", schema)
 	return db
 }
+
+// inSchema is the option for the schema that openDB created.
+func inSchema() postgres.Option { return postgres.InSchema(os.Getenv("RESEAL_TEST_SCHEMA")) }
 
 func connect(t *testing.T, dsn, schema string) *sql.DB {
 	t.Helper()

@@ -18,7 +18,7 @@ func TestWrappedKeyStoreArguments(t *testing.T) {
 		t.Fatalf("nil database: %v", err)
 	}
 	fake := &fakeDB{}
-	s, err := postgres.NewWrappedKeyStore(sql.OpenDB(fake))
+	s, err := postgres.NewWrappedKeyStore(sql.OpenDB(fake), postgres.InSchema("reseal"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -34,7 +34,7 @@ func TestWrappedKeyStoreArguments(t *testing.T) {
 			t.Errorf("Replace, %s: %v", name, err)
 		}
 	}
-	for name, wrapped := range map[string][]byte{"nil": nil, "empty": {}} {
+	for name, wrapped := range map[string][]byte{"nil": nil, "empty": {}, "too large": make([]byte, 65537)} {
 		if err := s.Add(ctx, "k1", wrapped); !errors.Is(err, postgres.ErrInvalidArgument) {
 			t.Errorf("Add, %s: %v", name, err)
 		}
@@ -54,7 +54,7 @@ func TestWrappedKeyStoreArguments(t *testing.T) {
 
 	// The driver's error is wrapped, and is none of the store's answers.
 	broken := errors.New("connection lost")
-	s, err = postgres.NewWrappedKeyStore(sql.OpenDB(&fakeDB{err: broken}))
+	s, err = postgres.NewWrappedKeyStore(sql.OpenDB(&fakeDB{err: broken}), postgres.InSchema("reseal"))
 	if err != nil {
 		t.Fatal(err)
 	}

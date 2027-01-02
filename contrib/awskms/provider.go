@@ -214,7 +214,9 @@ type Config struct {
 	// Wrapped returns the wrapped key of a real key ID, as GenerateKey
 	// returned it. The Provider calls it before each request to KMS and
 	// does not keep the result. Its context is that of the request, not of
-	// a caller: see "Requests" in the package comment. Required.
+	// a caller: see "Requests" in the package comment. A result of more than
+	// 6144 bytes, the limit of KMS, fails the request without a call of KMS.
+	// Wrapped itself has to bound what it reads into memory. Required.
 	Wrapped func(ctx context.Context, keyID string) ([]byte, error)
 	// Context holds pairs that are added to the encryption context of
 	// every request, for example the environment. They must be the pairs
@@ -698,6 +700,9 @@ func (p *Provider) search(ctx context.Context, keyID string, wrapped []byte) (*k
 	return nil, errors.Join(failures...)
 }
 
+// maxWrappedBytes is the largest ciphertext that Decrypt of KMS accepts.
+const maxWrappedBytes = 6144
+
 // unwrap reads the wrapped key and has KMS decrypt it.
 func (p *Provider) unwrap(ctx context.Context, keyID string) ([keySize]byte, error) {
 	var key [keySize]byte
@@ -707,6 +712,10 @@ func (p *Provider) unwrap(ctx context.Context, keyID string) ([keySize]byte, err
 	}
 	if len(wrapped) == 0 {
 		return key, errors.New("read the wrapped key: it is empty")
+	}
+	// Every request to KMS would hold another copy of it.
+	if len(wrapped) > maxWrappedBytes {
+		return key, fmt.Errorf("read the wrapped key: it has %d bytes, KMS accepts %d", len(wrapped), maxWrappedBytes)
 	}
 	out, err := p.search(ctx, keyID, wrapped)
 	if err != nil {
