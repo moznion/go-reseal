@@ -11,6 +11,14 @@ where the value is stored: database columns, caches, queues or files. The core d
 go get github.com/moznion/go-reseal
 ```
 
+The modules under `contrib/` require the root module at `v0.0.0`, a version
+that does not exist, so `go get` refuses them until your module replaces it:
+
+```sh
+go mod edit -replace github.com/moznion/go-reseal@v0.0.0=github.com/moznion/go-reseal@main
+go get github.com/moznion/go-reseal/contrib/awskms@main   # or contrib/postgres
+```
+
 ## Overview
 
 | Piece | Role |
@@ -18,7 +26,7 @@ go get github.com/moznion/go-reseal
 | `Scope` | What a value is for (`ID`) and which key set protects it (`KeyName`). Both are authenticated. |
 | `KeyMetadata` | One ledger row: generation `Version` of key set `KeyName` is the real key `KeyID`. |
 | `KeyProvider` | Returns the 32-byte key for a `KeyID`. |
-| `Engine` | Built by `NewStatic` from the above. Never changes afterwards. |
+| `Engine` | Built by `NewStatic` from the above. Its ledger never changes afterwards. |
 | `Cipher` | The values of one purpose, built by `Engine.For`. Every value is bound to its record. |
 | `UnboundCipher` | Values that belong to no record, built by `Engine.ForUnbound`. |
 
@@ -113,7 +121,7 @@ Runnable versions of the snippets on this page are in
 
 ## Switching the key
 
-An `Engine` is immutable. A generation switch is a redeployment:
+The ledger of an `Engine` is immutable. A generation switch is a redeployment:
 
 1. Add the new generation as `KeyDecryptOnly` and deploy it to **every** reader.
 2. Stop the old writers and drain their in-flight work, transactions and

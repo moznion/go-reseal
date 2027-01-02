@@ -1,11 +1,11 @@
 # Key sets from a metadata store
 
 This document describes the package `managed`: an Engine that reads the
-state of its key sets from a store and follows it while the process runs. A
-`reseal.Engine` never changes, so switching the generation or revoking a
-key needs a new deployment of every process. `managed.Engine` applies both
-to running processes, and bounds the time for which a process that cannot
-reach the store goes on.
+state of its key sets from a store and follows it while the process runs. The
+ledger of a `reseal.Engine` never changes, so switching the generation or
+revoking a key needs a new deployment of every process. `managed.Engine`
+applies both to running processes, and bounds the time for which a process
+that cannot reach the store goes on.
 
 ## Overview
 

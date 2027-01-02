@@ -24,7 +24,7 @@ func parseHeader(ciphertext []byte) (uint32, error) {
 func validName(s string) bool { return sealed.ValidName(s) }
 
 // classified turns an error of internal/sealed into an error of this
-// package's classes, with the same text as before.
+// package's classes, with the same text.
 func classified(err error) error {
 	if err == nil {
 		return nil

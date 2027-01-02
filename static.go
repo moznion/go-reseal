@@ -133,8 +133,9 @@ func (s *keySet) writable() (KeyMetadata, error) {
 
 // Engine converts values with a fixed key ledger. Build one with NewStatic.
 //
-// An Engine never changes after construction. To switch the encryption
-// generation, build a new Engine and new Ciphers from the new ledger.
+// The ledger of an Engine never changes after construction. To switch the
+// encryption generation, build a new Engine and new Ciphers from the new
+// ledger.
 type Engine struct {
 	sets map[string]*keySet
 	keys KeyProvider
