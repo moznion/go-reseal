@@ -85,7 +85,10 @@ either on the next push to `main` or when a maintainer re-runs it. To
 release another version, a maintainer runs `.github/scripts/pin-modules.sh`
 with that version on the branch of the release pull request, then commits
 and pushes the result. The script updates `.github/release-version` and the
-`go.mod` files. The `tagpr` workflow does not release prerelease versions.
+`go.mod` files. Each run of the `tagpr` workflow rebuilds the branch and
+drops that commit without an error when it conflicts with the new state, so
+the maintainer checks `.github/release-version` in the pull request before
+merging it. The `tagpr` workflow does not release prerelease versions.
 
 A release holds:
 
@@ -120,12 +123,12 @@ workflow therefore refuses a tag when the module requires a module of this
 repository at another version, or has a `replace` directive that does not
 point to the directory of the replaced module in this repository. It also
 refuses a tag whose major version does not match the module path, a tag that
-is not for the root module or a module directly under `contrib`, a tag on a
-commit that is not on `main`, and a tag of a module under `contrib` when the
-root module has no tag of that version on the same commit. Before it tags
-anything, the `tagpr` workflow verifies that every module to be released
-passes `.github/scripts/release-check.sh` for the version in
-`.github/release-version`.
+is not for the root module or a module directly under `contrib`, and a tag
+on a commit that is not on `main`. A tag for a module under `contrib` is
+refused unless the root module is tagged at the same version on the same
+commit. Before it tags anything, the `tagpr` workflow verifies that every
+module to be released passes `.github/scripts/release-check.sh` for the
+version in `.github/release-version`.
 
 The `Supply chain` workflow rehearses a release on every change without
 publishing anything. It builds the release assets and verifies their
