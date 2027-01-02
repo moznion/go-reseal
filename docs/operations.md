@@ -130,6 +130,13 @@ encrypt every value again with `Reencrypt`, set the old
 generation to `KeyDisabled` in every key set that names the real key, since
 a status applies to its own key set only, and treat every copy of the old stored values as disclosed.
 
+Whoever knows the key and can write the store can also have forged values.
+`Reencrypt` accepts such a value like any other and seals it under the new
+generation, where disabling the old one no longer stops it. When others could
+write the store, compare the values with a trusted source, such as a backup
+from before the disclosure, before encrypting them again. A value without
+such a source cannot be told from a forged one.
+
 ## Keys in memory
 
 A process holds its real keys in memory, and Go cannot erase them

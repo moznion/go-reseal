@@ -39,6 +39,9 @@ or retain their inputs, and return no partial result on failure.
 
 | Document | Content |
 |---|---|
+| [docs/PRODUCT.md](docs/PRODUCT.md) | What the library is for, its principles and what it leaves to others |
+| [docs/DESIGN.md](docs/DESIGN.md) | The principles the code follows |
+| [docs/SECURITY.md](docs/SECURITY.md) | The threat model: what is protected, against whom, on which assumptions |
 | [docs/operations.md](docs/operations.md) | What the operator guarantees, deadlines, retiring and losing keys, outages |
 | [docs/managed.md](docs/managed.md) | Key sets that are switched and revoked while processes run, a store on a database of your own, the rotation policy |
 | [docs/postgresql.md](docs/postgresql.md) | Stores for key sets and wrapped keys on PostgreSQL |
