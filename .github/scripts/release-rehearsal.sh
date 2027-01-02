@@ -92,13 +92,15 @@ for dir in $dirs; do
   [ "$dir" = . ] || path=$root/$dir
   user=$work/user/$dir
   mkdir -p "$user"
-  if (cd "$user" && go mod init example.com/user 2> /dev/null && go get -t "$path/...@$version" 2> /dev/null &&
+  : > "$work/get.log"
+  if (cd "$user" && go mod init example.com/user 2> /dev/null && go get -t "$path/...@$version" 2> "$work/get.log" &&
     test "$(go list -m -f '{{.Version}}{{if .Replace}} replaced{{end}}' "$path")" = "$version" &&
     test "$(go list -m -f '{{.Version}}{{if .Replace}} replaced{{end}}' "$root")" = "$version" &&
     go build "$path/..." && go vet "$path/..." && go test -count=1 -run '^$' "$path/..." > /dev/null); then
     echo "ok    $path"
   else
     echo "FAIL  $path"
+    cat "$work/get.log" >&2
     status=1
   fi
 done

@@ -7,7 +7,8 @@
 #
 # On success it prints dir, version and prerelease as name=value
 # lines. It fails when the tag names no module version, the version is not
-# a semantic version, the directory is not a module of this repository, or
+# a semantic version, the directory is not a module of this repository or its
+# go.mod declares the path of another one, or
 # the major version of the tag is not the one in the path of the module (none
 # for 0 and 1, /v2 and so on above): another module cannot require such a
 # module at this tag. It also fails when go.mod requires a module of this
@@ -70,6 +71,11 @@ if [ -n "$unpinned" ]; then
   fail "$dir/go.mod requires $unpinned, not $version"
 fi
 path=$(jq -r .Module.Path <<< "$mod")
+expected=$root
+[ "$dir" = . ] || expected=$root/$dir
+if [ "$path" != "$expected" ] && [[ $path != "$expected"/v$major || $major -lt 2 ]]; then
+  fail "$dir/go.mod declares the module $path, not $expected"
+fi
 if [ "$major" -ge 2 ] && [[ $path != */v$major ]]; then
   fail "$path does not end in /v$major"
 fi

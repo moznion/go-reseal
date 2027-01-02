@@ -117,6 +117,10 @@ fi
 .github/scripts/pin-modules.sh v1.5.0-rc.1 > /dev/null
 accepts contrib/a/v1.5.0-rc.1 "dir=contrib/a version=v1.5.0-rc.1 prerelease=true"
 
+(cd contrib/a && go mod edit -module="$root/contrib/other")
+refuses contrib/a/v1.5.0-rc.1 "declares the module $root/contrib/other, not $root/contrib/a"
+(cd contrib/a && go mod edit -module="$root/contrib/a")
+
 # The tags of a release: the root module and those directly under contrib. A
 # module that cannot be released refuses the whole release.
 if got=$(.github/scripts/release-tags.sh v1.5.0-rc.1 2> /dev/null) || [ -n "$got" ]; then
