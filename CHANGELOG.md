@@ -1,0 +1,105 @@
+# Changelog
+
+## [v0.0.1](https://github.com/moznion/go-reseal/commits/v0.0.1) - 2027-01-02
+
+### Changes
+- Add managed.UsageBudget: block allocation of usage slots with prefetch by @moznion in https://github.com/moznion/go-reseal/pull/1
+- Add contrib/postgres: a PostgreSQL usage allocator by @moznion in https://github.com/moznion/go-reseal/pull/2
+- Add contrib/postgres to main; fix ErrClosed precedence and the error-boundary test by @moznion in https://github.com/moznion/go-reseal/pull/6
+- Move the stored format and AEAD code to internal/sealed by @moznion in https://github.com/moznion/go-reseal/pull/5
+- Harden internal/sealed.Open and cover the error mapping by @moznion in https://github.com/moznion/go-reseal/pull/11
+- Add managed.Engine: key sets from a metadata store, Revision and lease by @moznion in https://github.com/moznion/go-reseal/pull/10
+- Add background polling and Close to managed.Engine by @moznion in https://github.com/moznion/go-reseal/pull/12
+- Add a PostgreSQL key set store to contrib/postgres by @moznion in https://github.com/moznion/go-reseal/pull/15
+- Add managed.RotationPolicy by @moznion in https://github.com/moznion/go-reseal/pull/16
+- Cache Quint's downloads in CI by @moznion in https://github.com/moznion/go-reseal/pull/17
+- Add a MySQL usage allocator as contrib/mysql by @moznion in https://github.com/moznion/go-reseal/pull/19
+- Name the Quint version once in the model job by @moznion in https://github.com/moznion/go-reseal/pull/20
+- Add a MySQL key set store to contrib/mysql by @moznion in https://github.com/moznion/go-reseal/pull/22
+- Add a SQLite usage allocator as contrib/sqlite by @moznion in https://github.com/moznion/go-reseal/pull/21
+- Add a SQLite key set store to contrib/sqlite by @moznion in https://github.com/moznion/go-reseal/pull/23
+- Add an optional KeyNotifier to the managed Engine by @moznion in https://github.com/moznion/go-reseal/pull/24
+- Add a PostgreSQL notifier to contrib/postgres by @moznion in https://github.com/moznion/go-reseal/pull/25
+- Mark the expected violations in the Quint job's log by @moznion in https://github.com/moznion/go-reseal/pull/26
+- Move the PostgreSQL notifier to the sub-package pgxnotifier by @moznion in https://github.com/moznion/go-reseal/pull/27
+- Refuse grants beyond a key's limit and fix the revision trigger's schema by @moznion in https://github.com/moznion/go-reseal/pull/32
+- Add a security policy by @moznion in https://github.com/moznion/go-reseal/pull/33
+- Bound the store load a notifier can cause and require one limit per real key by @moznion in https://github.com/moznion/go-reseal/pull/34
+- Refuse read_uncommitted connections in the SQLite key set store by @moznion in https://github.com/moznion/go-reseal/pull/28
+- Create the Allocators of TestProcessesShareOneFile before any allocates by @moznion in https://github.com/moznion/go-reseal/pull/39
+- Make pgxnotifier a module of its own by @moznion in https://github.com/moznion/go-reseal/pull/29
+- Add contrib/awskms: real keys wrapped by AWS KMS by @moznion in https://github.com/moznion/go-reseal/pull/30
+- Add wrapped key stores to the database modules by @moznion in https://github.com/moznion/go-reseal/pull/31
+- Document what remains at risk and how to bind a value to its record by @moznion in https://github.com/moznion/go-reseal/pull/35
+- Add a model that joins the Engine and the usage budget for two processes by @moznion in https://github.com/moznion/go-reseal/pull/36
+- Test the Engine and the UsageBudget against their models (model-based testing) by @moznion in https://github.com/moznion/go-reseal/pull/37
+- Check a binding before writing it by @moznion in https://github.com/moznion/go-reseal/pull/78
+- Check the Quint models in three jobs by @moznion in https://github.com/moznion/go-reseal/pull/76
+- Rehearse a release of every module in CI by @moznion in https://github.com/moznion/go-reseal/pull/75
+- Test that a waiting caller does not use a key after its period by @moznion in https://github.com/moznion/go-reseal/pull/74
+- Bind values to records and anchor Revisions by default by @moznion in https://github.com/moznion/go-reseal/pull/73
+- Seed the bug the joined model does not tell apart by @moznion in https://github.com/moznion/go-reseal/pull/72
+- Make the linearizability check of the Engine notice a stale seal by @moznion in https://github.com/moznion/go-reseal/pull/71
+- Run mutation testing in CI by @moznion in https://github.com/moznion/go-reseal/pull/70
+- Give a key of a Provider without a cache a period by @moznion in https://github.com/moznion/go-reseal/pull/69
+- Check the identity of real keys across processes and restarts by @moznion in https://github.com/moznion/go-reseal/pull/68
+- Join the open pull requests of the security audit by @moznion in https://github.com/moznion/go-reseal/pull/67
+- Test the last slots below the highest limit of 2^32 by @moznion in https://github.com/moznion/go-reseal/pull/66
+- Check every module's dependencies daily and attest releases by @moznion in https://github.com/moznion/go-reseal/pull/63
+- Test XAES-256-GCM against the accumulated vectors of its specification by @moznion in https://github.com/moznion/go-reseal/pull/62
+- Check concurrent histories for linearizability by @moznion in https://github.com/moznion/go-reseal/pull/61
+- Replay the joined Quint model on Engines with their UsageBudgets by @moznion in https://github.com/moznion/go-reseal/pull/60
+- Add state fuzz targets for the Engine, the UsageBudget and the KMS Provider by @moznion in https://github.com/moznion/go-reseal/pull/57
+- Extend the joined Quint model by key sets, key periods, clocks and restores by @moznion in https://github.com/moznion/go-reseal/pull/56
+- Refuse to seal with one key under two real key IDs by @moznion in https://github.com/moznion/go-reseal/pull/54
+- Ask the key provider before the seal whether the key is still allowed by @moznion in https://github.com/moznion/go-reseal/pull/51
+- Refuse a late answer of KMS and erase expired keys in awskms by @moznion in https://github.com/moznion/go-reseal/pull/50
+- Make allocations wait for the disk and notice a record that went back by @moznion in https://github.com/moznion/go-reseal/pull/52
+- Bind a Scope to a record and accept no Revision below a given one by @moznion in https://github.com/moznion/go-reseal/pull/55
+- Model a real key of scheme 0x02 without a limit in Quint by @moznion in https://github.com/moznion/go-reseal/pull/49
+- Let a rotation policy of scheme 0x02 declare no limit by @moznion in https://github.com/moznion/go-reseal/pull/48
+- Read the scheme of a generation from the key set tables by @moznion in https://github.com/moznion/go-reseal/pull/47
+- Add scheme 0x02: XAES-256-GCM with a random 192-bit nonce by @moznion in https://github.com/moznion/go-reseal/pull/46
+- Keep wrapped keys out of temporary and unlogged tables on PostgreSQL by @moznion in https://github.com/moznion/go-reseal/pull/42
+- Test the two checks that only a second check covered by @moznion in https://github.com/moznion/go-reseal/pull/43
+- Compare NULL-safely in the MySQL triggers by @moznion in https://github.com/moznion/go-reseal/pull/44
+- Let notifications bring a Refresh forward at most once per second by @moznion in https://github.com/moznion/go-reseal/pull/45
+- Fix the findings of the security audit by @moznion in https://github.com/moznion/go-reseal/pull/40
+- Require Go 1.25 in every module by @moznion in https://github.com/moznion/go-reseal/pull/38
+- Translate the design document into English by @moznion in https://github.com/moznion/go-reseal/pull/82
+- Use XAES-256-GCM as the only scheme by @moznion in https://github.com/moznion/go-reseal/pull/83
+- Remove usage management by @moznion in https://github.com/moznion/go-reseal/pull/84
+- Judge the rotation by the age of the key only by @moznion in https://github.com/moznion/go-reseal/pull/87
+- Keep PostgreSQL as the only store and drop the notifications by @moznion in https://github.com/moznion/go-reseal/pull/88
+- Give a generation one status and an unbound Scope two policies by @moznion in https://github.com/moznion/go-reseal/pull/89
+- Split the README into one document per reader by @moznion in https://github.com/moznion/go-reseal/pull/90
+- Bind a Cipher to a purpose and take the record with every call by @moznion in https://github.com/moznion/go-reseal/pull/92
+- Test XAES-256-GCM against the vector of Tink C++ by @moznion in https://github.com/moznion/go-reseal/pull/93
+- Stop refusing one key under two real key IDs by @moznion in https://github.com/moznion/go-reseal/pull/94
+- Add a complexity gate with cccc by @moznion in https://github.com/moznion/go-reseal/pull/95
+- Add benchmarks for Encrypt and Decrypt by @moznion in https://github.com/moznion/go-reseal/pull/96
+- Take the identifiers of a record by name by @moznion in https://github.com/moznion/go-reseal/pull/98
+- Work with GODEBUG=fips140=only by @moznion in https://github.com/moznion/go-reseal/pull/97
+- Keep other allocations out of TestBoundToAllocations by @moznion in https://github.com/moznion/go-reseal/pull/99
+- Document the nonce and key commitment limits of XAES-256-GCM by @moznion in https://github.com/moznion/go-reseal/pull/100
+- Model the encryption deadline in spec/managed.qnt by @moznion in https://github.com/moznion/go-reseal/pull/101
+- Specify the record binding and fix it with vectors by @moznion in https://github.com/moznion/go-reseal/pull/102
+- Add a WebAssembly module for other languages by @moznion in https://github.com/moznion/go-reseal/pull/103
+- Accept both ways in which the WebAssembly module stops by @moznion in https://github.com/moznion/go-reseal/pull/108
+- Harden the PostgreSQL stores, the release workflow and the Node.js wrapper by @moznion in https://github.com/moznion/go-reseal/pull/104
+- Document that a status belongs to one key set by @moznion in https://github.com/moznion/go-reseal/pull/105
+- Refuse the key of 32 zero bytes for decryption too by @moznion in https://github.com/moznion/go-reseal/pull/106
+- Run the shared request for a key apart from its callers by @moznion in https://github.com/moznion/go-reseal/pull/107
+- Bring the documents in line with the code by @moznion in https://github.com/moznion/go-reseal/pull/109
+- Run the slow checks of CI side by side by @moznion in https://github.com/moznion/go-reseal/pull/110
+- Let only tests of the library kill a mutation by @moznion in https://github.com/moznion/go-reseal/pull/111
+- Remove code and CI steps that are not needed by @moznion in https://github.com/moznion/go-reseal/pull/112
+- Record the key of a real key ID only when it seals by @moznion in https://github.com/moznion/go-reseal/pull/114
+- postgres: refuse a standby that holds none of the key sets by @moznion in https://github.com/moznion/go-reseal/pull/115
+- Add a guide for coding agents by @moznion in https://github.com/moznion/go-reseal/pull/116
+- Document the product principles, design principles and threat model by @moznion in https://github.com/moznion/go-reseal/pull/113
+- Correct and refine the documents by @moznion in https://github.com/moznion/go-reseal/pull/118
+- Test that the wrapped key table refuses an upsert by @moznion in https://github.com/moznion/go-reseal/pull/119
+- Release the root module with tagpr by @moznion in https://github.com/moznion/go-reseal/pull/81
+### Dependency updates
+- Bump golangci/golangci-lint-action from 9.3.0 to 10.0.0 by @dependabot[bot] in https://github.com/moznion/go-reseal/pull/80
