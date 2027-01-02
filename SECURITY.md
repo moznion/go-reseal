@@ -82,14 +82,15 @@ The next version is a patch release, unless a pull request with the label
 request has the label `tagpr:minor` or `tagpr:major`. A label on the
 release pull request takes effect when the `tagpr` workflow runs again,
 either on the next push to `main` or when a maintainer re-runs it. To
-release another version, a maintainer runs `pin-modules.sh` with it on the
-branch of the release pull request and commits the result. `tagpr` releases
-no prerelease versions.
+release another version, a maintainer runs `.github/scripts/pin-modules.sh`
+with that version on the branch of the release pull request, then commits
+and pushes the result. The script updates `.github/release-version` and the
+`go.mod` files. The `tagpr` workflow does not release prerelease versions.
 
 A release holds:
 
-- the source of the module (`.tar.gz`), for a module under `contrib` together
-  with that of the root module,
+- the source of the module (`.tar.gz`), including the source of the root
+  module when the release is for a module under `contrib`,
 - its SBOM in CycloneDX format (`.cdx.json`), which lists the modules it
   depends on and the standard library,
 - for the root module, the WebAssembly module (`.wasm`) described in
@@ -117,9 +118,10 @@ another module requires one of these modules, the `go` command ignores its
 `replace` directives and downloads the version listed in `go.mod`. The
 `Release` workflow therefore refuses a tag when the module requires a
 module of this repository at another version, or has a `replace` directive
-that does not point to the same module in this repository. It also refuses a
-tag whose major version does not match the module path, a tag of a module
-that holds tests only, and a tag on a commit that is not on `main`. Before it
+that does not point to the directory of the replaced module in this
+repository. It also refuses a tag whose major version does not match the
+module path, a tag that is not for the root module or a module directly
+under `contrib`, and a tag on a commit that is not on `main`. Before it
 tags anything, the `tagpr` workflow verifies that every module to be
 released passes `.github/scripts/release-check.sh` for the version in
 `.github/release-version`.
