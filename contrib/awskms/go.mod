@@ -5,7 +5,7 @@ go 1.25
 require (
 	github.com/aws/aws-sdk-go-v2 v1.51.4
 	github.com/aws/aws-sdk-go-v2/service/kms v1.66.2
-	github.com/moznion/go-reseal v0.0.1
+	github.com/moznion/go-reseal v0.0.2
 )
 
 require (
