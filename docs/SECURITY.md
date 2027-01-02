@@ -106,7 +106,7 @@ hides the cause, and a `KeyProvider` that caches limits the requests.
 | The attacker | Effect |
 |---|---|
 | reads the memory, a core dump or the swap space of the process | Obtains real keys and plaintexts. Not protected |
-| measures the time of encryption on the same machine | Learns nothing from AES on processors with AES instructions, where it runs in constant time. Without them, and in the WebAssembly module, the time depends on the key |
+| measures the time of encryption on the same machine | Learns nothing from AES where Go uses the AES instructions of the processor, which run in constant time. Where it does not, because the processor has none or the build or the runtime settings turn them off, and in the WebAssembly module, the time can depend on the key |
 | learned a real key | Reads every value of its generation, backups included, and can forge values. A new generation keeps new values secret, but forged values of the old one are accepted in their place until the old one is `KeyDisabled` in every key set that names the key |
 | changes a release on its way to the user | The `go` command checks the module against the checksum database. Release files carry attestations; see [Releases](../SECURITY.md#releases) |
 
@@ -115,7 +115,7 @@ hides the cause, and a `KeyProvider` that caches limits the requests.
 | Configuration | A revocation takes effect |
 |---|---|
 | `reseal.Engine` | when every process runs with the new ledger |
-| `managed.Engine` | with the next `Refresh` that reads the changed state, and when the store cannot be reached, at the latest when the lease ends |
+| `managed.Engine` | when a `Refresh` applies the changed state. Until then the earlier permission holds, at the latest until the lease ends, unless the store confirms the earlier state again |
 | `contrib/awskms`, when access to every configured KMS key is withdrawn | at the latest one cache period, or `UseWithin` without a cache, after AWS applies the change everywhere. Until then a request can still succeed and begin a new period |
 
 The times of the Engines apply to the last check of the permission in each
