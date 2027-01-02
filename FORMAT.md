@@ -176,9 +176,8 @@ a NUL byte or have lengths of one to three digits. `id` is always the
 The vectors were produced with Ruby's OpenSSL binding
 ([`testdata/gen_vectors.rb`](testdata/gen_vectors.rb)), independently of the
 Go implementation; the generator first checks itself against the test vectors
-of the C2SP document. From the first release on, the vectors are not
-generated again. New encryptions use a fresh random nonce and are not
-expected to match these bytes.
+of the C2SP document. The vectors are never generated again. New encryptions
+use a fresh random nonce and are not expected to match these bytes.
 
 Two vectors, the ciphertexts written out above, have the test-only key of 32
 zero bytes. The Engines and the WebAssembly module refuse this key for

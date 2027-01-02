@@ -46,10 +46,9 @@ docker run --rm -v "$PWD":/src:ro -w /src -e GOEXPERIMENT=boringcrypto golang go
 
 `testdata/v1_vectors.json` holds ciphertexts, of values with and without a
 record, produced independently of this implementation
-(`testdata/gen_vectors.rb`). From the first release on they
-are compatibility data: keep them, add new ones per release, and never
-generate them again. They never come from this code. All keys in this
-repository are test-only.
+(`testdata/gen_vectors.rb`). They are compatibility data: keep them, add new
+ones per release, and never generate them again. They never come from this
+code. All keys in this repository are test-only.
 
 The tests of `internal/sealed` decrypt all of them. Two have a key of 32 zero
 bytes, which the Engines and the WebAssembly module refuse: the tests of
