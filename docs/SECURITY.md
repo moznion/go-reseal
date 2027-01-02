@@ -39,7 +39,7 @@ reachable.
 |---|---|
 | Plaintext | Secret from everyone without the real key |
 | Binding of a value to its purpose, key set, record and generation | A value opens only where it was written for |
-| Real keys | Never in stored values, errors or the tables of `contrib/postgres` in plaintext |
+| Real keys | Never in plaintext in stored values, in the tables of `contrib/postgres` or in the errors of encrypting, decrypting and refreshing. The causes that `OnError` and [direct calls](DESIGN.md#behavior-towards-the-caller) to a store or KMS report come from elsewhere and are confidential |
 | Permissions of a key | The last check before every seal finds the permission valid and the deadline not reached. [How long a withdrawn permission lasts](#how-long-a-withdrawn-permission-lasts) depends on the configuration |
 | Readability of old values | No ordinary operation replaces a key or reuses a generation |
 

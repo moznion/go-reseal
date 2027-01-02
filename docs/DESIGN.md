@@ -109,7 +109,7 @@ confidential.
 `managed` is switched on by configuration and ends with `Close`. A request of
 `contrib/awskms` runs in a goroutine of its own and ends with its time limit,
 provided that the client and the function that reads the wrapped key obey
-their context.
+their context and `OnError` does not block.
 Encrypting and decrypting never call the metadata store.
 
 ### Evidence
