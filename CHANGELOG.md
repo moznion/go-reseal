@@ -1,5 +1,15 @@
 # Changelog
 
+## [v0.0.2](https://github.com/moznion/go-reseal/compare/v0.0.1...v0.0.2) - 2027-01-02
+
+### Changes
+- Require InSchema for the PostgreSQL stores by @moznion in https://github.com/moznion/go-reseal/pull/121
+- Limit the size of a wrapped key by @moznion in https://github.com/moznion/go-reseal/pull/123
+- Compare the name of a release file with its attestation by @moznion in https://github.com/moznion/go-reseal/pull/122
+- Release the modules under contrib together with the root module by @moznion in https://github.com/moznion/go-reseal/pull/124
+### Dependency updates
+- Bump the aws-sdk group across 1 directory with 2 updates by @dependabot[bot] in https://github.com/moznion/go-reseal/pull/126
+
 ## [v0.0.1](https://github.com/moznion/go-reseal/commits/v0.0.1) - 2027-01-02
 
 ### Changes
