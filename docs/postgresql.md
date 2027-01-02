@@ -28,6 +28,9 @@ administrator. For the triggers this depends on the database, not on the
 version of the Go module: each trigger function must have the setting
 `search_path = pg_catalog, pg_temp`, as the DDL of this version creates it.
 
+To create the tables, run the DDL with their schema as the only one of the
+`search_path`: it names no schema itself.
+
 Other SQL of the administrator is not protected that way. Run it with
 `SET search_path = pg_catalog, pg_temp` and put the schema before the name of
 each table, as the examples below do. Otherwise a table, a view, a function or
