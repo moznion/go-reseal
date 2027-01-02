@@ -18,8 +18,11 @@ those that no compiler error points to.
 | `internal/mutate/` | Seeded bugs that check the tests |
 | `spec/` | Quint models of the concurrent steps |
 
-Read the document of the area before changing it:
-[design](go-encryption-library-design.md), [stored format](FORMAT.md),
+Before any change, read the [design principles](docs/DESIGN.md), which also
+list what a change needs, and the [threat model](docs/SECURITY.md), which
+states what is protected and on which assumptions. Then read the document of
+the area: [design in detail](go-encryption-library-design.md),
+[stored format](FORMAT.md),
 [key set stores](docs/managed.md), [AWS KMS](docs/aws-kms.md),
 [PostgreSQL](docs/postgresql.md), [WebAssembly](docs/wasm.md),
 [duties of the operator](docs/operations.md), [tests](docs/testing.md).
