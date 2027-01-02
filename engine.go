@@ -89,28 +89,26 @@ func (e *Engine) lookup(scope Scope) (*keySet, error) {
 }
 
 // aead resolves the key and builds the AEAD, for sealing new values or for
-// opening only. It re-checks ctx because Resolve may wait.
-func (e *Engine) aead(ctx context.Context, meta KeyMetadata, sealing bool) (*sealed.AEAD, error) {
+// opening only. For sealing it also returns the fingerprint of the key. It
+// re-checks ctx because Resolve may wait.
+func (e *Engine) aead(ctx context.Context, meta KeyMetadata, sealing bool) (*sealed.AEAD, sealed.Fingerprint, error) {
+	var print sealed.Fingerprint
 	key, err := e.keys.Resolve(ctx, meta.KeyID)
 	defer clear(key[:])
 	if cerr := contextError(ctx); cerr != nil {
-		return nil, cerr
+		return nil, print, cerr
 	}
 	if err != nil {
-		return nil, errorf(ErrKeyUnavailable, "key provider failed")
+		return nil, print, errorf(ErrKeyUnavailable, "key provider failed")
 	}
 	aead, err := sealed.NewAEAD(&key)
 	if err != nil {
-		return nil, classified(err)
+		return nil, print, classified(err)
 	}
 	if sealing {
-		// A real key ID seals with one key only: a generation that
-		// holds values of two keys loses those of the wrong one.
-		if err := e.identity.Check(meta.KeyID, &key); err != nil {
-			return nil, classified(err)
-		}
+		print = sealed.FingerprintOf(&key)
 	}
-	return aead, nil
+	return aead, print, nil
 }
 
 func (e *Engine) writeAllowed(ctx context.Context, meta KeyMetadata) error {
@@ -131,13 +129,19 @@ func (e *Engine) seal(ctx context.Context, scope Scope, set *keySet, plaintext [
 	if err := e.writeAllowed(ctx, meta); err != nil {
 		return nil, err
 	}
-	aead, err := e.aead(ctx, meta, true)
+	aead, print, err := e.aead(ctx, meta, true)
 	if err != nil {
 		return nil, err
 	}
 	// Resolve may have waited: check again immediately before the seal.
 	if err := e.writeAllowed(ctx, meta); err != nil {
 		return nil, err
+	}
+	// A real key ID seals with one key only: a generation that holds values
+	// of two keys loses those of the wrong one. This is the last check, so
+	// that a key that sealed nothing is not recorded.
+	if err := e.identity.Check(meta.KeyID, print); err != nil {
+		return nil, classified(err)
 	}
 	out, err := sealed.Seal(aead, scope.ID, scope.KeyName, meta.Version, plaintext)
 	return out, classified(err)
@@ -152,7 +156,7 @@ func (e *Engine) open(ctx context.Context, scope Scope, set *keySet, ciphertext 
 	if err != nil {
 		return nil, err
 	}
-	aead, err := e.aead(ctx, meta, false)
+	aead, _, err := e.aead(ctx, meta, false)
 	if err != nil {
 		return nil, err
 	}

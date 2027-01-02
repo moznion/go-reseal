@@ -67,7 +67,7 @@ Errors are classified by the following sentinel errors, which the caller tests w
 | ErrInvalidScope | The ID or the key set name is invalid, the key set is not in the ledger, the names given to Engine.For are missing, empty or repeated, or the identifiers of the record are all empty, malformed or not exactly those the Cipher takes |
 | ErrInvalidFormat | Unknown format, or generation 0 |
 | ErrInvalidLength | The plaintext exceeds the limit, or the length of the ciphertext is impossible for a stored value |
-| ErrKeyUnavailable | The key set has no current generation, the generation is not in the ledger, decryption is not permitted, or the key could not be resolved, is 32 zero bytes or, for encryption, differs from the key this real key ID came with at an earlier encryption, including one that failed after that |
+| ErrKeyUnavailable | The key set has no current generation, the generation is not in the ledger, decryption is not permitted, or the key could not be resolved, is 32 zero bytes or, for encryption, differs from the key this real key ID sealed with before |
 | ErrEncryptionExpired | The current generation has reached its encryption expiry |
 | ErrAuthenticationFailed | The value cannot be authenticated with the given Scope and generation |
 

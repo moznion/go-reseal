@@ -30,11 +30,11 @@ type Scope struct {
 // key behind a row or reuse a retired Version. The same key material must
 // always use the same KeyID, also under another KeyName.
 //
-// An Engine checks that a KeyID keeps its key, for the keys it encrypts with
+// An Engine checks that a KeyID keeps its key, for the keys it seals with
 // and for as long as it lives: Encrypt and Reencrypt fail with
 // ErrKeyUnavailable when the KeyProvider returns another key than the KeyID
-// came with at an earlier encryption. Otherwise one generation would hold
-// values of two keys. The check does not reach other Engines, other processes or earlier
+// sealed with before. Otherwise one generation would hold values of two
+// keys. The check does not reach other Engines, other processes or earlier
 // runs, so the rule stays the operator's to keep: decrypt a stored value of
 // the current generation before a process begins to write.
 //
@@ -138,7 +138,7 @@ func (s *keySet) writable() (KeyMetadata, error) {
 type Engine struct {
 	sets map[string]*keySet
 	keys KeyProvider
-	// identity holds the key each real key ID came with for encryption.
+	// identity holds which key each real key ID sealed with.
 	identity sealed.KeyRegistry
 	now      func() time.Time
 }

@@ -27,8 +27,8 @@ var (
 	// ErrKeyUnavailable reports that no usable key exists for the operation:
 	// the key set has no encryption key, the generation is unknown or not
 	// allowed to decrypt, or the KeyProvider failed, returned a key of 32
-	// zero bytes or, for encryption, another key than the KeyID came with at
-	// an earlier encryption, including one that failed after that.
+	// zero bytes or, for encryption, another key than the KeyID sealed with
+	// before.
 	ErrKeyUnavailable = errors.New("reseal: key unavailable")
 	// ErrEncryptionExpired reports that the encryption deadline of the
 	// current key has been reached. Decryption is not affected.

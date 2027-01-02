@@ -291,16 +291,16 @@
     "name": "engine (linearizability): a value is sealed without a last check of the state",
     "module": ".",
     "file": "managed/engine.go",
-    "old": "\tif _, _, err := set.writable(e.now(), state); err != nil {\n\t\treturn nil, err\n\t}\n\tout, err := sealed.Seal",
-    "new": "\tout, err := sealed.Seal",
+    "old": "\tif _, _, err := set.writable(e.now(), state); err != nil {\n\t\treturn nil, err\n\t}\n",
+    "new": "",
     "run": "TestEncryptAndRefreshAreLinearizable"
   },
   {
     "name": "engine (linearizability): the last check does not pin the state",
     "module": ".",
     "file": "managed/engine.go",
-    "old": "\tif _, _, err := set.writable(e.now(), state); err != nil {\n\t\treturn nil, err\n\t}\n\tout, err := sealed.Seal",
-    "new": "\tif _, _, err := set.writable(e.now(), nil); err != nil {\n\t\treturn nil, err\n\t}\n\tout, err := sealed.Seal",
+    "old": "\tif _, _, err := set.writable(e.now(), state); err != nil {\n\t\treturn nil, err\n\t}\n",
+    "new": "\tif _, _, err := set.writable(e.now(), nil); err != nil {\n\t\treturn nil, err\n\t}\n",
     "run": "TestEncryptAndRefreshAreLinearizable"
   },
   {
@@ -578,15 +578,29 @@
     "name": "managed: a real key ID may come with another key",
     "module": ".",
     "file": "managed/engine.go",
-    "old": "\t\tif err := e.identity.Check(meta.KeyID, &key); err != nil {\n\t\t\treturn nil, classified(err)\n\t\t}\n",
-    "new": ""
+    "old": "\tif err := e.identity.Check(meta.KeyID, print); err != nil {\n\t\treturn nil, classified(err)\n\t}\n",
+    "new": "\t_ = print\n"
+  },
+  {
+    "name": "managed: a key is remembered although its seal is refused",
+    "module": ".",
+    "file": "managed/engine.go",
+    "old": "\t\tprint = sealed.FingerprintOf(&key)\n",
+    "new": "\t\tprint = sealed.FingerprintOf(&key)\n\t\tif err := e.identity.Check(meta.KeyID, print); err != nil {\n\t\t\treturn nil, print, classified(err)\n\t\t}\n"
   },
   {
     "name": "core: a real key ID may come with another key",
     "module": ".",
     "file": "engine.go",
-    "old": "\t\tif err := e.identity.Check(meta.KeyID, &key); err != nil {\n\t\t\treturn nil, classified(err)\n\t\t}\n",
-    "new": ""
+    "old": "\tif err := e.identity.Check(meta.KeyID, print); err != nil {\n\t\treturn nil, classified(err)\n\t}\n",
+    "new": "\t_ = print\n"
+  },
+  {
+    "name": "core: a key is remembered although its seal is refused",
+    "module": ".",
+    "file": "engine.go",
+    "old": "\t\tprint = sealed.FingerprintOf(&key)\n",
+    "new": "\t\tprint = sealed.FingerprintOf(&key)\n\t\tif err := e.identity.Check(meta.KeyID, print); err != nil {\n\t\t\treturn nil, print, classified(err)\n\t\t}\n"
   },
   {
     "name": "postgres key sets: the answer of a standby is used",

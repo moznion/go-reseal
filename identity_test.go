@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/moznion/go-reseal"
 	"github.com/moznion/go-reseal/internal/unboundtest"
@@ -11,11 +12,15 @@ import (
 
 // mapKeys is a test-only KeyProvider whose keys the test replaces.
 type mapKeys struct {
-	mu   sync.Mutex
-	keys map[string][32]byte
+	mu     sync.Mutex
+	keys   map[string][32]byte
+	during func() // runs inside Resolve, before it answers
 }
 
 func (k *mapKeys) Resolve(_ context.Context, keyID string) ([32]byte, error) {
+	if k.during != nil {
+		k.during()
+	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	return k.keys[keyID], nil
@@ -47,7 +52,7 @@ func TestOneKeyUnderTwoRealKeyIDs(t *testing.T) {
 }
 
 // An Engine does not seal with another key than the one a real key ID
-// came with at an earlier encryption: the generation would hold values of two keys.
+// sealed with before: the generation would hold values of two keys.
 func TestRealKeyIDWithAnotherKey(t *testing.T) {
 	ctx := context.Background()
 	keys := &mapKeys{keys: map[string][32]byte{"k1": fill(1)}}
@@ -65,4 +70,34 @@ func TestRealKeyIDWithAnotherKey(t *testing.T) {
 	keys.set("k1", fill(1))
 	_, err = unboundtest.Encrypt(ctx, e, scope, []byte("v"))
 	noErr(t, err)
+}
+
+// A key that came while the deadline passed sealed nothing, so the real key
+// ID is not tied to it. A key that sealed is remembered.
+func TestKeyOfARefusedSealIsNotRemembered(t *testing.T) {
+	ctx := context.Background()
+	clock := newClock()
+	keys := &mapKeys{keys: map[string][32]byte{"k1": fill(9)}}
+	later := rw("logs", "k1", 1)
+	later.ExpiresAt = expiry.Add(time.Hour)
+	e := mustEngine(t, clock, keys, rw("pii", "k1", 1), later)
+	pii, logs := reseal.Scope{ID: "a", KeyName: "pii"}, reseal.Scope{ID: "a", KeyName: "logs"}
+
+	keys.during = func() { clock.Set(expiry) }
+	_, err := unboundtest.Encrypt(ctx, e, pii, []byte("v"))
+	wantErr(t, err, reseal.ErrEncryptionExpired)
+
+	keys.during = nil
+	keys.set("k1", fill(1))
+	_, err = unboundtest.Encrypt(ctx, e, logs, []byte("v"))
+	noErr(t, err)
+
+	keys.set("k1", fill(9))
+	_, err = unboundtest.Encrypt(ctx, e, logs, []byte("v"))
+	wantErr(t, err, reseal.ErrKeyUnavailable)
+
+	// When the deadline passes too, the error names the deadline.
+	keys.during = func() { clock.Set(later.ExpiresAt) }
+	_, err = unboundtest.Encrypt(ctx, e, logs, []byte("v"))
+	wantErr(t, err, reseal.ErrEncryptionExpired)
 }
