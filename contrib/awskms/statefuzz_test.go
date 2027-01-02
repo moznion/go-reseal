@@ -11,16 +11,15 @@ import (
 
 // FuzzProviderStates reads its input as a list of steps, two bytes each,
 // and drives a Provider that keeps two of three real keys for a minute
-// through requests, time, Purge, Forget, sweeps, a failing KMS and wrapped
+// through requests, callers that give up during their request, time, Purge, Forget, sweeps, a failing KMS and wrapped
 // keys that are withdrawn.
 //
 // It checks that the Provider answers only with the key KMS has for the
 // real key ID; that an answer without a request to KMS falls into the
 // period of an earlier request for that key, which no Purge or Forget
-// ended; that a key is usable for a seal no longer than a period after
-// its request began, and never again once it was not; and that the memory
-// never holds more keys than MaxKeys, nor a key whose period ended once
-// a sweep ran or the keys were counted.
+// ended; that a request whose caller gave up leaves its result like any other,
+// unless a Purge or a Forget overtook it; and that the memory never holds more keys than MaxKeys, nor a key
+// whose period ended once a sweep ran or the keys were counted.
 func FuzzProviderStates(f *testing.F) {
 	f.Add([]byte{0, 0, 0, 0, 1, 11, 0, 0, 1, 1, 0, 0})             // the period ends between two requests
 	f.Add([]byte{0, 0, 0, 1, 0, 2, 0, 0, 6, 0})                    // a third key takes the place of another
@@ -28,6 +27,9 @@ func FuzzProviderStates(f *testing.F) {
 	f.Add([]byte{0, 0, 4, 1, 2, 0, 0, 0, 1, 1, 4, 0, 0, 0})        // Purge while KMS fails
 	f.Add([]byte{0, 1, 3, 1, 0, 1, 3, 0, 0, 1, 6, 0, 1, 12, 6, 0}) // Forget, and a sweep at the end of the period
 	f.Add([]byte{0, 0, 1, 6, 0, 1, 1, 6, 7, 0, 1, 6, 7, 0})        // the keys are counted as their periods end
+	f.Add([]byte{0, 0x80, 0, 2, 1, 12, 0, 0x80, 0, 2})             // a caller gives up, and the next one is answered from memory
+	f.Add([]byte{0, 0xa0, 0, 1, 2, 0, 0, 0xc0, 0, 0})              // Purge and Forget overtake a request whose caller gave up
+	f.Add([]byte{4, 1, 0, 0x80, 4, 0, 0, 2, 1, 1, 0, 0xa0})        // a request fails after its caller gave up
 	f.Fuzz(func(t *testing.T, steps []byte) {
 		const period, maxKeys = time.Minute, 2
 		ids := []string{"k1", "k2", "k3"}
@@ -40,26 +42,8 @@ func FuzzProviderStates(f *testing.F) {
 			rows[id] = w
 		}
 
-		type handed struct {
-			id     string
-			usable func() bool
-			asked  time.Time // when the Resolve that returned it began
-			over   bool
-		}
-		var keys []*handed
 		requested := map[string]time.Time{} // when the last request to KMS for the key began
 		check := func() {
-			now := x.clock.Now()
-			for _, k := range keys {
-				switch usable := k.usable(); {
-				case usable && k.over:
-					t.Fatalf("%s: usable again", k.id)
-				case usable && !now.Before(k.asked.Add(period)):
-					t.Fatalf("%s: usable at %v, asked for at %v", k.id, now, k.asked)
-				case !usable:
-					k.over = true
-				}
-			}
 			if n := x.p.ResidentKeys(); n > maxKeys {
 				t.Fatalf("%d keys in memory, at most %d allowed", n, maxKeys)
 			}
@@ -83,10 +67,36 @@ func FuzzProviderStates(f *testing.F) {
 			id := ids[int(arg)%len(ids)]
 			switch op {
 			case 0: // a key is asked for
+				if arg&0x80 != 0 { // and the caller gives up when KMS is asked
+					asked := x.clock.Now()
+					asksKMS := x.giveUp(t, id, func() {
+						switch arg >> 5 & 3 {
+						case 1:
+							x.p.Purge()
+							clear(requested)
+						case 2:
+							x.p.Forget(id)
+							delete(requested, id)
+						}
+					})
+					if overtaken := arg>>5&3 == 1 || arg>>5&3 == 2; !asksKMS || overtaken {
+						break
+					}
+					// Its result answers the next caller.
+					before := x.kms.calls()
+					_, err := x.p.Resolve(ctx, id)
+					if failing := x.kms.fail != nil; x.kms.calls() != before || failing != (err != nil) {
+						t.Fatalf("%s: after a request whose caller gave up: %v, %d requests", id, err, x.kms.calls()-before)
+					}
+					if err == nil {
+						requested[id] = asked
+					}
+					break
+				}
 				asked, before := x.clock.Now(), x.kms.calls()
-				key, usable, err := x.p.ResolveRevocable(ctx, id)
+				key, err := x.p.Resolve(ctx, id)
 				if err != nil {
-					if !errors.Is(err, awskms.ErrUnavailable) || key != ([32]byte{}) || usable != nil {
+					if !errors.Is(err, awskms.ErrUnavailable) || key != ([32]byte{}) {
 						t.Fatalf("%s: %v", id, err)
 					}
 					break
@@ -99,26 +109,14 @@ func FuzzProviderStates(f *testing.F) {
 				} else if at, ok := requested[id]; !ok || !asked.Before(at.Add(period)) {
 					t.Fatalf("%s: answered at %v without a request to KMS; the last one began at %v (%v)", id, asked, at, ok)
 				}
-				// A key from memory has the period of its request.
-				keys = append(keys, &handed{id: id, usable: usable, asked: requested[id]})
 			case 1: // time passes
 				x.clock.add(time.Duration(arg) * 5 * time.Second)
 			case 2: // Purge
 				x.p.Purge()
 				clear(requested)
-				for _, k := range keys {
-					if k.usable() {
-						t.Fatalf("%s: usable after Purge", k.id)
-					}
-				}
 			case 3: // Forget
 				x.p.Forget(id)
 				delete(requested, id)
-				for _, k := range keys {
-					if k.id == id && k.usable() {
-						t.Fatalf("%s: usable after Forget", k.id)
-					}
-				}
 			case 4: // KMS fails, or works again
 				x.kms.set(func() {
 					x.kms.fail = nil
@@ -149,4 +147,41 @@ func FuzzProviderStates(f *testing.F) {
 			check()
 		}
 	})
+}
+
+// giveUp asks for a key and gives up when KMS is asked. It runs meanwhile,
+// lets KMS answer and returns when the request is over. It reports false
+// when the Provider answered without KMS.
+func (x *fixture) giveUp(t *testing.T, id string, meanwhile func()) bool {
+	t.Helper()
+	entered, release := make(chan struct{}), make(chan struct{})
+	hold := func(entered, release chan struct{}) {
+		x.kms.set(func() { x.kms.entered, x.kms.release = entered, release })
+	}
+	hold(entered, release)
+	defer hold(nil, nil)
+	ctx, leave := context.WithCancel(context.Background())
+	defer leave()
+	done := make(chan error, 1)
+	go func() { _, err := x.p.Resolve(ctx, id); done <- err }()
+	select {
+	case <-entered:
+	case err := <-done:
+		if err != nil && !errors.Is(err, awskms.ErrUnavailable) {
+			t.Fatalf("%s: %v", id, err)
+		}
+		return false
+	}
+	leave()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("%s: a caller that gave up: %v", id, err)
+	}
+	meanwhile()
+	over := x.p.InFlight(id)
+	if over == nil {
+		t.Fatalf("%s: the request ended with its caller", id)
+	}
+	close(release)
+	<-over
+	return true
 }

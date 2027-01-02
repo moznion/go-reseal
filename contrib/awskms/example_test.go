@@ -45,52 +45,27 @@ func Example() {
 	engine, err := reseal.NewStatic(reseal.StaticConfig{
 		Metadata: []reseal.KeyMetadata{{
 			KeyName: "pii", KeyID: "pii-key-001", Version: 1,
-			CanEncrypt: true, CanDecrypt: true,
-			ExpiresAt:      time.Now().Add(90 * 24 * time.Hour),
-			MaxEncryptions: 1_000_000_000,
+			Status:    reseal.KeyCurrent,
+			ExpiresAt: time.Now().Add(90 * 24 * time.Hour),
 		}},
 		Keys: keys,
-		// A test-only budget of two slots; see the reseal package for
-		// what a real one guarantees.
-		Consume: testBudget(2),
 	})
 	if err != nil {
 		panic(err)
 	}
-	scope, err := reseal.Scope{ID: "account.email.v1", KeyName: "pii"}.BoundTo("user-42")
+	email, err := engine.For(reseal.Scope{ID: "account.email.v1", KeyName: "pii"}, "user")
 	if err != nil {
 		panic(err)
 	}
-	email, err := engine.For(scope)
+	ciphertext, err := email.Encrypt(ctx, []byte("alice@example.com"), reseal.ID("user", "user-42"))
 	if err != nil {
 		panic(err)
 	}
-	ciphertext, err := email.Encrypt(ctx, []byte("alice@example.com"))
-	if err != nil {
-		panic(err)
-	}
-	plaintext, err := email.Decrypt(ctx, ciphertext)
+	plaintext, err := email.Decrypt(ctx, ciphertext, reseal.ID("user", "user-42"))
 	if err != nil {
 		panic(err)
 	}
 	fmt.Printf("%s, %d request to KMS\n", plaintext, client.calls())
 	// Output:
 	// alice@example.com, 1 request to KMS
-}
-
-// testBudget grants n slots, held in memory. It is not a production
-// implementation: the count comes back after a restart.
-func testBudget(n int) func(context.Context, reseal.UsageRequest) error {
-	remaining := make(chan struct{}, n)
-	for range n {
-		remaining <- struct{}{}
-	}
-	return func(context.Context, reseal.UsageRequest) error {
-		select {
-		case <-remaining:
-			return nil
-		default:
-			return errors.New("no usage slot left")
-		}
-	}
 }

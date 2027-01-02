@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/moznion/go-reseal"
+	"github.com/moznion/go-reseal/internal/unboundtest"
 	"github.com/moznion/go-reseal/managed"
 )
 
@@ -19,7 +20,7 @@ import (
 // Quint writes runs of the model as traces: for every step the action that
 // was taken, what it chose, and the state of the model after it. The test
 // makes the Engine take the same steps, with a store, a clock and a source
-// of usage slots it controls, and compares what the Engine holds with the
+// of real keys it controls, and compares what the Engine holds with the
 // state of the model after every step. A step the Engine cannot take, or a
 // state that differs, fails the test: the model and the code disagree.
 //
@@ -136,11 +137,11 @@ type leaseDriver struct {
 
 	refreshing chan error // the Refresh in flight, or nil
 
-	// The writer: an Encrypt that waits in Consume, or nil.
+	// The writer: an Encrypt that waits in Resolve, or nil.
 	sealing chan mbtSealed
 	cancel  context.CancelFunc
-	waiting chan struct{} // an Encrypt entered Consume
-	release chan struct{} // lets it take its slot
+	waiting chan struct{} // an Encrypt entered Resolve
+	release chan struct{} // lets it have its key
 }
 
 func newLeaseDriver(t *testing.T) *leaseDriver {
@@ -152,8 +153,8 @@ func newLeaseDriver(t *testing.T) *leaseDriver {
 	}
 	d.base = d.clock.Now()
 	e, err := managed.NewUnloadedEngine(managed.EngineConfig{
-		NoMinRevisions: true, Unbound: reseal.AllowUnbound,
-		Store: d.store, Keys: mbtKeys{}, Consume: d.consume, KeyNames: []string{"pii"},
+		NoMinRevisions: true,
+		Store:          d.store, Keys: d, KeyNames: []string{"pii"},
 		LeaseDuration: mbtLease * mbtUnit, LoadTimeout: mbtUnit,
 	}, d.clock.Now)
 	if err != nil {
@@ -164,19 +165,19 @@ func newLeaseDriver(t *testing.T) *leaseDriver {
 	return d
 }
 
-// consume is the source of usage slots: the writer waits in it, as the
+// Resolve is the source of real keys: the writer waits in it, as the
 // writer of the model waits between its check and its seal.
-func (d *leaseDriver) consume(ctx context.Context, _ reseal.UsageRequest) error {
+func (d *leaseDriver) Resolve(ctx context.Context, keyID string) ([32]byte, error) {
 	select {
 	case d.waiting <- struct{}{}:
 	case <-ctx.Done():
-		return ctx.Err()
+		return [32]byte{}, ctx.Err()
 	}
 	select {
 	case <-d.release:
-		return nil
+		return mbtKeys{}.Resolve(ctx, keyID)
 	case <-ctx.Done():
-		return ctx.Err()
+		return [32]byte{}, ctx.Err()
 	}
 }
 
@@ -202,7 +203,7 @@ func (d *leaseDriver) stop() {
 // its own, and so does altered content, so that each of them contradicts
 // every other state.
 func stateOf(revision int64, altered bool, m leaseModel) managed.KeySetState {
-	row := reseal.KeyMetadata{KeyName: "pii", KeyID: "k-genuine", Version: 1, CanDecrypt: true}
+	row := reseal.KeyMetadata{KeyName: "pii", KeyID: "k-genuine", Version: 1, Status: reseal.KeyDecryptOnly}
 	switch {
 	case altered:
 		row.KeyID = fmt.Sprintf("k-altered-%d", revision)
@@ -210,7 +211,7 @@ func stateOf(revision int64, altered bool, m leaseModel) managed.KeySetState {
 		row.KeyID = fmt.Sprintf("k-off-%d", revision)
 	}
 	if m.writable[revision] {
-		row.CanEncrypt, row.ExpiresAt, row.MaxEncryptions = true, farFuture, 1000
+		row.Status, row.ExpiresAt = reseal.KeyCurrent, farFuture
 	}
 	return managed.KeySetState{KeyName: "pii", Revision: uint64(revision), Versions: []reseal.KeyMetadata{row}}
 }
@@ -270,7 +271,7 @@ func (d *leaseDriver) step(pre, post leaseModel) error {
 		done := make(chan mbtSealed, 1)
 		d.cancel, d.sealing = cancel, done
 		go func() {
-			ct, err := d.e.Encrypt(ctx, email, []byte("value"))
+			ct, err := unboundtest.Encrypt(ctx, d.e, email, []byte("value"))
 			done <- mbtSealed{ct, err}
 		}()
 		select {
@@ -280,7 +281,7 @@ func (d *leaseDriver) step(pre, post leaseModel) error {
 			cancel()
 			return fmt.Errorf("Encrypt returned %v where the model's writer passed its check", got.err)
 		case <-timeout:
-			return errors.New("Encrypt did not reach Consume")
+			return errors.New("Encrypt did not reach Resolve")
 		}
 	case "seal":
 		d.release <- struct{}{}
@@ -300,7 +301,7 @@ func (d *leaseDriver) step(pre, post leaseModel) error {
 			return errors.New("Encrypt did not return")
 		}
 	case "abort":
-		// The slot is granted. The Engine must still not seal: it fails,
+		// The key is given out. The Engine must still not seal: it fails,
 		// or it starts over with a newer state and waits again, which the
 		// model takes as a new check.
 		d.release <- struct{}{}

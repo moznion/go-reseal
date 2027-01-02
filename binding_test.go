@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/moznion/go-reseal"
+	"github.com/moznion/go-reseal/internal/unboundtest"
 )
 
 func TestBoundToEncoding(t *testing.T) {
@@ -65,13 +66,13 @@ func TestBoundToIsInjective(t *testing.T) {
 // A value that is bound to a record opens for that record alone.
 func TestBoundValueDoesNotMoveToAnotherRecord(t *testing.T) {
 	ctx := context.Background()
-	e := mustEngine(t, newClock(), keysOf(map[string]byte{"k1": 1}), budgetOf(map[string]int{"k1": 10}), rw("pii", "k1", 1))
+	e := mustEngine(t, newClock(), keysOf(map[string]byte{"k1": 1}), rw("pii", "k1", 1))
 	purpose := reseal.Scope{ID: "account.email.v1", KeyName: "pii"}
 	alice, err := purpose.BoundTo("tenant-1", "alice")
 	noErr(t, err)
-	stored, err := e.Encrypt(ctx, alice, []byte("alice@example.com"))
+	stored, err := unboundtest.Encrypt(ctx, e, alice, []byte("alice@example.com"))
 	noErr(t, err)
-	if pt, err := e.Decrypt(ctx, alice, stored); err != nil || string(pt) != "alice@example.com" {
+	if pt, err := unboundtest.Decrypt(ctx, e, alice, stored); err != nil || string(pt) != "alice@example.com" {
 		t.Fatalf("%q, %v", pt, err)
 	}
 	for _, parts := range map[string][]string{
@@ -83,18 +84,18 @@ func TestBoundValueDoesNotMoveToAnotherRecord(t *testing.T) {
 	} {
 		other, err := purpose.BoundTo(parts...)
 		noErr(t, err)
-		_, err = e.Decrypt(ctx, other, stored)
+		_, err = unboundtest.Decrypt(ctx, e, other, stored)
 		wantErr(t, err, reseal.ErrAuthenticationFailed)
 	}
 	// Nor under the purpose without a binding, or a hand-made ID.
-	_, err = e.Decrypt(ctx, purpose, stored)
+	_, err = unboundtest.Decrypt(ctx, e, purpose, stored)
 	wantErr(t, err, reseal.ErrAuthenticationFailed)
-	_, err = e.Decrypt(ctx, reseal.Scope{ID: "account.email.v1/tenant-1/alice", KeyName: "pii"}, stored)
+	_, err = unboundtest.Decrypt(ctx, e, reseal.Scope{ID: "account.email.v1/tenant-1/alice", KeyName: "pii"}, stored)
 	wantErr(t, err, reseal.ErrAuthenticationFailed)
-	// The Cipher of a bound Scope does the same.
-	c, err := e.For(alice)
+	// A Cipher that takes the parts does the same.
+	c, err := e.For(purpose, "tenant", "user")
 	noErr(t, err)
-	if pt, err := c.Decrypt(ctx, stored); err != nil || string(pt) != "alice@example.com" {
+	if pt, err := c.Decrypt(ctx, stored, reseal.ID("tenant", "tenant-1"), reseal.ID("user", "alice")); err != nil || string(pt) != "alice@example.com" {
 		t.Fatalf("%q, %v", pt, err)
 	}
 }
@@ -146,9 +147,6 @@ func TestBoundToMatchesTheReferenceUpToTheLimit(t *testing.T) {
 		noErr(t, err)
 		if want := boundReference(purpose.ID, parts); got.ID != want || got.KeyName != "pii" {
 			t.Fatalf("%d parts: got %.80q, want %.80q", len(parts), got.ID, want)
-		}
-		if !got.Bound() {
-			t.Fatalf("%d parts: the result is not bound", len(parts))
 		}
 	}
 	// One byte beyond the limit, in the last part and in a part before it.

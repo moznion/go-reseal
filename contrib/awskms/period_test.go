@@ -36,7 +36,7 @@ func TestLateAnswerIsNotUsed(t *testing.T) {
 		x.mu.Lock()
 		causes := x.causes
 		x.mu.Unlock()
-		if len(causes) != 1 || !strings.Contains(causes[0].Error(), "after the cache period") {
+		if len(causes) != 1 || !strings.Contains(causes[0].Error(), "after the period of the key") {
 			t.Fatalf("%s: causes %v", name, causes)
 		}
 		// The next caller asks at once and receives the key.
@@ -81,8 +81,13 @@ func TestLateAnswerWithoutACache(t *testing.T) {
 		<-x.kms.entered
 		x.clock.add(c.took)
 		close(x.kms.release)
-		if err := <-done; errors.Is(err, awskms.ErrUnavailable) != c.late || (err != nil) != c.late {
-			t.Fatalf("UseWithin %v, answer after %v: %v", c.within, c.took, err)
+		select {
+		case <-x.kms.entered:
+			t.Fatalf("UseWithin %v, answer after %v: a second request", c.within, c.took)
+		case err := <-done:
+			if errors.Is(err, awskms.ErrUnavailable) != c.late || (err != nil) != c.late {
+				t.Fatalf("UseWithin %v, answer after %v: %v", c.within, c.took, err)
+			}
 		}
 		if n := x.p.HeldKeys(); n != 0 {
 			t.Fatalf("%d keys in memory without a cache", n)
@@ -95,6 +100,29 @@ func TestLateAnswerWithoutACache(t *testing.T) {
 	}
 	if _, err := awskms.NewProvider(awskms.Config{Client: &fakeKMS{}, KMSKeyID: "k", Wrapped: func(context.Context, string) ([]byte, error) { return nil, nil }, UseWithin: -1}); !errors.Is(err, awskms.ErrInvalidArgument) {
 		t.Fatalf("a negative UseWithin: %v", err)
+	}
+}
+
+// With a cache the cache period alone counts: a shorter UseWithin neither
+// refuses an answer that took longer nor ends the period of a cached key.
+func TestUseWithinIsNotReadWithACache(t *testing.T) {
+	x := newFixture(t, func(c *awskms.Config) { c.CacheDuration, c.UseWithin = time.Hour, time.Second }, "k1")
+	x.kms.entered, x.kms.release = make(chan struct{}), make(chan struct{})
+	done := make(chan error, 1)
+	go func() { _, err := x.p.Resolve(context.Background(), "k1"); done <- err }()
+	<-x.kms.entered
+	x.clock.add(time.Minute)
+	close(x.kms.release)
+	if err := <-done; err != nil {
+		t.Fatalf("an answer within the cache period: %v", err)
+	}
+	x.kms.set(func() { x.kms.entered, x.kms.release = nil, nil })
+	x.clock.add(59*time.Minute - time.Nanosecond)
+	if key, err := x.p.Resolve(context.Background(), "k1"); err != nil || key != x.key("k1") {
+		t.Fatalf("at the end of the cache period: %v", err)
+	}
+	if n := x.kms.calls(); n != 1 {
+		t.Fatalf("%d requests within the cache period, want 1", n)
 	}
 }
 
@@ -131,58 +159,51 @@ func TestWaitingCallerAsksAgainAfterALateAnswer(t *testing.T) {
 	}
 }
 
-// A caller that waited for another caller's request and receives the key
-// after its period does not use it: it asks KMS itself. The period ends
-// between the reading of the clock that accepted the answer and the one of
-// the caller that waited.
+// A caller that receives the key after its period does not use it, neither
+// the one that started the request nor one that joined it: it asks KMS
+// again. The period ends between the reading of the clock that accepted the
+// answer and the one of the caller.
 func TestWaitingCallerAsksAgainAfterThePeriod(t *testing.T) {
 	for name, tune := range map[string]func(*awskms.Config){
 		"with a cache":    func(c *awskms.Config) { c.CacheDuration = time.Minute },
 		"without a cache": func(c *awskms.Config) { c.CacheDuration, c.UseWithin = -1, time.Minute },
 	} {
-		x := newFixture(t, tune, "k1")
-		x.kms.entered, x.kms.release = make(chan struct{}), make(chan struct{})
-		ctx := context.Background()
-		first := make(chan error, 1)
-		go func() { _, err := x.p.Resolve(ctx, "k1"); first <- err }()
-		<-x.kms.entered
-		waiting := make(chan struct{}, 8)
-		type result struct {
-			usable func() bool
-			err    error
-		}
-		second := make(chan result, 1)
-		go func() {
-			key, usable, err := x.p.ResolveRevocable(waitSpy{ctx, waiting}, "k1")
-			if err == nil && key != x.key("k1") {
-				err = errors.New("another key")
+		for who, alone := range map[string]bool{"the caller that started the request": true, "the caller that joined": false} {
+			x := newFixture(t, tune, "k1")
+			entered, release := make(chan struct{}), make(chan struct{})
+			x.kms.entered, x.kms.release = entered, release
+			starting, leave := context.WithCancel(context.Background())
+			defer leave()
+			type result struct {
+				key [32]byte
+				err error
 			}
-			second <- result{usable, err}
-		}()
-		<-waiting
-		// The next reading accepts the answer in time; the period ends
-		// before the one after it, which is the waiting caller's.
-		x.clock.jumpBefore(2, 2*time.Minute)
-		close(x.kms.release)
-		if err := <-first; err != nil {
-			t.Fatalf("%s: the caller of the request, whose answer was in time: %v", name, err)
-		}
-		var got result
-		select {
-		case <-x.kms.entered: // the request of the caller that waited
-			got = <-second
-		case got = <-second:
-			t.Fatalf("%s: the caller that waited made no request of its own (%v): it used a key after its period", name, got.err)
-		}
-		if got.err != nil {
-			t.Fatalf("%s: the caller that waited: %v", name, got.err)
-		}
-		if n := x.kms.calls(); n != 2 {
-			t.Fatalf("%s: %d requests, want 2: the caller that waited used a key after its period", name, n)
-		}
-		// Its key is the one of its own request, within a period of its own.
-		if !got.usable() {
-			t.Fatalf("%s: the key of the second request is not usable", name)
+			first, second := make(chan result, 1), make(chan result, 1)
+			go func() { key, err := x.p.Resolve(starting, "k1"); first <- result{key, err} }()
+			<-entered
+			asked := first
+			if !alone {
+				waiting := make(chan struct{}, 8)
+				go func() {
+					key, err := x.p.Resolve(waitSpy{context.Background(), waiting}, "k1")
+					second <- result{key, err}
+				}()
+				<-waiting
+				leave()
+				<-first
+				asked = second
+			}
+			x.kms.set(func() { x.kms.entered, x.kms.release = nil, nil })
+			// The next reading accepts the answer in time; the period
+			// ends before the one after it.
+			x.clock.jumpBefore(2, 2*time.Minute)
+			close(release)
+			if r := <-asked; r.err != nil || r.key != x.key("k1") {
+				t.Fatalf("%s, %s: %v", name, who, r.err)
+			}
+			if n := x.kms.calls(); n != 2 {
+				t.Fatalf("%s, %s: %d requests, want 2: a key was used after its period", name, who, n)
+			}
 		}
 	}
 }
@@ -383,8 +404,63 @@ func TestForget(t *testing.T) {
 	}
 }
 
-// The key of a request that was in flight when Forget ran reaches its
-// caller but is not kept.
+// The key of a request that was in flight when Purge or Forget ran is not
+// used: its caller, and one that waited for it, ask KMS again, and fail when
+// KMS no longer allows the key.
+func TestOvertakenRequestIsNotUsed(t *testing.T) {
+	for name, erase := range map[string]func(x *fixture){
+		"Purge":  func(x *fixture) { x.p.Purge() },
+		"Forget": func(x *fixture) { x.p.Forget("k1") },
+	} {
+		for _, disabled := range []bool{false, true} {
+			for _, cache := range []time.Duration{time.Minute, -1} {
+				x := newFixture(t, func(c *awskms.Config) { c.CacheDuration = cache }, "k1")
+				entered, release := make(chan struct{}), make(chan struct{})
+				x.kms.entered, x.kms.release = entered, release
+				ctx := context.Background()
+				type result struct {
+					key [32]byte
+					err error
+				}
+				done := make(chan result, 2)
+				resolve := func(ctx context.Context) {
+					key, err := x.p.Resolve(ctx, "k1")
+					done <- result{key, err}
+				}
+				go resolve(ctx)
+				<-entered
+				waiting := make(chan struct{}, 8)
+				go resolve(waitSpy{ctx, waiting})
+				<-waiting
+				erase(x)
+				x.kms.set(func() {
+					x.kms.entered, x.kms.release = nil, nil
+					if disabled {
+						x.kms.failFrom = 2
+					}
+				})
+				close(release)
+				for range 2 {
+					r := <-done
+					if disabled {
+						unavailable(t, name, r.key, r.err)
+					} else if r.err != nil || r.key != x.key("k1") {
+						t.Fatalf("%s: %v", name, r.err)
+					}
+				}
+				if n := x.kms.calls(); n < 2 {
+					t.Fatalf("%s: %d requests: the key from before was used", name, n)
+				}
+				if n := x.p.ResidentKeys(); disabled && n != 0 {
+					t.Fatalf("%s: %d keys in memory", name, n)
+				}
+			}
+		}
+	}
+}
+
+// The caller of a request that was in flight when Forget ran receives the
+// key of a second request.
 func TestForgetCoversARequestInFlight(t *testing.T) {
 	x := newFixture(t, nil, "k1")
 	ctx := context.Background()
@@ -394,13 +470,17 @@ func TestForgetCoversARequestInFlight(t *testing.T) {
 	<-x.kms.entered
 	x.p.Forget("k1")
 	close(x.kms.release)
+	select {
+	case <-x.kms.entered: // the second request
+	case err := <-done:
+		t.Fatalf("the caller got the key from before Forget: %v", err)
+	}
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	if n := x.p.ResidentKeys(); n != 0 {
-		t.Fatalf("%d keys in memory after Forget", n)
+	if n := x.p.ResidentKeys(); n != 1 {
+		t.Fatalf("%d keys in memory after the second request", n)
 	}
-	x.kms.set(func() { x.kms.entered, x.kms.release = nil, nil })
 	if _, err := x.p.Resolve(ctx, "k1"); err != nil || x.kms.calls() != 2 {
 		t.Fatalf("after Forget: %v, %d requests, want 2", err, x.kms.calls())
 	}

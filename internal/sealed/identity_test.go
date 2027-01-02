@@ -16,49 +16,41 @@ func unavailable(t *testing.T, what string, err error) {
 	}
 }
 
-// A real key ID keeps its key and a key keeps its real key ID.
+// A real key ID keeps its key; two real key IDs may have the same one.
 func TestKeyRegistry(t *testing.T) {
 	var r sealed.KeyRegistry
-	a, b, c := [32]byte{1}, [32]byte{2}, [32]byte{3}
+	a, b := [32]byte{1}, [32]byte{2}
 	for range 2 {
-		if err := r.Check("k1", &a); err != nil {
-			t.Fatal(err)
+		for id, key := range map[string]*[32]byte{"k1": &a, "k2": &b, "k3": &a} {
+			if err := r.Check(id, sealed.FingerprintOf(key)); err != nil {
+				t.Fatalf("%s: %v", id, err)
+			}
 		}
-		if err := r.Check("k2", &b); err != nil {
-			t.Fatal(err)
-		}
 	}
-	unavailable(t, "another key for k1", r.Check("k1", &b))
-	unavailable(t, "another key for k1, unknown so far", r.Check("k1", &c))
-	unavailable(t, "the key of k1 for a new ID", r.Check("k3", &a))
-	// What was refused is not recorded.
-	if err := r.Check("k3", &c); err != nil {
-		t.Fatalf("k3 after a refusal: %v", err)
-	}
-	if err := r.Check("k1", &a); err != nil {
-		t.Fatalf("k1 after refusals: %v", err)
-	}
+	unavailable(t, "the key of k2 for k1", r.Check("k1", sealed.FingerprintOf(&b)))
 	// Keys that differ in one bit are different keys.
-	d := a
-	d[31] ^= 1
-	if err := r.Check("k4", &d); err != nil {
-		t.Fatal(err)
+	c := a
+	c[31] ^= 1
+	unavailable(t, "an unknown key for k1", r.Check("k1", sealed.FingerprintOf(&c)))
+	// What was refused is not recorded.
+	if err := r.Check("k1", sealed.FingerprintOf(&a)); err != nil {
+		t.Fatalf("k1 after refusals: %v", err)
 	}
 }
 
-// Under concurrent use one of two IDs with the same key wins, and stays
-// the only one.
+// Under concurrent use one of two keys for the same ID wins, and stays the
+// only one.
 func TestKeyRegistryConcurrently(t *testing.T) {
 	for range 200 {
 		var r sealed.KeyRegistry
-		key := [32]byte{7}
+		keys := [2][32]byte{{7}, {8}}
 		var wg sync.WaitGroup
 		errs := make([]error, 8)
 		for i := range errs {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				errs[i] = r.Check([]string{"k1", "k2"}[i%2], &key)
+				errs[i] = r.Check("k1", sealed.FingerprintOf(&keys[i%2]))
 			}()
 		}
 		wg.Wait()

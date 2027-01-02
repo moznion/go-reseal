@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # Builds what a release of one module publishes, from the commit that is
 # checked out: the source of the module, its SBOM (CycloneDX) and their
-# SHA-256 sums.
+# SHA-256 sums. For the root module also the WebAssembly module of the
+# directory wasm and the licenses of the code in it.
 #
 #   release-assets.sh <module directory> <version> <output directory>
 #
-# The same commit gives the same source archive.
+# The same commit gives the same source archive and, with the same version
+# of Go, the same WebAssembly module.
 set -euo pipefail
 
 if [ "$#" -ne 3 ]; then
@@ -35,5 +37,19 @@ git archive --format=tar --prefix="$base/" HEAD -- "$dir" | gzip -n > "$out/$bas
 (cd "$dir" && go run github.com/CycloneDX/cyclonedx-gomod/cmd/cyclonedx-gomod@v1.12.0 \
   mod -json -licenses -type library -std -output "$out/$base.cdx.json" .)
 
-(cd "$out" && shasum -a 256 "$base.tar.gz" "$base.cdx.json" > "$base.sha256")
+files=("$base.tar.gz" "$base.cdx.json")
+if [ "$dir" = . ]; then
+  wasm/build.sh "$out/$base.wasm"
+  # The module holds the runtime and the standard library of Go, whose
+  # license asks for its text beside a binary.
+  {
+    printf 'reseal (https://github.com/moznion/go-reseal)\n\n'
+    cat LICENSE
+    printf '\n\nThe Go runtime and standard library (https://go.dev)\n\n'
+    cat "$(go env GOROOT)/LICENSE"
+  } > "$out/$base.wasm.licenses.txt"
+  files+=("$base.wasm" "$base.wasm.licenses.txt")
+fi
+
+(cd "$out" && shasum -a 256 "${files[@]}" > "$base.sha256")
 echo "$base"

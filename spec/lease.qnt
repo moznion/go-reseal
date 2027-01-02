@@ -10,9 +10,9 @@
 // Revision, extends the lease for the same one, and ignores a lower one. The
 // lease runs from the start of the refresh.
 //
-// The writer checks the applied state, waits (for the key and for its usage
-// slot), and seals only if the state it checked is still the applied one,
-// still allows encryption and still has a lease.
+// The writer checks the applied state, waits for the key, and seals only if
+// the state it checked is still the applied one, still allows encryption and
+// still has a lease.
 //
 // A Revision of the store can be off the history of the key set, as a state
 // that maps a known generation to another real key is. Such a Revision and

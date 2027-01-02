@@ -4,7 +4,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/moznion/go-reseal"
+	"github.com/moznion/go-reseal/internal/unboundtest"
 	"github.com/moznion/go-reseal/managed"
 )
 
@@ -13,8 +13,7 @@ import (
 func TestMinRevisions(t *testing.T) {
 	start := func(store *fakeStore, min map[string]uint64) (*managed.Engine, error) {
 		return managed.NewEngineWithClock(ctx, managed.EngineConfig{
-			Unbound: reseal.AllowUnbound,
-			Store:   store, Keys: engineKeys, Consume: newCounter(map[string]int{"k1": 10, "k2": 10}).Consume,
+			Store: store, Keys: engineKeys,
 			KeyNames: []string{"pii"}, MinRevisions: min,
 			LeaseDuration: lease, LoadTimeout: loadTimeout,
 		}, newClock().Now)
@@ -49,8 +48,8 @@ func TestMinRevisions(t *testing.T) {
 	// lowest Revision.
 	unanchored := func(min map[string]uint64) (*managed.Engine, error) {
 		return managed.NewEngineWithClock(ctx, managed.EngineConfig{
-			Unbound: reseal.AllowUnbound, NoMinRevisions: true, MinRevisions: min,
-			Store: store, Keys: engineKeys, Consume: newCounter(map[string]int{"k2": 10}).Consume,
+			NoMinRevisions: true, MinRevisions: min,
+			Store: store, Keys: engineKeys,
 			KeyNames: []string{"pii"}, LeaseDuration: lease, LoadTimeout: loadTimeout,
 		}, newClock().Now)
 	}
@@ -86,7 +85,7 @@ func TestMinRevisions(t *testing.T) {
 	if err := e2.Refresh(ctx); err != nil {
 		t.Fatal(err)
 	}
-	_, err = e2.Encrypt(ctx, email, []byte("v"))
+	_, err = unboundtest.Encrypt(ctx, e2, email, []byte("v"))
 	if err != nil {
 		t.Fatal(err)
 	}

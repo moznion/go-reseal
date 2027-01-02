@@ -22,6 +22,37 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # The root module has most of the mutations, and each runs all of its
+  # tests, so they are divided among jobs that run side by side.
+  mutate-root:
+    name: mutate (., part ${{ matrix.part }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+      # Job i of n takes every nth mutation of the list, beginning with the
+      # ith; the command leaves out those of the other modules. Both numbers
+      # come from the matrix as it runs, so that a change of its length
+      # leaves no mutation out.
+      - name: Seed each bug of this part and require a failing test
+        env:
+          INDEX: ${{ strategy.job-index }}
+          TOTAL: ${{ strategy.job-total }}
+        run: |
+          jq --argjson i "$INDEX" --argjson n "$TOTAL" \
+            '[to_entries[] | select(.key % $n == $i) | .value]' \
+            internal/mutate/mutations.json > "$RUNNER_TEMP/mutations.json"
+          go run ./internal/mutate -list "$RUNNER_TEMP/mutations.json" -module .
+
   mutate:
     name: mutate (${{ matrix.module }})
     runs-on: ubuntu-latest
@@ -30,11 +61,9 @@ jobs:
       fail-fast: false
       matrix:
         module:
-          - "."
           - contrib/awskms
-          - contrib/sqlite/integration
+          - contrib/postgres
           - contrib/postgres/integration
-          - contrib/mysql
     services:
       postgres:
         # postgres:16, pinned to its content.
@@ -48,27 +77,15 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
-      mysql:
-        # mysql:8.4, pinned to its content.
-        image: mysql@sha256:40cbe63f35f4ebcf8261d4bf3eceabce8a7d0043fef38b36315206a0c91a60ea
-        env:
-          MYSQL_ROOT_PASSWORD: test
-        ports:
-          - 3306:3306
-        options: >-
-          --health-cmd "mysqladmin ping -h 127.0.0.1 -uroot -ptest"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 20
     env:
       # Without a database the tests would be skipped, and a mutation of
       # the SQL would survive for that reason alone.
       RESEAL_REQUIRE_POSTGRES: "1"
       RESEAL_TEST_POSTGRES_DSN: postgres://postgres:test@127.0.0.1:5432/postgres?sslmode=disable
-      RESEAL_REQUIRE_MYSQL: "1"
-      RESEAL_TEST_MYSQL_DSN: root:test@tcp(127.0.0.1:3306)/
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: stable

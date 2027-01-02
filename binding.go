@@ -19,12 +19,15 @@ const boundPrefix = "reseal/bound/v1:"
 //
 //	scope, err := reseal.Scope{ID: "account.email.v1", KeyName: "pii"}.BoundTo(tenantID, userID)
 //
+// Engine.For builds this Scope for every call from the identifiers of the
+// record, so that most callers never call BoundTo.
+//
 // Use identifiers that never change for the record. The parts are
 // authenticated, not hidden, and not stored: the reader supplies them
 // again. The ID of the result holds the purpose and every part with its
 // length, so that no two different lists of parts give the same ID, and
 // begins with "reseal/bound/v1:"; do not begin the ID of a purpose that
-// way.
+// way. FORMAT.md in the repository defines the encoding byte by byte.
 //
 // A binding does not detect an older value of the same record that is put
 // back. To detect that, add a part that the storage cannot set back, such
@@ -97,68 +100,3 @@ func writeField(id *strings.Builder, part string) {
 	id.WriteString(part)
 	id.WriteByte(',')
 }
-
-// Bound reports whether BoundTo built the ID of s: a purpose and one or
-// more parts, each with its length, of which at least one is not empty.
-func (s Scope) Bound() bool {
-	rest, ok := strings.CutPrefix(s.ID, boundPrefix)
-	if !ok {
-		return false
-	}
-	fields, identified := 0, false
-	for rest != "" {
-		digits, after, ok := strings.Cut(rest, ":")
-		if !ok || digits == "" || (len(digits) > 1 && digits[0] == '0') {
-			return false
-		}
-		n, err := strconv.Atoi(digits)
-		// Atoi accepts a sign; a length BoundTo wrote has none.
-		if err != nil || digits[0] < '0' || digits[0] > '9' || n >= len(after) || after[n] != ',' {
-			return false
-		}
-		rest = after[n+1:]
-		identified = identified || (fields > 0 && n > 0)
-		fields++
-	}
-	// The purpose, which is not empty, and a part that is not empty.
-	return identified && !strings.HasPrefix(s.ID, boundPrefix+"0:")
-}
-
-// UnboundScopes says what an Engine does with a Scope that BoundTo did not
-// build. With such a Scope every record of a purpose shares one binding:
-// whoever can write the storage can copy the stored value of one record to
-// another record of the same purpose, and it decrypts there.
-type UnboundScopes int
-
-const (
-	// RefuseUnbound refuses every operation with a Scope that BoundTo did
-	// not build, with ErrInvalidScope. It is the zero value.
-	RefuseUnbound UnboundScopes = iota
-	// DecryptUnbound lets Decrypt and NeedsRotation use such a Scope, and
-	// refuses Encrypt and Reencrypt: for reading the values that were
-	// stored without a binding while they are encrypted again under a
-	// Scope of BoundTo.
-	DecryptUnbound
-	// AllowUnbound allows such a Scope everywhere: for values that belong
-	// to no record, and for callers that bind the record in the ID
-	// themselves.
-	AllowUnbound
-)
-
-// Allows reports whether the policy lets an operation use scope; sealing
-// says whether the operation encrypts. It serves the Engines of this
-// module.
-func (u UnboundScopes) Allows(scope Scope, sealing bool) bool {
-	switch {
-	case scope.Bound():
-		return true
-	case u == AllowUnbound:
-		return true
-	case u == DecryptUnbound:
-		return !sealing
-	}
-	return false
-}
-
-// Valid reports whether u is one of the three policies.
-func (u UnboundScopes) Valid() bool { return u >= RefuseUnbound && u <= AllowUnbound }

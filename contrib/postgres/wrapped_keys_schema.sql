@@ -15,7 +15,11 @@
 -- owner.
 --
 -- A process that resolves real keys only reads the table: give it SELECT
--- and nothing else. The administrator needs INSERT.
+-- and nothing else. The administrator needs SELECT and INSERT.
+--
+-- The trigger functions run with the privileges of whoever writes. Each has
+-- a search_path of its own, so that a function or an operator that somebody
+-- else created in a schema of the writer's search_path is not run.
 CREATE TABLE encryption_wrapped_keys (
     -- The real key. Use the key_id of encryption_key_versions.
     key_id text NOT NULL CHECK (key_id <> ''),
@@ -26,14 +30,15 @@ CREATE TABLE encryption_wrapped_keys (
 
 -- The table is found through the trigger's own table, not through the
 -- search path of whoever writes.
-CREATE FUNCTION reseal_guard_wrapped_key() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE FUNCTION reseal_guard_wrapped_key() RETURNS trigger LANGUAGE plpgsql
+    SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
     newest bigint;
 BEGIN
     IF TG_OP <> 'INSERT' THEN
         RAISE EXCEPTION 'reseal: a wrapped key cannot be changed or deleted; insert the next wrapping instead';
     END IF;
-    EXECUTE format('SELECT max(wrapping) FROM %I.%I WHERE key_id = $1', TG_TABLE_SCHEMA, TG_TABLE_NAME)
+    EXECUTE pg_catalog.format('SELECT max(wrapping) FROM %I.%I WHERE key_id = $1', TG_TABLE_SCHEMA, TG_TABLE_NAME)
         INTO newest USING NEW.key_id;
     IF NEW.wrapping <> coalesce(newest, 0) + 1 THEN
         RAISE EXCEPTION 'reseal: the wrapping of a wrapped key must be the next one of its real key';
@@ -46,7 +51,8 @@ CREATE TRIGGER encryption_wrapped_keys_guard
     BEFORE INSERT OR UPDATE OR DELETE ON encryption_wrapped_keys
     FOR EACH ROW EXECUTE FUNCTION reseal_guard_wrapped_key();
 
-CREATE FUNCTION reseal_refuse_wrapped_key_truncate() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE FUNCTION reseal_refuse_wrapped_key_truncate() RETURNS trigger LANGUAGE plpgsql
+    SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
     RAISE EXCEPTION 'reseal: the wrapped keys cannot be truncated';
 END

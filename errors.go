@@ -8,24 +8,27 @@ import (
 
 // Error classes. Every error returned by this package matches exactly one of
 // these sentinels, [context.Canceled] or [context.DeadlineExceeded] with
-// [errors.Is]. Errors returned by a [KeyProvider] or by StaticConfig.Consume
-// are never wrapped or quoted, because they may carry secrets.
+// [errors.Is]. Errors returned by a [KeyProvider] are never wrapped or
+// quoted, because they may carry secrets.
 var (
 	// ErrInvalidConfig reports a StaticConfig rejected by NewStatic.
 	ErrInvalidConfig = errors.New("reseal: invalid configuration")
-	// ErrInvalidScope reports a Scope that BoundTo did not build where the
-	// Engine requires one, a Scope whose ID or KeyName is malformed, or
-	// whose KeyName is not in the ledger.
+	// ErrInvalidScope reports a Scope whose ID or KeyName is malformed or
+	// whose KeyName is not in the ledger, names given to Engine.For that
+	// are missing, empty or repeated, and a record whose identifiers are
+	// all empty, malformed or not exactly those the Cipher takes.
 	ErrInvalidScope = errors.New("reseal: invalid scope")
-	// ErrInvalidFormat reports a ciphertext with an unknown format version,
-	// an unknown scheme ID or the reserved generation 0.
+	// ErrInvalidFormat reports a ciphertext with an unknown format version
+	// or the reserved generation 0.
 	ErrInvalidFormat = errors.New("reseal: invalid ciphertext format")
 	// ErrInvalidLength reports a plaintext above the size limit or a
-	// ciphertext whose length is impossible for its scheme.
+	// ciphertext whose length is impossible for a stored value.
 	ErrInvalidLength = errors.New("reseal: invalid length")
 	// ErrKeyUnavailable reports that no usable key exists for the operation:
 	// the key set has no encryption key, the generation is unknown or not
-	// allowed to decrypt, or the KeyProvider failed.
+	// allowed to decrypt, or the KeyProvider failed, returned a key of 32
+	// zero bytes or, for encryption, another key than the KeyID sealed with
+	// before.
 	ErrKeyUnavailable = errors.New("reseal: key unavailable")
 	// ErrEncryptionExpired reports that the encryption deadline of the
 	// current key has been reached. Decryption is not affected.
@@ -33,8 +36,6 @@ var (
 	// ErrAuthenticationFailed reports a ciphertext that does not authenticate
 	// under the given Scope and the key of the generation it names.
 	ErrAuthenticationFailed = errors.New("reseal: authentication failed")
-	// ErrUsageDenied reports that StaticConfig.Consume refused a usage slot.
-	ErrUsageDenied = errors.New("reseal: usage denied")
 )
 
 func errorf(class error, format string, args ...any) error {

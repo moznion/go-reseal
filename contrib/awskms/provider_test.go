@@ -41,6 +41,7 @@ type fakeKMS struct {
 	generates int
 	inputs    []*kms.DecryptInput
 	fail      error
+	failFrom  int              // when set, Decrypt fails from this request on
 	failKey   map[string]error // failures of single KMS keys
 	plaintext []byte           // when set, Decrypt returns it
 	entered   chan struct{}    // when set, Decrypt announces itself here
@@ -79,7 +80,7 @@ func (f *fakeKMS) Decrypt(ctx context.Context, in *kms.DecryptInput, _ ...func(*
 	f.mu.Lock()
 	f.decrypts++
 	f.inputs = append(f.inputs, in)
-	entered, release := f.entered, f.release
+	entered, release, n := f.entered, f.release, f.decrypts
 	f.mu.Unlock()
 	if entered != nil {
 		entered <- struct{}{}
@@ -95,6 +96,9 @@ func (f *fakeKMS) Decrypt(ctx context.Context, in *kms.DecryptInput, _ ...func(*
 	defer f.mu.Unlock()
 	if f.fail != nil {
 		return nil, f.fail
+	}
+	if f.failFrom != 0 && n >= f.failFrom {
+		return nil, errors.New("DisabledException: " + detail)
 	}
 	if err := f.failKey[aws.ToString(in.KeyId)]; err != nil {
 		return nil, err
@@ -271,6 +275,7 @@ func TestProviderArguments(t *testing.T) {
 		"empty name":         {Client: &fakeKMS{}, KMSKeyID: kmsKey, Wrapped: wrapped, Context: map[string]string{"": "x"}},
 		"invalid UTF-8 name": {Client: &fakeKMS{}, KMSKeyID: kmsKey, Wrapped: wrapped, Context: map[string]string{"a\xff": "x"}},
 		"invalid UTF-8":      {Client: &fakeKMS{}, KMSKeyID: kmsKey, Wrapped: wrapped, Context: map[string]string{"a": "\xff"}},
+		"negative timeout":   {Client: &fakeKMS{}, KMSKeyID: kmsKey, Wrapped: wrapped, RequestTimeout: -1},
 	} {
 		if p, err := awskms.NewProvider(cfg); !errors.Is(err, awskms.ErrInvalidArgument) || p != nil {
 			t.Errorf("%s: %v", name, err)
@@ -575,8 +580,9 @@ func TestWaitingCallersShareTheResult(t *testing.T) {
 	}
 }
 
-// A caller whose context ends gets the context's error, does not start a
-// hold, and whoever waited for its request asks KMS itself.
+// A caller whose context ends gets the context's error at once. The request
+// it started goes on: whoever waited for it receives its key, and nothing is
+// reported as a failure.
 func TestCanceledCaller(t *testing.T) {
 	x := newFixture(t, nil, "k1")
 	x.kms.entered, x.kms.release = make(chan struct{}), make(chan struct{})
@@ -590,26 +596,29 @@ func TestCanceledCaller(t *testing.T) {
 		firstDone <- err
 	}()
 	<-x.kms.entered
+	joined := make(chan struct{})
 	secondDone := make(chan error, 1)
 	go func() {
-		key, err := x.p.Resolve(context.Background(), "k1")
+		key, err := x.p.Resolve(waitSpy{context.Background(), joined}, "k1")
 		if err == nil && key != x.key("k1") {
 			err = errors.New("another key")
 		}
 		secondDone <- err
 	}()
-	time.Sleep(20 * time.Millisecond) // the second caller waits for the first
+	<-joined
 	cancel()
 	if err := <-firstDone; !errors.Is(err, context.Canceled) {
 		t.Fatalf("the canceled caller: %v", err)
 	}
-	<-x.kms.entered // the second caller asks itself
 	close(x.kms.release)
 	if err := <-secondDone; err != nil {
 		t.Fatalf("the waiting caller: %v", err)
 	}
+	if n := x.kms.calls(); n != 1 || x.reads() != 1 {
+		t.Fatalf("%d requests, %d reads, want 1", n, x.reads())
+	}
 	if len(x.causes) != 0 {
-		t.Fatalf("a canceled request was reported as a failure: %v", x.causes)
+		t.Fatalf("a canceled caller was reported as a failure: %v", x.causes)
 	}
 
 	// A waiting caller whose own context ends stops waiting.
@@ -877,7 +886,8 @@ func TestPreviousKMSKeysAreAskedAfterAnyFailure(t *testing.T) {
 		}
 	}
 
-	// A caller whose context ended is not answered by the next KMS key.
+	// A caller that gives up does not end the search: the next KMS key
+	// unwraps the key for the cache.
 	z := newFixture(t, both, "k1")
 	z.kms.entered, z.kms.release = make(chan struct{}), make(chan struct{})
 	canceled, cancel := context.WithCancel(ctx)
@@ -888,64 +898,34 @@ func TestPreviousKMSKeysAreAskedAfterAnyFailure(t *testing.T) {
 	}()
 	<-z.kms.entered
 	cancel()
-	if err := <-done; !errors.Is(err, context.Canceled) || z.kms.calls() != 1 {
-		t.Fatalf("%v, %d requests", err, z.kms.calls())
-	}
-}
-
-// A Wrapped or a client that panics ends the request for everybody: the
-// panic reaches its caller, and the real key can be asked for again.
-func TestPanicDoesNotBlockTheKey(t *testing.T) {
-	x := newFixture(t, nil, "k1")
-	x.kms.entered, x.kms.release = make(chan struct{}), make(chan struct{})
-	panicking := true
-	inner := x.kms
-	p, err := awskms.NewProvider(awskms.Config{Client: inner, KMSKeyID: kmsKey, Context: map[string]string{"env": "test"},
-		Wrapped: func(context.Context, string) ([]byte, error) {
-			if panicking {
-				<-x.kms.release
-				panic("wrapped failed: " + detail)
-			}
-			return bytes.Clone(x.store["k1"]), nil
-		}})
-	if err != nil {
+	if err := <-done; !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
-	p.SetClock(x.clock.Now)
-	caught := make(chan any, 1)
-	go func() {
-		defer func() { caught <- recover() }()
-		_, _ = p.Resolve(context.Background(), "k1")
-	}()
-	waiting := make(chan struct{})
-	waiter := make(chan error, 1)
-	go func() {
-		// Wait until the first caller leads the request.
-		for p.Pending("k1") == false {
-			time.Sleep(time.Millisecond)
-		}
-		_, err := p.Resolve(waitSpy{context.Background(), waiting}, "k1")
-		waiter <- err
-	}()
-	<-waiting
-	close(x.kms.release)
-	if got := <-caught; got == nil {
-		t.Fatal("the panic did not reach the caller")
+	over := z.p.InFlight("k1")
+	close(z.kms.release)
+	<-z.kms.entered // the request that names the previous KMS key
+	<-over
+	if key, err := z.p.Resolve(ctx, "k1"); err != nil || key != z.key("k1") || z.kms.calls() != 2 {
+		t.Fatalf("%v, %d requests", err, z.kms.calls())
 	}
-	if err := <-waiter; !errors.Is(err, awskms.ErrUnavailable) {
-		t.Fatalf("the waiting caller: %v", err)
-	}
-	// After the hold the key is asked for again, and resolves.
-	panicking = false
-	x.kms.set(func() { x.kms.entered, x.kms.release = nil, nil })
-	x.clock.add(awskms.FailureHold)
-	if key, err := p.Resolve(context.Background(), "k1"); err != nil || key != x.key("k1") {
-		t.Fatalf("after the panic: %v", err)
+
+	// The end of the request's time does: the next KMS key is not asked.
+	late := newFixture(t, func(c *awskms.Config) {
+		both(c)
+		c.RequestTimeout = time.Millisecond
+		inner := c.Wrapped
+		c.Wrapped = func(ctx context.Context, id string) ([]byte, error) { <-ctx.Done(); return inner(ctx, id) }
+	}, "k1")
+	late.kms.release = make(chan struct{})
+	key, err = late.p.Resolve(ctx, "k1")
+	unavailable(t, "no answer in time", key, err)
+	if n := late.kms.calls(); n != 1 {
+		t.Fatalf("%d requests, want 1", n)
 	}
 }
 
-// A key that was asked for before a purge reaches its callers but is not
-// kept: the next caller asks KMS again.
+// A key that was asked for before a purge is not used: its caller asks KMS
+// again, and that key is kept.
 func TestPurgeCoversARequestInFlight(t *testing.T) {
 	x := newFixture(t, nil, "k1", "k2")
 	ctx := context.Background()
@@ -962,16 +942,21 @@ func TestPurgeCoversARequestInFlight(t *testing.T) {
 		done <- err
 	}()
 	<-x.kms.entered
+	before := x.kms.calls()
 	x.p.Purge()
 	close(x.kms.release)
+	select {
+	case <-x.kms.entered: // the second request for k1
+	case err := <-done:
+		t.Fatalf("the caller of the purged request made no other one: %v", err)
+	}
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	if n := x.p.HeldKeys(); n != 0 {
-		t.Fatalf("%d keys in memory after the purge", n)
+	if n := x.p.HeldKeys(); n != 1 {
+		t.Fatalf("%d keys in memory after the second request", n)
 	}
 	x.kms.set(func() { x.kms.entered, x.kms.release = nil, nil })
-	before := x.kms.calls()
 	for _, id := range []string{"k1", "k2"} {
 		if _, err := x.p.Resolve(ctx, id); err != nil {
 			t.Fatal(err)
@@ -1012,7 +997,9 @@ func TestPurgeEndsTheFailureHold(t *testing.T) {
 
 // A Resolve that begins after a purge does not take the result of a request
 // from before it, key or failure: it waits until that request is over and
-// asks KMS itself. What it obtains stays in the cache.
+// takes the one of a request after the purge, its own or that of the caller
+// from before, whose key was not used. What KMS answers then stays in the
+// cache.
 func TestCallerAfterPurgeAsksAgain(t *testing.T) {
 	for name, fail := range map[string]bool{"key": false, "failure": true} {
 		x := newFixture(t, nil, "k1")
@@ -1036,14 +1023,21 @@ func TestCallerAfterPurgeAsksAgain(t *testing.T) {
 		go resolve(waitSpy{context.Background(), waiting}, after)
 		<-waiting
 		close(x.kms.release)
-		if err := <-before; fail != errors.Is(err, awskms.ErrUnavailable) || (!fail && err != nil) {
-			t.Fatalf("%s: the request from before the purge: %v", name, err)
+		if fail {
+			if err := <-before; !errors.Is(err, awskms.ErrUnavailable) {
+				t.Fatalf("%s: the request from before the purge: %v", name, err)
+			}
 		}
 		x.kms.set(func() { x.kms.fail = nil })
 		select {
 		case <-x.kms.entered:
 		case err := <-after:
-			t.Fatalf("%s: the caller after the purge got %v without a request of its own", name, err)
+			t.Fatalf("%s: the caller after the purge got %v without another request", name, err)
+		}
+		if !fail {
+			if err := <-before; err != nil {
+				t.Fatalf("%s: the caller from before the purge: %v", name, err)
+			}
 		}
 		if err := <-after; err != nil {
 			t.Fatalf("%s: the caller after the purge: %v", name, err)

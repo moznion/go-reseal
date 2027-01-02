@@ -96,72 +96,17 @@ func (k *testKeys) TotalCalls() int {
 	return n
 }
 
-// testBudget is a test-only finite allotment per real key ID. It records the
-// number of Consume calls and of granted slots.
-type testBudget struct {
-	mu        sync.Mutex
-	remaining map[string]int
-	consumed  map[string]int
-	calls     int
-	hook      func()
-}
-
-func budgetOf(m map[string]int) *testBudget {
-	b := &testBudget{remaining: map[string]int{}, consumed: map[string]int{}}
-	for id, n := range m {
-		b.remaining[id] = n
-	}
-	return b
-}
-
-func (b *testBudget) Consume(ctx context.Context, req reseal.UsageRequest) error {
-	keyID := req.KeyID
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.calls++
-	if req.MaxEncryptions == 0 {
-		return errors.New("test: request without a declared limit")
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if b.remaining[keyID] <= 0 {
-		return errors.New("test: budget exhausted")
-	}
-	b.remaining[keyID]--
-	b.consumed[keyID]++
-	if b.hook != nil {
-		b.hook()
-	}
-	return nil
-}
-
-func (b *testBudget) Consumed(keyID string) int {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.consumed[keyID]
-}
-
-func (b *testBudget) Calls() int {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.calls
-}
-
 func rw(name, keyID string, version uint32) reseal.KeyMetadata {
-	return reseal.KeyMetadata{KeyName: name, KeyID: keyID, Version: version, CanEncrypt: true, CanDecrypt: true, ExpiresAt: expiry, MaxEncryptions: 1 << 32}
+	return reseal.KeyMetadata{KeyName: name, KeyID: keyID, Version: version, Status: reseal.KeyCurrent, ExpiresAt: expiry}
 }
 
 func ro(name, keyID string, version uint32) reseal.KeyMetadata {
-	return reseal.KeyMetadata{KeyName: name, KeyID: keyID, Version: version, CanDecrypt: true}
+	return reseal.KeyMetadata{KeyName: name, KeyID: keyID, Version: version, Status: reseal.KeyDecryptOnly}
 }
 
-func mustEngine(t testing.TB, clock *fakeClock, keys reseal.KeyProvider, budget *testBudget, rows ...reseal.KeyMetadata) *reseal.Engine {
+func mustEngine(t testing.TB, clock *fakeClock, keys reseal.KeyProvider, rows ...reseal.KeyMetadata) *reseal.Engine {
 	t.Helper()
-	cfg := reseal.StaticConfig{Unbound: reseal.AllowUnbound, Metadata: rows, Keys: keys}
-	if budget != nil {
-		cfg.Consume = budget.Consume
-	}
+	cfg := reseal.StaticConfig{Metadata: rows, Keys: keys}
 	e, err := reseal.NewStaticWithClock(cfg, clock.Now)
 	if err != nil {
 		t.Fatalf("NewStatic: %v", err)
@@ -172,7 +117,7 @@ func mustEngine(t testing.TB, clock *fakeClock, keys reseal.KeyProvider, budget 
 var errorClasses = []error{
 	reseal.ErrInvalidConfig, reseal.ErrInvalidScope, reseal.ErrInvalidFormat,
 	reseal.ErrInvalidLength, reseal.ErrKeyUnavailable, reseal.ErrEncryptionExpired,
-	reseal.ErrAuthenticationFailed, reseal.ErrUsageDenied,
+	reseal.ErrAuthenticationFailed,
 	context.Canceled, context.DeadlineExceeded,
 }
 
@@ -208,4 +153,4 @@ func noErr(t testing.TB, err error) {
 	}
 }
 
-func generationOf(ciphertext []byte) uint32 { return binary.BigEndian.Uint32(ciphertext[2:6]) }
+func generationOf(ciphertext []byte) uint32 { return binary.BigEndian.Uint32(ciphertext[1:5]) }

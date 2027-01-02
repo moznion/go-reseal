@@ -7,92 +7,81 @@ import (
 	"sync"
 )
 
-// What a KeyRegistry reports, as errors of the class KeyUnavailable.
-const (
-	// keyReplaced: a real key ID came with another key than it did before.
-	keyReplaced = "the real key ID came with another key than before"
-	// keyShared: a key came under another real key ID than it did before.
-	keyShared = "the key is the key of another real key ID"
-)
+// keyReplaced is what a KeyRegistry reports, as an error of the class
+// KeyUnavailable.
+const keyReplaced = "the real key ID came with another key than before"
 
 // identityLabel separates the fingerprint from every other use of HMAC
 // with a real key.
 const identityLabel = "reseal/v1 real key identity"
 
 // KeyRegistry remembers which key each real key ID sealed with, for as long
-// as the process runs, so that an Engine notices a provider that hands the
-// same key out under two real key IDs, or two keys under one.
+// as its Engine lives, so that the Engine notices a provider that hands out
+// two keys under one ID, for example after a secret was overwritten.
 //
-// The limit of encryptions is counted per real key ID. Two IDs with one
-// key would each have a count of their own, and the key would seal more
-// values than either count allows.
+// Without the check the Engine would seal with both keys under one
+// generation. The header names the generation only, so nothing would tell
+// the values of the two keys apart, and those of the wrong key are lost when
+// the provider returns to the right one.
 //
-// It keeps a fingerprint, not the key: see [Fingerprint].
+// One key under two real key IDs is not refused: the nonces of XAES-256-GCM
+// need no count of the values under a key, and the key set and the
+// generation are authenticated with every value.
+//
+// It keeps a fingerprint, not the key: see FingerprintOf.
 type KeyRegistry struct {
 	mu     sync.RWMutex
-	prints map[string][sha256.Size]byte // real key ID to fingerprint
-	owners map[[sha256.Size]byte]string // fingerprint to real key ID
+	prints map[string]Fingerprint // real key ID to fingerprint
 }
 
-// Check records that keyID seals with key, or reports that this
+// Check records that keyID seals with the key of print, or reports that this
 // contradicts what it recorded before, with an error of the class
-// KeyUnavailable. A refused pair is not recorded.
-func (r *KeyRegistry) Check(keyID string, key *[KeySize]byte) error {
-	print := Fingerprint(key)
-	if known, err := r.Known(keyID, print); known || err != nil {
-		return err
-	}
-	return r.Record(keyID, print)
-}
-
-// Known reports whether keyID is recorded with the fingerprint. It fails,
-// with an error of the class KeyUnavailable, when keyID is recorded with
-// another one.
-func (r *KeyRegistry) Known(keyID string, print [sha256.Size]byte) (bool, error) {
+// KeyUnavailable. A refused pair is not recorded. Callers call it
+// immediately before the seal, when nothing else can refuse it: a key that
+// sealed nothing must not keep the right one from sealing.
+func (r *KeyRegistry) Check(keyID string, print Fingerprint) error {
 	r.mu.RLock()
 	known, ok := r.prints[keyID]
 	r.mu.RUnlock()
 	if !ok {
-		return false, nil
+		return r.record(keyID, print)
 	}
-	if subtle.ConstantTimeCompare(known[:], print[:]) != 1 {
-		return false, errorf(KeyUnavailable, keyReplaced)
-	}
-	return true, nil
+	return samePrint(known, print)
 }
 
-// Record records that keyID has the fingerprint, or reports that this
-// contradicts what is recorded, with an error of the class KeyUnavailable.
-// A refused pair is not recorded.
-func (r *KeyRegistry) Record(keyID string, print [sha256.Size]byte) error {
+// record records a pair, unless another call recorded keyID meanwhile.
+func (r *KeyRegistry) record(keyID string, print Fingerprint) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if known, ok := r.prints[keyID]; ok {
-		if subtle.ConstantTimeCompare(known[:], print[:]) != 1 {
-			return errorf(KeyUnavailable, keyReplaced)
-		}
-		return nil
-	}
-	if owner, ok := r.owners[print]; ok && owner != keyID {
-		return errorf(KeyUnavailable, keyShared)
+		return samePrint(known, print)
 	}
 	if r.prints == nil {
-		r.prints = make(map[string][sha256.Size]byte)
-		r.owners = make(map[[sha256.Size]byte]string)
+		r.prints = make(map[string]Fingerprint)
 	}
-	r.prints[keyID], r.owners[print] = print, keyID
+	r.prints[keyID] = print
 	return nil
 }
 
-// Fingerprint is HMAC-SHA-256 with the real key as the HMAC key over a
+func samePrint(known, print Fingerprint) error {
+	if subtle.ConstantTimeCompare(known[:], print[:]) != 1 {
+		return errorf(KeyUnavailable, keyReplaced)
+	}
+	return nil
+}
+
+// Fingerprint stands for a real key in a KeyRegistry.
+type Fingerprint [sha256.Size]byte
+
+// FingerprintOf is HMAC-SHA-256 with the real key as the HMAC key over a
 // fixed label. Two keys have the same fingerprint only when they are the
 // same key. Whoever reads a fingerprint learns which real key IDs share a
 // key, and can test a guess of the key against it; for a key of 256 random
 // bits there is nothing to guess.
-func Fingerprint(key *[KeySize]byte) [sha256.Size]byte {
+func FingerprintOf(key *[KeySize]byte) Fingerprint {
 	mac := hmac.New(sha256.New, key[:])
 	mac.Write([]byte(identityLabel))
-	var print [sha256.Size]byte
+	var print Fingerprint
 	mac.Sum(print[:0])
 	return print
 }

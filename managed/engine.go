@@ -2,7 +2,6 @@ package managed
 
 import (
 	"context"
-	"crypto/cipher"
 	"errors"
 	"fmt"
 	"math/rand/v2"
@@ -16,6 +15,10 @@ import (
 
 // Error classes of the managed Engine, in addition to those of the core.
 var (
+	// ErrInvalidConfig reports a configuration rejected by a constructor.
+	ErrInvalidConfig = errors.New("managed: invalid configuration")
+	// ErrClosed reports the use of a closed Engine.
+	ErrClosed = errors.New("managed: closed")
 	// ErrLeaseExpired reports that the permission to use a key set was not
 	// confirmed by the metadata store recently enough. Encryption and
 	// decryption stop until a Refresh succeeds.
@@ -40,13 +43,10 @@ type KeySetState struct {
 	// change any more.
 	Revision uint64
 	// Versions are the generations of the key set, under the rules of
-	// reseal.NewStatic: at most one row sets CanEncrypt and is the current
+	// reseal.NewStatic: at most one row is KeyCurrent, the current
 	// generation; a set without one is read-only. A later Revision contains
-	// every generation of the earlier ones, each with the same KeyID and
-	// the same Scheme; a retired generation stays as a row without
-	// permissions. A real key has one limit and one scheme: rows of the
-	// same KeyID in different key sets declare the same MaxEncryptions,
-	// unless it is 0, and the same Scheme.
+	// every generation of the earlier ones, each with the same KeyID;
+	// a retired generation stays as a KeyDisabled row.
 	Versions []reseal.KeyMetadata
 	// Lease, when positive, shortens the lease of this state below
 	// EngineConfig.LeaseDuration. It never lengthens it.
@@ -72,9 +72,6 @@ type EngineConfig struct {
 	Store KeyMetadataStore
 	// Keys resolves the key material of every real key. Required.
 	Keys reseal.KeyProvider
-	// Consume commits one usage slot of a real key, as in
-	// reseal.StaticConfig. Required. UsageBudget.Consume fits.
-	Consume func(ctx context.Context, req reseal.UsageRequest) error
 	// KeyNames are the key sets the Engine serves. Required, without
 	// duplicates.
 	KeyNames []string
@@ -101,90 +98,21 @@ type EngineConfig struct {
 	// 1 for a key set that has never been read, unless NoMinRevisions is
 	// set.
 	MinRevisions map[string]uint64
-	// Notifier, when set, makes the background polling refresh soon after
-	// the state of a key set changed instead of at its next turn. It
-	// requires a PollInterval. Optional.
-	Notifier KeyNotifier
 	// NoMinRevisions states that the Engine accepts every Revision from 1
 	// on at its start, so that a store that was restored to an older state
 	// is not noticed by a process that starts afterwards. MinRevisions
 	// must then be empty.
 	NoMinRevisions bool
-	// Unbound says what the Engine does with a Scope that
-	// reseal.Scope.BoundTo did not build. The zero value,
-	// reseal.RefuseUnbound, refuses it: every value is then bound to its
-	// record.
-	Unbound reseal.UnboundScopes
-	// Identities, when set, is asked before a real key ID seals for the
-	// first time in this Engine; see [KeyIdentityStore]. One call is
-	// bounded by LoadTimeout. Optional.
-	Identities KeyIdentityStore
-}
-
-// KeyIdentityStore records, for every process that shares it and beyond
-// their restarts, which key each real key ID seals with.
-//
-// The limit of encryptions is counted per real key ID. A key that is
-// handed out under two real key IDs has two counts, and seals more values
-// than either allows. An Engine notices that for the keys it has sealed
-// with itself. With a KeyIdentityStore it also notices a key that another
-// process, or an earlier run of this one, sealed with under another real
-// key ID, and a real key ID that came with another key there.
-//
-// The store never sees a key. It sees a fingerprint: HMAC-SHA-256 with the
-// real key as the HMAC key over a fixed label. Whoever reads the store
-// learns which real key IDs share a key and can test a guess of a key
-// against its fingerprint, which is of no use against a key of 256 random
-// bits. Keep the store where the usage record is kept, and give only the
-// components that hold keys access to it.
-type KeyIdentityStore interface {
-	// Claim records that keyID has the fingerprint, and succeeds when it
-	// is recorded so already. It fails with [ErrKeyIdentityConflict] when
-	// keyID is recorded with another fingerprint, or the fingerprint with
-	// another real key ID, and records nothing then. A record is never
-	// changed or deleted. When Claim fails for any reason, the Engine does
-	// not seal with the key.
-	Claim(ctx context.Context, keyID string, fingerprint [32]byte) error
-}
-
-// ErrKeyIdentityConflict is what a [KeyIdentityStore] reports when a real
-// key ID is recorded with another key, or a key with another real key ID.
-var ErrKeyIdentityConflict = errors.New("reseal/managed: the real key ID or the key is recorded with another one")
-
-// KeyNotifier tells an Engine that the state of key sets may have changed,
-// so that the Engine asks its store before the next poll is due. PostgreSQL
-// LISTEN and Redis Pub/Sub are typical sources.
-//
-// A notification carries nothing: it grants no permission, applies no state
-// and extends no lease. All it does is make the Engine call its store, and
-// the answer of the store is handled like that of any other Refresh. The
-// Engine therefore needs no notification to be correct: when notifications
-// arrive twice, late or never, polling and the leases work as without a
-// Notifier.
-type KeyNotifier interface {
-	// Listen subscribes and calls changed for every notification until
-	// ctx ends. It also calls changed once every time it has subscribed,
-	// because changes made before that moment were not announced. It
-	// returns when ctx has ended or when it lost its subscription; the
-	// Engine then calls it again, after a wait that grows from 100 ms to
-	// at most the poll interval. The wait starts from 100 ms again after
-	// a Listen that subscribed and held for a poll interval. The Engine
-	// does not read the returned error.
-	//
-	// changed never blocks and may be called from any goroutine, also
-	// after Listen has returned.
-	Listen(ctx context.Context, changed func()) error
 }
 
 // Engine converts values with key sets whose state it reads from a
-// KeyMetadataStore. It offers the operations of reseal.Engine and produces
-// and reads the same stored format.
+// KeyMetadataStore. It builds the same Ciphers as reseal.Engine, which produce
+// and read the same stored format.
 //
-// Two limits apply to every key: the usage slots say how often it may still
-// encrypt, and the lease says until when the state read from the store may
-// be used at all. The lease runs from the start of the Load that confirmed
-// the state. Only Refresh extends it; when it has run out, encryption and
-// decryption fail with ErrLeaseExpired, whatever slots are left.
+// The lease says until when the state read from the store may be used. It
+// runs from the start of the Load that confirmed the state. Only Refresh
+// extends it; when it has run out, encryption and decryption fail with
+// ErrLeaseExpired.
 //
 // The Engine applies a state with a higher Revision as soon as a Refresh
 // returns it: from then on no value is sealed under the previous state. It
@@ -193,22 +121,12 @@ type KeyNotifier interface {
 // With a PollInterval the Engine refreshes in the background: each wait is
 // between 90% and 100% of the interval, so that processes started together
 // spread out, and after a failed Refresh it tries again sooner, backing off
-// from 100 ms up to the interval. When a lease is shorter than the interval
+// from at most 100 ms up to the interval, and to 30 seconds at most. When a lease is shorter than the interval
 // leaves room for — the store can shorten it — the Engine refreshes earlier,
 // LoadTimeout before the lease ends; a Refresh by the caller makes it plan
 // its wait again. Polling extends nothing by itself; a
 // process that cannot reach the store still stops when its lease has run
 // out. Call Close to stop the background work.
-//
-// With a Notifier the poller also refreshes 50 to 100 ms after a
-// notification. The delay spreads the processes that were notified
-// together, and notifications that arrive during it lead to one Refresh.
-// A notification never puts a Refresh off: the delay ends at the latest
-// when the wait that was planned before the notification would have ended.
-// Notifications bring a Refresh forward at most once per second, so that
-// whoever may send them cannot make the Engine load without pause.
-// After a failed Refresh, notifications do not bring the next one forward:
-// it starts when the back-off ends.
 //
 // All methods are safe for concurrent use.
 type Engine struct {
@@ -227,7 +145,6 @@ type Engine struct {
 	cancel    context.CancelFunc
 	wait      func(ctx context.Context, d time.Duration) bool
 	wake      chan struct{} // a caller's Refresh ended
-	notified  chan struct{} // the Notifier reported a change
 	polling   sync.WaitGroup
 	closed    atomic.Bool
 	closeOnce sync.Once
@@ -267,9 +184,10 @@ type setState struct {
 
 // NewEngine validates cfg, loads the state of every key set from the store
 // and returns an Engine. It fails with ErrInvalidConfig for a malformed
-// configuration and with ErrStoreUnavailable when the store does not confirm
-// a valid state for every key set. It neither resolves keys nor consumes
-// usage slots. ctx bounds this first load only.
+// configuration, with ErrStoreUnavailable when the store does not confirm
+// a valid state for every key set, and with the error of ctx when that ended.
+// It resolves no keys. ctx bounds this
+// first load only.
 func NewEngine(ctx context.Context, cfg EngineConfig) (*Engine, error) {
 	return newEngine(ctx, cfg, time.Now, waitFor)
 }
@@ -306,8 +224,6 @@ func prepareEngine(cfg EngineConfig, now func() time.Time, wait func(context.Con
 		return nil, fmt.Errorf("%w: store is nil", ErrInvalidConfig)
 	case cfg.Keys == nil:
 		return nil, fmt.Errorf("%w: keys is nil", ErrInvalidConfig)
-	case cfg.Consume == nil:
-		return nil, fmt.Errorf("%w: consume is nil", ErrInvalidConfig)
 	case len(cfg.KeyNames) == 0:
 		return nil, fmt.Errorf("%w: no key names", ErrInvalidConfig)
 	case cfg.LeaseDuration <= 0:
@@ -318,12 +234,8 @@ func prepareEngine(cfg EngineConfig, now func() time.Time, wait func(context.Con
 		return nil, fmt.Errorf("%w: poll interval must be shorter than the lease duration and not negative", ErrInvalidConfig)
 	case cfg.NoMinRevisions && len(cfg.MinRevisions) > 0:
 		return nil, fmt.Errorf("%w: min revisions are given together with no min revisions", ErrInvalidConfig)
-	case !cfg.Unbound.Valid():
-		return nil, fmt.Errorf("%w: unknown policy for unbound scopes", ErrInvalidConfig)
-	case cfg.Notifier != nil && cfg.PollInterval == 0:
-		return nil, fmt.Errorf("%w: a notifier requires a poll interval", ErrInvalidConfig)
 	}
-	e := &Engine{cfg: cfg, now: now, wait: wait, sets: make(map[string]*keySet, len(cfg.KeyNames)), refreshing: make(chan struct{}, 1), wake: make(chan struct{}, 1), notified: make(chan struct{}, 1)}
+	e := &Engine{cfg: cfg, now: now, wait: wait, sets: make(map[string]*keySet, len(cfg.KeyNames)), refreshing: make(chan struct{}, 1), wake: make(chan struct{}, 1)}
 	e.cfg.KeyNames = append([]string(nil), cfg.KeyNames...)
 	for i, name := range e.cfg.KeyNames {
 		if !sealed.ValidName(name) {
@@ -360,73 +272,7 @@ func (e *Engine) start() {
 		e.polling.Add(1)
 		go e.poll()
 	}
-	if e.cfg.Notifier != nil {
-		e.polling.Add(1)
-		go e.listen()
-	}
 }
-
-// notify is the changed function of the Notifier: it asks the poller for a
-// Refresh. Requests that the poller has not taken up yet count as one.
-func (e *Engine) notify() {
-	select {
-	case e.notified <- struct{}{}:
-	default:
-	}
-}
-
-// listen keeps the Notifier subscribed until Close. A Listen that returns
-// is called again after a back-off. The back-off starts over once a Listen
-// has reported a notification, which it does when it has subscribed, and
-// has then held for a poll interval: a subscription that is lost again and
-// again right after it began would otherwise cause a Load each time.
-func (e *Engine) listen() {
-	defer e.polling.Done()
-	failures := 0
-	for {
-		start := e.now()
-		if e.listenOnce() && e.now().Sub(start) >= e.cfg.PollInterval {
-			failures = 0
-		}
-		// Checked on its own: a wait that ends together with Close may
-		// report either, and the Notifier is not called after Close.
-		if e.ctx.Err() != nil {
-			return
-		}
-		if !e.wait(e.ctx, min(backoff(failures), e.cfg.PollInterval)) {
-			return
-		}
-		failures++
-	}
-}
-
-// listenOnce calls the Notifier once and reports whether it delivered a
-// notification. A panic of the Notifier counts as a lost subscription.
-func (e *Engine) listenOnce() (delivered bool) {
-	var seen atomic.Bool
-	defer func() {
-		_ = recover()
-		delivered = seen.Load()
-	}()
-	_ = e.cfg.Notifier.Listen(e.ctx, func() {
-		seen.Store(true)
-		e.notify()
-	})
-	return
-}
-
-// notifyDelay is how long the poller waits between a notification and its
-// Refresh: 50 to 100 ms.
-func notifyDelay() time.Duration {
-	return notifyDelayMax/2 + rand.N(notifyDelayMax/2+1)
-}
-
-const notifyDelayMax = 100 * time.Millisecond
-
-// notifyInterval is the shortest time between two Refreshes that
-// notifications brought forward. It bounds the load a stream of
-// notifications puts on the store.
-const notifyInterval = time.Second
 
 // poll refreshes until Close. After a success it waits for 90% to 100% of
 // the poll interval; after a failure it waits for a back-off that grows
@@ -436,11 +282,7 @@ const notifyInterval = time.Second
 func (e *Engine) poll() {
 	defer e.polling.Done()
 	failures := 0
-	// notifiedAt is when the last Refresh that a notification brought
-	// forward started.
-	var notifiedAt time.Time
 	for {
-		byNotification := false
 		d := e.cfg.PollInterval - rand.N(e.cfg.PollInterval/10+1)
 		if failures > 0 {
 			d = min(backoff(failures-1), e.cfg.PollInterval)
@@ -448,61 +290,12 @@ func (e *Engine) poll() {
 		if limit, ok := e.renewWithin(); ok {
 			d = min(d, limit-rand.N(limit/10+1))
 		}
-		// The Refresh that is planned now starts no later than this,
-		// whatever arrives meanwhile.
-		deadline := e.now().Add(d)
-		switch e.waitOrWake(d, true) {
+		switch e.waitOrWake(d) {
 		case waitClosed:
 			return
 		case waitWoken:
 			// A Refresh of a caller changed the leases: plan again.
 			continue
-		case waitNotified:
-			// A notification brings the Refresh forward and never puts
-			// it off: the delay ends with the planned wait at the
-			// latest. Notifications that arrive during the delay are
-			// answered by the Refresh that follows it.
-			delay := notifyDelay()
-			// Whoever may send on the notifier's channel must not make
-			// the Engine load as fast as the store answers: notifications
-			// bring a Refresh forward once per notifyInterval.
-			if since := e.now().Sub(notifiedAt); !notifiedAt.IsZero() && since < notifyInterval {
-				delay = max(delay, notifyInterval-since)
-			}
-			delay = min(delay, deadline.Sub(e.now()))
-			byNotification = delay < deadline.Sub(e.now())
-			if failures > 0 {
-				// The store is failing: a notification does not cut the
-				// back-off short, or a stream of them would keep up the
-				// load that the back-off is there to take away.
-				delay = deadline.Sub(e.now())
-			}
-			// The Refresh starts at this time. A caller's Refresh that
-			// changes the leases meanwhile can bring it forward, so
-			// that it still starts in time for the lease that ends
-			// first; notifications that arrive meanwhile change nothing.
-			at := e.now().Add(delay)
-			for at.After(e.now()) {
-				woken := e.waitOrWake(at.Sub(e.now()), false)
-				if woken == waitClosed {
-					return
-				}
-				if woken != waitWoken {
-					break
-				}
-				if limit, ok := e.renewWithin(); ok {
-					if renew := e.now().Add(limit - rand.N(limit/10+1)); renew.Before(at) {
-						at = renew
-					}
-				}
-			}
-			select {
-			case <-e.notified:
-			default:
-			}
-		}
-		if byNotification {
-			notifiedAt = e.now()
 		}
 		if _, err := e.refresh(e.ctx); err != nil {
 			failures++
@@ -515,27 +308,17 @@ func (e *Engine) poll() {
 const (
 	waitElapsed = iota
 	waitWoken
-	waitNotified
 	waitClosed
 )
 
-// waitOrWake waits for d, until a caller's Refresh wakes the poller, until
-// a notification when the caller listens for notifications, or until Close.
-func (e *Engine) waitOrWake(d time.Duration, notifications bool) int {
+// waitOrWake waits for d, until a caller's Refresh wakes the poller, or
+// until Close.
+func (e *Engine) waitOrWake(d time.Duration) int {
 	ctx, cancel := context.WithCancel(e.ctx)
-	woken, notified, stop, done := false, false, make(chan struct{}), make(chan struct{})
-	changes := e.notified
-	if !notifications {
-		// A nil channel is never ready: a notification stays where it
-		// is, for the Refresh that follows.
-		changes = nil
-	}
+	woken, stop, done := false, make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(done)
 		select {
-		case <-changes:
-			notified = true
-			cancel()
 		case <-e.wake:
 			woken = true
 			cancel()
@@ -550,11 +333,9 @@ func (e *Engine) waitOrWake(d time.Duration, notifications bool) int {
 	case e.ctx.Err() != nil:
 		return waitClosed
 	case elapsed:
-		// A wake-up or a notification that came with the end of the wait
-		// needs no second step: the poller refreshes now.
+		// A wake-up that came with the end of the wait needs no second
+		// step: the poller refreshes now.
 		return waitElapsed
-	case notified:
-		return waitNotified
 	case woken:
 		return waitWoken
 	}
@@ -592,15 +373,12 @@ func (e *Engine) renewWithin() (time.Duration, bool) {
 	return max(left/2, minRenewWait), true
 }
 
-// Close stops the background polling, ends the Notifier's Listen through
-// its context, and waits for both and for a Load in flight to end.
-// Afterwards every operation and Refresh fail with ErrClosed. A call that is
-// waiting for a key or a usage slot fails with ErrClosed when its wait ends:
-// it returns no plaintext and spends no further slot. A call that already
-// has its key and its slot may still complete after Close returned. Every
-// call of Close
-// waits for the same shutdown. Close does not close the store, the key
-// provider or the supplier of Consume.
+// Close stops the background polling and waits for it and for a Load in
+// flight to end. Afterwards every operation and Refresh fail with ErrClosed. A call that is
+// waiting for a key fails with ErrClosed when its wait ends: it returns no
+// plaintext. A call that already has its key may still complete after Close
+// returned. Every call of Close waits for the same shutdown. Close does not
+// close the store or the key provider.
 func (e *Engine) Close() error {
 	e.closeOnce.Do(func() {
 		e.closed.Store(true)
@@ -621,17 +399,13 @@ func (e *Engine) Close() error {
 //   - the same Revision with the same content extends the lease;
 //   - a Revision below the highest one seen, an invalid state and a missing
 //     key set change nothing and extend nothing;
-//   - neither does a state that would leave the key sets with different
-//     limits for one real key: against another state of this answer, or
-//     against the state that stays applied for a key set whose answer is
-//     missing, outdated or refused;
 //   - a state that contradicts the applied one — the same Revision with
 //     other content, or a higher Revision in which a generation the Engine
 //     knows is missing or names another real key — is not applied and stops
 //     encryption for the key set until a still higher Revision arrives
 //     without a contradiction. A generation keeps its real key for good and
-//     never leaves its key set: to retire it, the administrator clears its
-//     permissions. Otherwise values of one generation could need different
+//     never leaves its key set: to retire it, the administrator sets its
+//     status to KeyDisabled. Otherwise values of one generation could need different
 //     keys.
 //
 // A lease runs from the moment Refresh started the Load, so a slow answer
@@ -702,14 +476,8 @@ func (e *Engine) refresh(ctx context.Context) (renewed bool, err error) {
 			answered[set] = next
 		}
 	}
-	disputed := e.disputedSets(answered)
 	confirmed := 0
 	for set, next := range answered {
-		// A state that would bring two limits for one real key into
-		// effect is not confirmed: which limit is right is unknown.
-		if disputed[set] {
-			continue
-		}
 		if set.apply(next, start, e.now, e.cfg.LeaseDuration) {
 			confirmed++
 		}
@@ -718,107 +486,6 @@ func (e *Engine) refresh(ctx context.Context) (renewed bool, err error) {
 		return confirmed > 0, fmt.Errorf("%w: %d of %d key sets confirmed", ErrStoreUnavailable, confirmed, len(e.sets))
 	}
 	return true, nil
-}
-
-// disputedSets returns the key sets whose answered state must not take
-// effect, because the key sets would then declare more than one limit for a
-// real key.
-//
-// What counts is the state each key set would hold after this Refresh: the
-// answered state where it would be applied or extended, and the applied
-// state everywhere else, also for an answer that is outdated or
-// contradicts. Leaving an answer out brings the applied state of its key
-// set back into the comparison, where it can dispute another answer; the
-// comparison is therefore repeated until no answer is left out anymore. A
-// key set whose state was part of a dispute in any round is not confirmed.
-//
-// Refresh calls are serialized, so the applied states do not change
-// meanwhile.
-func (e *Engine) disputedSets(answered map[*keySet]*setState) map[*keySet]bool {
-	effective := make(map[*keySet]*setState, len(answered))
-	for set, next := range answered {
-		set.mu.RLock()
-		verdict := set.judge(next)
-		set.mu.RUnlock()
-		if verdict == answerReplaces || verdict == answerSame {
-			effective[set] = next
-		}
-	}
-	var disputed map[*keySet]bool
-	for {
-		keys := e.disputedKeys(effective)
-		if len(keys) == 0 {
-			return disputed
-		}
-		more := false
-		for set, next := range effective {
-			if next.names(keys) {
-				if disputed == nil {
-					disputed = make(map[*keySet]bool)
-				}
-				disputed[set] = true
-				delete(effective, set)
-				more = true
-			}
-		}
-		if !more {
-			// Only applied states dispute each other. Refresh never
-			// leaves them so.
-			return disputed
-		}
-	}
-}
-
-// disputedKeys returns the real keys for which the key sets declare more
-// than one limit, as reseal.NewStatic refuses them in one ledger. It reads
-// the given state of a key set, or the applied one where none is given.
-// Rows without a limit declare nothing.
-func (e *Engine) disputedKeys(answered map[*keySet]*setState) map[string]struct{} {
-	declared := make(map[string]uint64)
-	schemes := make(map[string]reseal.Scheme)
-	var disputed map[string]struct{}
-	for _, set := range e.sets {
-		st := answered[set]
-		if st == nil {
-			set.mu.RLock()
-			st = set.state
-			set.mu.RUnlock()
-		}
-		if st == nil {
-			continue
-		}
-		for _, meta := range st.versions {
-			// A real key is used with one scheme.
-			if other, ok := schemes[meta.KeyID]; ok && other != meta.Scheme {
-				if disputed == nil {
-					disputed = make(map[string]struct{})
-				}
-				disputed[meta.KeyID] = struct{}{}
-			}
-			schemes[meta.KeyID] = meta.Scheme
-			if meta.MaxEncryptions == 0 {
-				continue
-			}
-			if other, ok := declared[meta.KeyID]; ok && other != meta.MaxEncryptions {
-				if disputed == nil {
-					disputed = make(map[string]struct{})
-				}
-				disputed[meta.KeyID] = struct{}{}
-			}
-			declared[meta.KeyID] = meta.MaxEncryptions
-		}
-	}
-	return disputed
-}
-
-// names reports whether st has a generation of one of the real keys.
-func (st *setState) names(keyIDs map[string]struct{}) bool {
-	for _, meta := range st.versions {
-		if _, ok := keyIDs[meta.KeyID]; ok {
-			return true
-		}
-	}
-	return false
 }
 
 // load calls the store once. It reports false when the store failed,
@@ -907,13 +574,12 @@ func (s *keySet) apply(next *setState, start time.Time, now func() time.Time, le
 }
 
 // contradicts reports whether st breaks the history of prev: a generation
-// that prev knows is missing in st or names another real key or another
-// scheme there. A
+// that prev knows is missing in st or names another real key there. A
 // generation that could disappear could come back with another key, and the
 // Engine would not notice.
 func (st *setState) contradicts(prev *setState) bool {
 	for version, old := range prev.versions {
-		if meta, ok := st.versions[version]; !ok || meta.KeyID != old.KeyID || meta.Scheme != old.Scheme {
+		if meta, ok := st.versions[version]; !ok || meta.KeyID != old.KeyID {
 			return true
 		}
 	}
@@ -929,11 +595,7 @@ func validate(in *KeySetState) (*setState, bool) {
 	st := &setState{revision: in.Revision, versions: make(map[uint32]reseal.KeyMetadata, len(in.Versions)), lease: in.Lease}
 	keyIDs := make(map[string]struct{}, len(in.Versions))
 	for _, meta := range in.Versions {
-		if meta.Scheme == 0 {
-			meta.Scheme = reseal.SchemeAES256GCM
-		}
-		if meta.KeyName != in.KeyName || meta.KeyID == "" || meta.Version == 0 || meta.MaxEncryptions > sealed.MaxEncryptionsPerKey ||
-			!sealed.ValidScheme(byte(meta.Scheme)) {
+		if meta.KeyName != in.KeyName || meta.KeyID == "" || meta.Version == 0 {
 			return nil, false
 		}
 		if _, dup := st.versions[meta.Version]; dup {
@@ -942,13 +604,15 @@ func validate(in *KeySetState) (*setState, bool) {
 		if _, dup := keyIDs[meta.KeyID]; dup {
 			return nil, false
 		}
-		if meta.CanEncrypt {
-			// Only scheme 0x02 seals without a limit.
-			unlimited := meta.MaxEncryptions == 0 && meta.Scheme != reseal.SchemeXAES256GCM
-			if !meta.CanDecrypt || meta.ExpiresAt.IsZero() || unlimited || st.current != 0 {
+		switch meta.Status {
+		case reseal.KeyDisabled, reseal.KeyDecryptOnly:
+		case reseal.KeyCurrent:
+			if meta.ExpiresAt.IsZero() || st.current != 0 {
 				return nil, false
 			}
 			st.current = meta.Version
+		default:
+			return nil, false
 		}
 		// The deadline is a wall-clock instant, as in the core.
 		meta.ExpiresAt = meta.ExpiresAt.Round(0)
@@ -964,8 +628,7 @@ func (st *setState) equal(other *setState) bool {
 	}
 	for version, a := range st.versions {
 		b, ok := other.versions[version]
-		if !ok || a.KeyID != b.KeyID || a.Scheme != b.Scheme || a.CanEncrypt != b.CanEncrypt || a.CanDecrypt != b.CanDecrypt ||
-			a.MaxEncryptions != b.MaxEncryptions || !a.ExpiresAt.Equal(b.ExpiresAt) {
+		if !ok || a.KeyID != b.KeyID || a.Status != b.Status || !a.ExpiresAt.Equal(b.ExpiresAt) {
 			return false
 		}
 	}
@@ -1015,7 +678,7 @@ func (s *keySet) readable(now time.Time, generation uint32) (reseal.KeyMetadata,
 	if !ok {
 		return reseal.KeyMetadata{}, fmt.Errorf("%w: unknown generation %d", reseal.ErrKeyUnavailable, generation)
 	}
-	if !meta.CanDecrypt {
+	if meta.Status == reseal.KeyDisabled {
 		return reseal.KeyMetadata{}, fmt.Errorf("%w: generation %d is not allowed to decrypt", reseal.ErrKeyUnavailable, generation)
 	}
 	return meta, nil
@@ -1051,29 +714,9 @@ func (e *Engine) Status(keyName string) (KeySetStatus, bool) {
 	}, true
 }
 
-// For binds scope to the Engine and returns a Cipher that offers the same
-// four operations without a Scope argument. It fails with
-// reseal.ErrInvalidScope when the ID or KeyName is malformed or the Engine
-// does not serve the key set, and with ErrClosed after Close.
-func (e *Engine) For(scope reseal.Scope) (*Cipher, error) {
-	if _, err := e.lookup(scope, false); err != nil {
-		return nil, err
-	}
-	return &Cipher{engine: e, scope: scope}, nil
-}
-
-// Encrypt seals plaintext under scope with the current generation of its key
-// set, as reseal.Engine.Encrypt does. It consumes one usage slot immediately
-// before sealing.
-//
-// When a Refresh replaces the state while Encrypt waits for the key or for a
-// slot, Encrypt starts over with the new state, also when the previous key
-// could not be resolved or had no slot left; a slot already taken for the
-// previous key stays spent.
-//
-// Errors: those of reseal.Engine.Encrypt, and ErrLeaseExpired.
-func (e *Engine) Encrypt(ctx context.Context, scope reseal.Scope, plaintext []byte) ([]byte, error) {
-	set, err := e.lookup(scope, true)
+// encrypt is Cipher.Encrypt and UnboundCipher.Encrypt once the Scope is known.
+func (e *Engine) encrypt(ctx context.Context, scope reseal.Scope, plaintext []byte) ([]byte, error) {
+	set, err := e.lookup(scope)
 	if err != nil {
 		return nil, err
 	}
@@ -1086,13 +729,9 @@ func (e *Engine) Encrypt(ctx context.Context, scope reseal.Scope, plaintext []by
 	return e.seal(ctx, scope, set, plaintext)
 }
 
-// Decrypt authenticates ciphertext under scope and returns the plaintext, as
-// reseal.Engine.Decrypt does. It consumes no usage slot and works after the
-// encryption deadline of the key, but not after the lease has run out.
-//
-// Errors: those of reseal.Engine.Decrypt, and ErrLeaseExpired.
-func (e *Engine) Decrypt(ctx context.Context, scope reseal.Scope, ciphertext []byte) ([]byte, error) {
-	set, err := e.lookup(scope, false)
+// decrypt is Cipher.Decrypt and UnboundCipher.Decrypt once the Scope is known.
+func (e *Engine) decrypt(ctx context.Context, scope reseal.Scope, ciphertext []byte) ([]byte, error) {
+	set, err := e.lookup(scope)
 	if err != nil {
 		return nil, err
 	}
@@ -1102,13 +741,9 @@ func (e *Engine) Decrypt(ctx context.Context, scope reseal.Scope, ciphertext []b
 	return e.open(ctx, scope, set, ciphertext)
 }
 
-// NeedsRotation reports whether ciphertext names a readable generation other
-// than the current one, as reseal.Engine.NeedsRotation does: a candidate
-// check on the unauthenticated header.
-//
-// Errors: those of reseal.Engine.NeedsRotation, and ErrLeaseExpired.
-func (e *Engine) NeedsRotation(ctx context.Context, scope reseal.Scope, ciphertext []byte) (bool, error) {
-	set, err := e.lookup(scope, false)
+// needsRotation is Cipher.NeedsRotation and UnboundCipher.NeedsRotation once the Scope is known.
+func (e *Engine) needsRotation(ctx context.Context, scope reseal.Scope, ciphertext []byte) (bool, error) {
+	set, err := e.lookup(scope)
 	if err != nil {
 		return false, err
 	}
@@ -1121,12 +756,8 @@ func (e *Engine) NeedsRotation(ctx context.Context, scope reseal.Scope, cipherte
 	}
 	set.mu.RLock()
 	defer set.mu.RUnlock()
-	meta, err := set.readable(e.now(), generation)
-	if err != nil {
+	if _, err := set.readable(e.now(), generation); err != nil {
 		return false, err
-	}
-	if scheme := sealed.SchemeOf(ciphertext); scheme != byte(meta.Scheme) {
-		return false, fmt.Errorf("%w: scheme ID 0x%02x is not the scheme of generation %d", reseal.ErrInvalidFormat, scheme, generation)
 	}
 	if set.state.current == 0 {
 		return false, fmt.Errorf("%w: key set has no encryption key", reseal.ErrKeyUnavailable)
@@ -1134,12 +765,9 @@ func (e *Engine) NeedsRotation(ctx context.Context, scope reseal.Scope, cipherte
 	return generation != set.state.current, nil
 }
 
-// Reencrypt authenticates ciphertext under scope and seals its plaintext
-// again with the current generation, as reseal.Engine.Reencrypt does.
-//
-// Errors: those of Decrypt and Encrypt.
-func (e *Engine) Reencrypt(ctx context.Context, scope reseal.Scope, ciphertext []byte) ([]byte, error) {
-	set, err := e.lookup(scope, true)
+// reencrypt is Cipher.Reencrypt and UnboundCipher.Reencrypt once the Scope is known.
+func (e *Engine) reencrypt(ctx context.Context, scope reseal.Scope, ciphertext []byte) ([]byte, error) {
+	set, err := e.lookup(scope)
 	if err != nil {
 		return nil, err
 	}
@@ -1154,17 +782,13 @@ func (e *Engine) Reencrypt(ctx context.Context, scope reseal.Scope, ciphertext [
 	return e.seal(ctx, scope, set, plaintext)
 }
 
-// lookup returns the key set of scope; sealing says whether the operation
-// encrypts.
-func (e *Engine) lookup(scope reseal.Scope, sealing bool) (*keySet, error) {
+// lookup returns the key set of scope.
+func (e *Engine) lookup(scope reseal.Scope) (*keySet, error) {
 	if e.closed.Load() {
 		return nil, ErrClosed
 	}
 	if !sealed.ValidName(scope.ID) {
 		return nil, fmt.Errorf("%w: ID must be 1 to %d bytes of valid UTF-8", reseal.ErrInvalidScope, sealed.MaxNameSize)
-	}
-	if !e.cfg.Unbound.Allows(scope, sealing) {
-		return nil, fmt.Errorf("%w: the scope is not bound to a record: build it with BoundTo", reseal.ErrInvalidScope)
 	}
 	if !sealed.ValidName(scope.KeyName) {
 		return nil, fmt.Errorf("%w: key name must be 1 to %d bytes of valid UTF-8", reseal.ErrInvalidScope, sealed.MaxNameSize)
@@ -1177,110 +801,45 @@ func (e *Engine) lookup(scope reseal.Scope, sealing bool) (*keySet, error) {
 }
 
 // aead resolves the key and builds the AEAD, for sealing new values or for
-// opening only. It re-checks ctx because Resolve may wait.
-//
-// usable reports whether the provider still allows the key; it is nil when
-// the provider sets no end to that.
-func (e *Engine) aead(ctx context.Context, meta reseal.KeyMetadata, sealing bool) (aead cipher.AEAD, usable func() bool, err error) {
-	var key [32]byte
-	if revoke, ok := e.cfg.Keys.(reseal.RevocableKeyProvider); ok && sealing {
-		key, usable, err = revoke.ResolveRevocable(ctx, meta.KeyID)
-	} else {
-		key, err = e.cfg.Keys.Resolve(ctx, meta.KeyID)
-	}
+// opening only. For sealing it also returns the fingerprint of the key. It
+// re-checks ctx because Resolve may wait.
+func (e *Engine) aead(ctx context.Context, meta reseal.KeyMetadata, sealing bool) (*sealed.AEAD, sealed.Fingerprint, error) {
+	var print sealed.Fingerprint
+	key, err := e.cfg.Keys.Resolve(ctx, meta.KeyID)
 	defer clear(key[:])
 	if cerr := contextError(ctx); cerr != nil {
-		return nil, nil, cerr
+		return nil, print, cerr
 	}
 	if err != nil {
-		return nil, nil, fmt.Errorf("%w: key provider failed", reseal.ErrKeyUnavailable)
+		return nil, print, fmt.Errorf("%w: key provider failed", reseal.ErrKeyUnavailable)
 	}
-	build := sealed.NewAEADOf
-	if sealing {
-		build = sealed.NewSealingAEAD
-	}
-	aead, err = build(byte(meta.Scheme), &key)
+	aead, err := sealed.NewAEAD(&key)
 	if err != nil {
-		return nil, nil, classified(err)
+		return nil, print, classified(err)
 	}
 	if sealing {
-		// One count of encryptions per real key ID is one count per
-		// key only while every ID has a key of its own.
-		if err := e.identify(ctx, meta.KeyID, &key); err != nil {
-			return nil, nil, err
-		}
+		print = sealed.FingerprintOf(&key)
 	}
-	return aead, usable, nil
-}
-
-// identify checks that keyID seals with the key it sealed with before, and
-// no other real key ID with it: in this Engine, and in the store of
-// identities when one is configured. The store is asked once per real key
-// ID, before the pair is recorded here; a pair it refuses, or cannot
-// confirm, is not recorded and is asked for again by the next call.
-func (e *Engine) identify(ctx context.Context, keyID string, key *[32]byte) error {
-	print := sealed.Fingerprint(key)
-	known, err := e.identity.Known(keyID, print)
-	if err != nil {
-		return classified(err)
-	}
-	if known {
-		return nil
-	}
-	// A contradiction this Engine can see needs no question to the store.
-	if e.cfg.Identities != nil {
-		claim, cancel := context.WithTimeout(ctx, e.cfg.LoadTimeout)
-		err := e.claim(claim, keyID, print)
-		// A store that does not end with its context may confirm after
-		// LoadTimeout; such an answer is not used.
-		late := claim.Err() != nil
-		cancel()
-		if cerr := contextError(ctx); cerr != nil {
-			return cerr
-		}
-		if err != nil || late {
-			return fmt.Errorf("%w: the identity of the real key is not confirmed", reseal.ErrKeyUnavailable)
-		}
-	}
-	return classified(e.identity.Record(keyID, print))
-}
-
-// claim calls the store of identities; a panic of the store is a failure.
-func (e *Engine) claim(ctx context.Context, keyID string, print [32]byte) (err error) {
-	defer func() {
-		if recover() != nil {
-			err = errors.New("the store of identities panicked")
-		}
-	}()
-	return e.cfg.Identities.Claim(ctx, keyID, print)
+	return aead, print, nil
 }
 
 // sealAttempts bounds how often one call starts over because the state was
-// replaced, or the key provider's permission for the key ended, while it
-// waited. Both are rare; hitting the bound means the store is switching
-// continuously or the provider keeps withdrawing the key.
+// replaced while it waited for the key. That is rare; hitting the bound
+// means the store is switching continuously.
 const sealAttempts = 3
 
-// errKeyLapsed reports inside the package that the provider no longer
-// allowed the key when the value was about to be sealed.
-var errKeyLapsed = errors.New("reseal/managed: the key is no longer usable")
-
 func (e *Engine) seal(ctx context.Context, scope reseal.Scope, set *keySet, plaintext []byte) ([]byte, error) {
-	lapsed := false
 	for range sealAttempts {
 		out, err := e.sealOnce(ctx, scope, set, plaintext)
-		if lapsed = errors.Is(err, errKeyLapsed); !lapsed && !errors.Is(err, errStateChanged) {
+		if !errors.Is(err, errStateChanged) {
 			return out, err
 		}
-	}
-	if lapsed {
-		return nil, fmt.Errorf("%w: the key provider withdrew the key before the seal", reseal.ErrKeyUnavailable)
 	}
 	return nil, fmt.Errorf("%w: the key set state kept changing", reseal.ErrKeyUnavailable)
 }
 
 // check is writable under the read lock, plus the state of ctx.
-func (e *Engine) check(ctx context.Context, set *keySet, want *setState) (*setState, reseal.KeyMetadata, error) {
+func (e *Engine) check(ctx context.Context, set *keySet) (*setState, reseal.KeyMetadata, error) {
 	if e.closed.Load() {
 		return nil, reseal.KeyMetadata{}, ErrClosed
 	}
@@ -1289,15 +848,15 @@ func (e *Engine) check(ctx context.Context, set *keySet, want *setState) (*setSt
 	}
 	set.mu.RLock()
 	defer set.mu.RUnlock()
-	return set.writable(e.now(), want)
+	return set.writable(e.now(), nil)
 }
 
 func (e *Engine) sealOnce(ctx context.Context, scope reseal.Scope, set *keySet, plaintext []byte) ([]byte, error) {
-	state, meta, err := e.check(ctx, set, nil)
+	state, meta, err := e.check(ctx, set)
 	if err != nil {
 		return nil, err
 	}
-	aead, usable, err := e.aead(ctx, meta, true)
+	aead, print, err := e.aead(ctx, meta, true)
 	if err != nil {
 		// Resolve may have waited, and Close may have ended it.
 		if e.closed.Load() {
@@ -1310,32 +869,8 @@ func (e *Engine) sealOnce(ctx context.Context, scope reseal.Scope, set *keySet, 
 		}
 		return nil, err
 	}
-	// Resolve may have waited: check again before spending a slot.
-	if _, _, err := e.check(ctx, set, state); err != nil {
-		return nil, err
-	}
-	// Only a generation of scheme 0x02 has no limit, and then no slot.
-	if meta.MaxEncryptions != 0 {
-		if err := e.cfg.Consume(ctx, reseal.UsageRequest{KeyID: meta.KeyID, MaxEncryptions: meta.MaxEncryptions}); err != nil {
-			if e.closed.Load() {
-				return nil, ErrClosed
-			}
-			if cerr := contextError(ctx); cerr != nil {
-				return nil, cerr
-			}
-			// Likewise for a slot of a key that was replaced meanwhile.
-			if e.replaced(set, state) {
-				return nil, errStateChanged
-			}
-			return nil, fmt.Errorf("%w: generation %d", reseal.ErrUsageDenied, meta.Version)
-		}
-	}
-	// Consume may have waited: the slot is spent. Under the read lock the
-	// state cannot be replaced, so the last check and the seal belong to
-	// the same state.
-	if e.closed.Load() {
-		return nil, ErrClosed
-	}
+	// Resolve may have waited. Under the read lock the state cannot be
+	// replaced, so the last check and the seal belong to the same state.
 	if err := contextError(ctx); err != nil {
 		return nil, err
 	}
@@ -1347,12 +882,14 @@ func (e *Engine) sealOnce(ctx context.Context, scope reseal.Scope, set *keySet, 
 	if _, _, err := set.writable(e.now(), state); err != nil {
 		return nil, err
 	}
-	// Likewise for the provider's permission to use the key: the slot is
-	// spent, and the call starts over with a new key and a new slot.
-	if usable != nil && !usable() {
-		return nil, errKeyLapsed
+	// A real key ID seals with one key only: a generation that holds values
+	// of two keys loses those of the wrong one. This is the last check, so
+	// that a key that sealed nothing is not recorded.
+	if err := e.identity.Check(meta.KeyID, print); err != nil {
+		return nil, classified(err)
 	}
-	return sealed.Seal(aead, scope.ID, scope.KeyName, meta.Version, plaintext), nil
+	out, err := sealed.Seal(aead, scope.ID, scope.KeyName, meta.Version, plaintext)
+	return out, classified(err)
 }
 
 // replaced reports whether state is no longer the state of set.
@@ -1378,11 +915,6 @@ func (e *Engine) open(ctx context.Context, scope reseal.Scope, set *keySet, ciph
 	meta, err := readable()
 	if err != nil {
 		return nil, err
-	}
-	// A real key is used with one scheme. The comparison comes before the
-	// key is resolved: a value that names another scheme costs no request.
-	if scheme := sealed.SchemeOf(ciphertext); scheme != byte(meta.Scheme) {
-		return nil, fmt.Errorf("%w: scheme ID 0x%02x is not the scheme of generation %d", reseal.ErrInvalidFormat, scheme, generation)
 	}
 	aead, _, err := e.aead(ctx, meta, false)
 	if err != nil {
@@ -1441,29 +973,18 @@ func contextError(ctx context.Context) error {
 	return fmt.Errorf("managed: %w", context.Canceled)
 }
 
-// Cipher is an Engine bound to one Scope. Create it with Engine.For. It
-// follows the state changes of its Engine.
-type Cipher struct {
-	engine *Engine
-	scope  reseal.Scope
-}
+const (
+	backoffBase   = 100 * time.Millisecond
+	backoffLimit  = 30 * time.Second
+	backoffShifts = 9 // backoffBase << 9 exceeds backoffLimit
+)
 
-// Encrypt is Engine.Encrypt with the bound Scope.
-func (c *Cipher) Encrypt(ctx context.Context, plaintext []byte) ([]byte, error) {
-	return c.engine.Encrypt(ctx, c.scope, plaintext)
-}
-
-// Decrypt is Engine.Decrypt with the bound Scope.
-func (c *Cipher) Decrypt(ctx context.Context, ciphertext []byte) ([]byte, error) {
-	return c.engine.Decrypt(ctx, c.scope, ciphertext)
-}
-
-// NeedsRotation is Engine.NeedsRotation with the bound Scope.
-func (c *Cipher) NeedsRotation(ctx context.Context, ciphertext []byte) (bool, error) {
-	return c.engine.NeedsRotation(ctx, c.scope, ciphertext)
-}
-
-// Reencrypt is Engine.Reencrypt with the bound Scope.
-func (c *Cipher) Reencrypt(ctx context.Context, ciphertext []byte) ([]byte, error) {
-	return c.engine.Reencrypt(ctx, c.scope, ciphertext)
+// backoff returns the wait after the given number of earlier consecutive
+// failures: between half and all of an exponentially growing delay.
+func backoff(failures int) time.Duration {
+	d := backoffLimit
+	if failures < backoffShifts {
+		d = min(backoffBase<<failures, backoffLimit)
+	}
+	return d/2 + rand.N(d/2+1)
 }

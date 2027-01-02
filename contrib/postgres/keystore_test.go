@@ -91,7 +91,7 @@ type fakeRows struct {
 }
 
 func (r *fakeRows) Columns() []string {
-	return []string{"recovery", "key_name", "revision", "lease_seconds", "version", "key_id", "can_encrypt", "can_decrypt", "expires_at", "max_encryptions", "scheme"}
+	return []string{"recovery", "key_name", "revision", "lease_seconds", "version", "key_id", "status", "expires_at"}
 }
 func (r *fakeRows) Close() error { return nil }
 func (r *fakeRows) Next(dest []driver.Value) error {
@@ -106,42 +106,46 @@ func (r *fakeRows) Next(dest []driver.Value) error {
 	return nil
 }
 
-func row(recovery bool, name string, revision int64, lease any, version any, keyID any, enc, dec any, expires any, limit any) []driver.Value {
-	return []driver.Value{recovery, name, revision, lease, version, keyID, enc, dec, expires, limit, schemeFor(version)}
-}
-
-// schemeFor is the scheme column of a row: scheme 1 for a generation, NULL
-// for a key set without one.
-func schemeFor(version any) any {
-	if version == nil {
-		return nil
-	}
-	return int64(1)
-}
-
-// withScheme returns r with another value in the scheme column.
-func withScheme(r []driver.Value, scheme any) []driver.Value {
-	r = append([]driver.Value(nil), r...)
-	r[len(r)-1] = scheme
-	return r
+func row(recovery bool, name string, revision int64, lease any, version any, keyID, status, expires any) []driver.Value {
+	return []driver.Value{recovery, name, revision, lease, version, keyID, status, expires}
 }
 
 func good(name string, version int64) []driver.Value {
-	return row(false, name, 7, nil, version, fmt.Sprintf("k%d", version), false, true, nil, int64(10))
+	return row(false, name, 7, nil, version, fmt.Sprintf("k%d", version), "decrypt_only", nil)
 }
 
-// An answer from a database in recovery confirms nothing.
+// nothing is the row of an answer without a key set.
+func nothing(recovery bool) []driver.Value {
+	return []driver.Value{recovery, nil, nil, nil, nil, nil, nil, nil}
+}
+
+// An answer from a database in recovery confirms nothing, and neither does
+// one that holds none of the named key sets.
 func TestStandbyIsRefused(t *testing.T) {
-	fake := &fakeDB{rows: [][]driver.Value{good("a", 1), row(true, "pii", 7, nil, int64(1), "k1", true, true, expiry, int64(10))}}
-	states, err := newKeyStore(t, sql.OpenDB(fake)).Load(context.Background(), []string{"a", "pii"})
-	if !errors.Is(err, postgres.ErrNotPrimary) || states != nil {
+	for name, rows := range map[string][][]driver.Value{
+		"key sets":   {good("a", 1), row(true, "pii", 7, nil, int64(1), "k1", "current", expiry)},
+		"no key set": {nothing(true)},
+	} {
+		fake := &fakeDB{rows: rows}
+		states, err := newKeyStore(t, sql.OpenDB(fake)).Load(context.Background(), []string{"a", "pii"})
+		if !errors.Is(err, postgres.ErrNotPrimary) || states != nil {
+			t.Errorf("%s: %v, %v", name, states, err)
+		}
+	}
+}
+
+// A primary that holds none of the named key sets answers without a state.
+func TestNoKeySetOnThePrimary(t *testing.T) {
+	fake := &fakeDB{rows: [][]driver.Value{nothing(false)}}
+	states, err := newKeyStore(t, sql.OpenDB(fake)).Load(context.Background(), []string{"pii"})
+	if err != nil || states != nil {
 		t.Fatalf("%v, %v", states, err)
 	}
 }
 
 // The names reach the database as one JSON array, whatever they contain.
 func TestNamesAreSentAsJSON(t *testing.T) {
-	fake := &fakeDB{}
+	fake := &fakeDB{rows: [][]driver.Value{nothing(false)}}
 	if _, err := newKeyStore(t, sql.OpenDB(fake)).Load(context.Background(), []string{`a"b`, "c,d", "é\\"}); err != nil {
 		t.Fatal(err)
 	}
@@ -154,17 +158,17 @@ func TestNamesAreSentAsJSON(t *testing.T) {
 // the others are returned.
 func TestOutOfRangeRowsAreLeftOut(t *testing.T) {
 	for name, bad := range map[string][]driver.Value{
-		"revision 0":        row(false, "bad", 0, nil, int64(1), "k1", false, true, nil, int64(10)),
-		"negative revision": row(false, "bad", -1, nil, int64(1), "k1", false, true, nil, int64(10)),
-		"lease 0":           row(false, "bad", 7, int64(0), int64(1), "k1", false, true, nil, int64(10)),
-		"lease too long":    row(false, "bad", 7, int64(9223372037), int64(1), "k1", false, true, nil, int64(10)),
-		"generation 0":      row(false, "bad", 7, nil, int64(0), "k1", false, true, nil, int64(10)),
-		"generation 2^32":   row(false, "bad", 7, nil, int64(1)<<32, "k1", false, true, nil, int64(10)),
-		"no real key":       row(false, "bad", 7, nil, int64(1), nil, false, true, nil, int64(10)),
-		"no permission":     row(false, "bad", 7, nil, int64(1), "k1", nil, true, nil, int64(10)),
-		"no read flag":      row(false, "bad", 7, nil, int64(1), "k1", false, nil, nil, int64(10)),
-		"limit 0":           row(false, "bad", 7, nil, int64(1), "k1", false, true, nil, int64(0)),
-		"limit above 2^32":  row(false, "bad", 7, nil, int64(1), "k1", false, true, nil, int64(1)<<32+1),
+		"revision 0":        row(false, "bad", 0, nil, int64(1), "k1", "decrypt_only", nil),
+		"negative revision": row(false, "bad", -1, nil, int64(1), "k1", "decrypt_only", nil),
+		"no revision":       {false, "bad", nil, nil, int64(1), "k1", "decrypt_only", nil},
+		"lease 0":           row(false, "bad", 7, int64(0), int64(1), "k1", "decrypt_only", nil),
+		"lease too long":    row(false, "bad", 7, int64(9223372037), int64(1), "k1", "decrypt_only", nil),
+		"generation 0":      row(false, "bad", 7, nil, int64(0), "k1", "decrypt_only", nil),
+		"generation 2^32":   row(false, "bad", 7, nil, int64(1)<<32, "k1", "decrypt_only", nil),
+		"no real key":       row(false, "bad", 7, nil, int64(1), nil, "decrypt_only", nil),
+		"no status":         row(false, "bad", 7, nil, int64(1), "k1", nil, nil),
+		"empty status":      row(false, "bad", 7, nil, int64(1), "k1", "", nil),
+		"unknown status":    row(false, "bad", 7, nil, int64(1), "k1", "CURRENT", nil),
 	} {
 		// The bad row is the second of three of its key set, between two
 		// other key sets.
@@ -183,9 +187,9 @@ func TestOutOfRangeRowsAreLeftOut(t *testing.T) {
 		}
 	}
 	// The limits themselves are accepted.
-	fake := &fakeDB{rows: [][]driver.Value{row(false, "ok", 1, int64(9223372036), int64(4294967295), "k", true, true, expiry, int64(1)<<32)}}
+	fake := &fakeDB{rows: [][]driver.Value{row(false, "ok", 1, int64(9223372036), int64(4294967295), "k", "current", expiry)}}
 	states, err := newKeyStore(t, sql.OpenDB(fake)).Load(context.Background(), []string{"ok"})
-	if err != nil || len(states) != 1 || states[0].Lease != 9223372036*time.Second || states[0].Versions[0].Version != 4294967295 || states[0].Versions[0].MaxEncryptions != 1<<32 {
+	if err != nil || len(states) != 1 || states[0].Lease != 9223372036*time.Second || states[0].Versions[0].Version != 4294967295 {
 		t.Fatalf("%+v, %v", states, err)
 	}
 }
@@ -197,7 +201,7 @@ func TestDriverErrors(t *testing.T) {
 	for name, fake := range map[string]*fakeDB{
 		"query":    {err: cause},
 		"rows":     {rows: [][]driver.Value{good("a", 1)}, rowsErr: cause},
-		"bad type": {rows: [][]driver.Value{row(false, "a", 7, nil, "not a number", "k1", false, true, nil, int64(10))}},
+		"bad type": {rows: [][]driver.Value{row(false, "a", 7, nil, "not a number", "k1", "decrypt_only", nil)}},
 	} {
 		states, err := newKeyStore(t, sql.OpenDB(fake)).Load(context.Background(), []string{"a"})
 		if err == nil || states != nil || !strings.HasPrefix(err.Error(), "reseal/postgres: load key sets: ") {
@@ -205,30 +209,6 @@ func TestDriverErrors(t *testing.T) {
 		}
 		if name != "bad type" && !errors.Is(err, cause) {
 			t.Errorf("%s: the cause is lost: %v", name, err)
-		}
-	}
-}
-
-// The scheme of a generation is read from its column. A generation of
-// scheme 2 may be the current one without a limit. A scheme the library
-// does not know leaves the key set out.
-func TestSchemeColumn(t *testing.T) {
-	fake := &fakeDB{rows: [][]driver.Value{good("a", 1), withScheme(row(false, "x", 1, nil, int64(1), "k", true, true, expiry, nil), int64(2))}}
-	states, err := newKeyStore(t, sql.OpenDB(fake)).Load(context.Background(), []string{"a", "x"})
-	if err != nil || len(states) != 2 || len(states[0].Versions) != 1 || len(states[1].Versions) != 1 {
-		t.Fatalf("%+v, %v", states, err)
-	}
-	if v := states[0].Versions[0]; v.Scheme != 1 {
-		t.Errorf("scheme %d, want 1", v.Scheme)
-	}
-	if v := states[1].Versions[0]; v.Scheme != 2 || v.MaxEncryptions != 0 || !v.CanEncrypt {
-		t.Errorf("%+v", v)
-	}
-	for name, scheme := range map[string]any{"scheme 0": int64(0), "scheme 3": int64(3), "scheme -1": int64(-1), "scheme 257": int64(257), "no scheme": nil} {
-		fake := &fakeDB{rows: [][]driver.Value{good("a", 1), good("bad", 5), withScheme(good("bad", 6), scheme), good("c", 1)}}
-		states, err := newKeyStore(t, sql.OpenDB(fake)).Load(context.Background(), []string{"a", "bad", "c"})
-		if err != nil || len(states) != 2 || states[0].KeyName != "a" || states[1].KeyName != "c" {
-			t.Errorf("%s: %+v, %v", name, states, err)
 		}
 	}
 }

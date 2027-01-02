@@ -1,46 +1,64 @@
 // -*- mode: Bluespec; -*-
 
-// Model of the time for which writers use a real key that a key management
-// service allowed, as a reseal.RevocableKeyProvider with a cache period
-// gives it out.
+// Model of the time for which a provider of real keys gives out a real key
+// that a key management service allowed, as the Provider of contrib/awskms
+// does.
 //
-// A writer asks the service for the key. The service answers while it
-// allows the key; the period of the key counts from the time of the
-// request, and an answer that arrives after the period is not used. The
-// writer then waits for its usage slot, for any length of time, and seals
-// after the last check. The administrator withdraws the key at some time;
-// from then on the service answers no request.
+// A caller asks the provider for the key. While the provider holds the key
+// within its period, it answers from memory. Otherwise it sends a request to
+// the service, which allows it unless the administrator withdrew the key.
+// The answer arrives later, after any length of time. The period of the key
+// counts from the time of the request, and an answer that arrives after the
+// period is not given out.
 //
-// The module checks that no value is sealed PERIOD or more after the key
-// was withdrawn. With RECHECK = false the writer does not ask before the
-// seal whether the period of its key ended, and the property is violated,
-// which shows that the check is necessary.
+// The module checks that the key is not given out PERIOD or more after it
+// was withdrawn. With CHECK_ANSWER = false the provider gives out an answer
+// whenever it arrives, and with FROM_REQUEST = false the period counts from
+// the arrival; each variant violates the property.
 //
-// The action finish treats the last check and the seal as one atomic step,
-// as the model of the seal path does: the guarantee is that the period had
-// not ended at the last check.
+// What a caller does with the key it was given is not modelled: the time to
+// the seal is not bounded.
 module keyperiod {
-  const WRITERS: Set[str]
+  const CALLERS: Set[str]
   const PERIOD: int
   const HORIZON: int
-  const RECHECK: bool
+  const CHECK_ANSWER: bool
+  const FROM_REQUEST: bool
 
   var now: int
   var withdrawnAt: int     // -1 while the service allows the key
+  // "idle", "asking" the service, or "allowed": the answer is on its way
   var phase: str -> str
-  var askedAt: str -> int  // when the writer's request began
-  // Whether a value was sealed, and whether one was sealed too late: 0 or
-  // 1, so that the model has finitely many states.
-  var seals: int
-  var lateSeals: int
+  var askedAt: str -> int  // when the caller's request began
+  var heldSince: int       // when the period of the key in memory began; -1 without one
+  // Whether the key was given out, after it was withdrawn, and too late: 0
+  // or 1, so that the model has finitely many states.
+  var given: int
+  var givenAfter: int
+  var givenLate: int
 
   action init = all {
     now' = 0,
     withdrawnAt' = -1,
-    phase' = WRITERS.mapBy(w => "idle"),
-    askedAt' = WRITERS.mapBy(w => 0),
-    seals' = 0,
-    lateSeals' = 0,
+    phase' = CALLERS.mapBy(_ => "idle"),
+    askedAt' = CALLERS.mapBy(_ => 0),
+    heldSince' = -1,
+    given' = 0,
+    givenAfter' = 0,
+    givenLate' = 0,
+  }
+
+  action keepGiven = all {
+    given' = given,
+    givenAfter' = givenAfter,
+    givenLate' = givenLate,
+  }
+
+  // The provider gives the key to a caller.
+  action give = all {
+    given' = 1,
+    givenAfter' = if (withdrawnAt >= 0) 1 else givenAfter,
+    givenLate' = if (withdrawnAt >= 0 and now >= withdrawnAt + PERIOD) 1 else givenLate,
   }
 
   action tick = all {
@@ -49,8 +67,8 @@ module keyperiod {
     withdrawnAt' = withdrawnAt,
     phase' = phase,
     askedAt' = askedAt,
-    seals' = seals,
-    lateSeals' = lateSeals,
+    heldSince' = heldSince,
+    keepGiven,
   }
 
   // The administrator disables the key of the service.
@@ -60,80 +78,96 @@ module keyperiod {
     now' = now,
     phase' = phase,
     askedAt' = askedAt,
-    seals' = seals,
-    lateSeals' = lateSeals,
+    heldSince' = heldSince,
+    keepGiven,
   }
 
-  action move(w: str, source: str, target: str): bool = all {
-    phase.get(w) == source,
-    phase' = phase.set(w, target),
+  val held = heldSince >= 0 and now < heldSince + PERIOD
+
+  // The provider answers from memory.
+  action fromMemory(c: str): bool = all {
+    phase.get(c) == "idle",
+    held,
+    give,
     now' = now,
     withdrawnAt' = withdrawnAt,
-    seals' = seals,
-    lateSeals' = lateSeals,
+    phase' = phase,
+    askedAt' = askedAt,
+    heldSince' = heldSince,
   }
 
   // The request to the service begins.
-  action ask(w: str): bool = all {
-    move(w, "idle", "asking"),
-    askedAt' = askedAt.set(w, now),
-  }
-
-  // The service answers, or refuses. An answer after the period of the
-  // request is not used.
-  action answer(w: str): bool = all {
-    if (withdrawnAt < 0 and now < askedAt.get(w) + PERIOD) move(w, "asking", "waiting") else move(w, "asking", "idle"),
-    askedAt' = askedAt,
-  }
-
-  // The usage slot arrives.
-  action slot(w: str): bool = all {
-    move(w, "waiting", "ready"),
-    askedAt' = askedAt,
-  }
-
-  // The last check, then the seal. A writer whose key is beyond its period
-  // starts over.
-  action finish(w: str): bool = all {
-    phase.get(w) == "ready",
-    if (not(RECHECK) or now < askedAt.get(w) + PERIOD) all {
-      seals' = 1,
-      lateSeals' = if (withdrawnAt >= 0 and now >= withdrawnAt + PERIOD) 1 else lateSeals,
-    } else all {
-      seals' = seals,
-      lateSeals' = lateSeals,
-    },
-    phase' = phase.set(w, "idle"),
+  action ask(c: str): bool = all {
+    phase.get(c) == "idle",
+    not(held),
+    phase' = phase.set(c, "asking"),
+    askedAt' = askedAt.set(c, now),
     now' = now,
     withdrawnAt' = withdrawnAt,
+    heldSince' = heldSince,
+    keepGiven,
+  }
+
+  // The service allows the request, or refuses it.
+  action decide(c: str): bool = all {
+    phase.get(c) == "asking",
+    phase' = phase.set(c, if (withdrawnAt < 0) "allowed" else "idle"),
     askedAt' = askedAt,
+    now' = now,
+    withdrawnAt' = withdrawnAt,
+    heldSince' = heldSince,
+    keepGiven,
+  }
+
+  // The answer arrives. Within the period the caller receives the key, and
+  // the provider keeps it.
+  action arrive(c: str): bool = all {
+    phase.get(c) == "allowed",
+    if (not(CHECK_ANSWER) or now < askedAt.get(c) + PERIOD) all {
+      give,
+      heldSince' = if (FROM_REQUEST) askedAt.get(c) else now,
+    } else all {
+      keepGiven,
+      heldSince' = heldSince,
+    },
+    phase' = phase.set(c, "idle"),
+    askedAt' = askedAt,
+    now' = now,
+    withdrawnAt' = withdrawnAt,
   }
 
   action step = any {
     tick,
     withdraw,
     {
-      nondet w = WRITERS.oneOf()
-      any { ask(w), answer(w), slot(w), finish(w) }
+      nondet c = CALLERS.oneOf()
+      any { fromMemory(c), ask(c), decide(c), arrive(c) }
     },
   }
 
-  // The key is not used PERIOD or more after it was withdrawn.
-  val noSealAfterThePeriod = lateSeals == 0
+  // The key is not given out PERIOD or more after it was withdrawn.
+  val notGivenAfterThePeriod = givenLate == 0
 
   // Not a property of the system: the checker must find a run that
-  // violates it, which shows that the model seals after the key was
+  // violates it, which shows that the model gives out the key after it was
   // withdrawn, within the period, and that the property above is not empty.
-  val noSealAfterWithdrawal = withdrawnAt < 0 or seals == 0
+  val notGivenAfterWithdrawal = givenAfter == 0
 
-  val safety = noSealAfterThePeriod
+  val safety = notGivenAfterThePeriod
 }
 
 module keyperiodMVP {
-  import keyperiod(WRITERS = Set("api", "worker"), PERIOD = 2, HORIZON = 5, RECHECK = true).*
+  import keyperiod(CALLERS = Set("api", "worker"), PERIOD = 2, HORIZON = 5, CHECK_ANSWER = true, FROM_REQUEST = true).*
 }
 
-// Deliberately broken variant: expected to violate noSealAfterThePeriod.
-module keyperiodWithoutRecheck {
-  import keyperiod(WRITERS = Set("api", "worker"), PERIOD = 2, HORIZON = 5, RECHECK = false).*
+// Deliberately broken variant: an answer that arrives after the period is
+// given out. Expected to violate notGivenAfterThePeriod.
+module keyperiodLateAnswer {
+  import keyperiod(CALLERS = Set("api", "worker"), PERIOD = 2, HORIZON = 5, CHECK_ANSWER = false, FROM_REQUEST = true).*
+}
+
+// Deliberately broken variant: the period counts from the arrival of the
+// answer. Expected to violate notGivenAfterThePeriod.
+module keyperiodFromAnswer {
+  import keyperiod(CALLERS = Set("api", "worker"), PERIOD = 2, HORIZON = 5, CHECK_ANSWER = true, FROM_REQUEST = false).*
 }

@@ -10,7 +10,7 @@ import (
 
 const (
 	MaxPlaintextSize  = maxPlaintextSize
-	MinCiphertextSize = minCiphertextSize
+	MinCiphertextSize = sealed.MinCiphertextSize
 )
 
 // NewStaticWithClock builds an Engine that reads time from now.

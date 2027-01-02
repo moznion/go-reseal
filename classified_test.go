@@ -17,7 +17,7 @@ func TestClassified(t *testing.T) {
 	}
 	sentinels := []error{
 		ErrInvalidConfig, ErrInvalidScope, ErrInvalidFormat, ErrInvalidLength,
-		ErrKeyUnavailable, ErrEncryptionExpired, ErrAuthenticationFailed, ErrUsageDenied,
+		ErrKeyUnavailable, ErrEncryptionExpired, ErrAuthenticationFailed,
 	}
 	for _, tc := range []struct {
 		class sealed.Class

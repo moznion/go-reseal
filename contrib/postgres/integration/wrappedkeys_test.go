@@ -6,8 +6,11 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
+
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/moznion/go-reseal/contrib/postgres"
 )
@@ -122,10 +125,19 @@ func TestWrappedKeySchemaRefuses(t *testing.T) {
 		"a first wrapping that is not 1": "INSERT INTO encryption_wrapped_keys (key_id, wrapping, wrapped_key) VALUES ('k9', 2, '\\x01'::bytea)",
 		"wrapping 0":                     "INSERT INTO encryption_wrapped_keys (key_id, wrapping, wrapped_key) VALUES ('k9', 0, '\\x01'::bytea)",
 		"truncate":                       "TRUNCATE encryption_wrapped_keys",
-		"upsert":                         "INSERT INTO encryption_wrapped_keys (key_id, wrapping, wrapped_key) VALUES ('k1', 1, '\\x01'::bytea) ON CONFLICT (key_id, wrapping) DO UPDATE SET wrapped_key = ''::byteaXCLUDED.wrapped_key",
+		"upsert":                         "INSERT INTO encryption_wrapped_keys (key_id, wrapping, wrapped_key) VALUES ('k1', 1, '\\x01'::bytea) ON CONFLICT (key_id, wrapping) DO UPDATE SET wrapped_key = EXCLUDED.wrapped_key",
 	} {
-		if _, err := db.Exec(statement); err == nil {
+		_, err := db.Exec(statement)
+		if err == nil {
 			t.Errorf("%s: the database accepted %s", why, statement)
+			continue
+		}
+		// A trigger raises P0001 and a constraint is of class 23. Any other
+		// error, as for a typing mistake in the statement, shows nothing
+		// about the table.
+		var refused *pgconn.PgError
+		if !errors.As(err, &refused) || refused.Code != "P0001" && !strings.HasPrefix(refused.Code, "23") {
+			t.Errorf("%s: no trigger and no constraint refused %s: %v", why, statement, err)
 		}
 	}
 	wrappedKeyIs(t, s, "k1", []byte{1, 2, 3})

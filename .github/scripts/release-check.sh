@@ -5,7 +5,7 @@
 #
 #   release-check.sh <tag>
 #
-# On success it prints dir, version, major and prerelease as name=value
+# On success it prints dir, version and prerelease as name=value
 # lines. It fails when the tag names no module version, the version is not
 # a semantic version, the directory is not a module of this repository,
 # go.mod has a replace directive, or the major version of the tag is not
@@ -59,5 +59,4 @@ fi
 
 echo "dir=$dir"
 echo "version=$version"
-echo "major=$major"
 echo "prerelease=$prerelease"
