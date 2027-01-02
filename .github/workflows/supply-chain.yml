@@ -133,8 +133,10 @@ jobs:
       # for the test.
       - name: The checks of a release tag
         run: .github/scripts/release-check_test.sh
+      - name: The modules are pinned to the version of the last release
+        run: .github/scripts/release-tags.sh "$(cat .github/release-version)"
       # Every module as "go get" delivers it: from its own directory only,
-      # without a replace directive, with the other modules of the
-      # repository from a module proxy. Nothing is published.
+      # with the other modules of the repository from a module proxy. Nothing
+      # is published.
       - name: Every module builds as a released module
         run: .github/scripts/release-rehearsal_test.sh

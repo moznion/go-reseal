@@ -36,6 +36,14 @@ git archive --format=tar --prefix="$base/" HEAD -- "$dir" | gzip -n > "$out/$bas
 
 (cd "$dir" && go run github.com/CycloneDX/cyclonedx-gomod/cmd/cyclonedx-gomod@v1.12.0 \
   mod -json -licenses -type library -std -output "$out/$base.cdx.json" .)
+# The replace directives leave the modules of this repository without a
+# version in the SBOM. All are released at the same one.
+jq --arg root github.com/moznion/go-reseal --arg version "$version" '
+  (.metadata.component, .components[]?) |= (
+    if .name == $root or (.name | startswith($root + "/")) then
+      .version = $version | .purl |= sub("^(?<name>[^@?]+)(@[^?]*)?"; "\(.name)@" + $version)
+    else . end)' "$out/$base.cdx.json" > "$out/$base.cdx.json.tmp"
+mv "$out/$base.cdx.json.tmp" "$out/$base.cdx.json"
 
 files=("$base.tar.gz" "$base.cdx.json")
 if [ "$dir" = . ]; then

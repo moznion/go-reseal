@@ -1,8 +1,9 @@
 name: tagpr
 
-# Keeps a pull request open that proposes the next release of the root
-# module. When it is merged, tagpr tags the merged commit and the Release
-# workflow publishes that tag. It is called from here because a tag pushed
+# Keeps a pull request open that proposes the next release. When it is merged,
+# the merged commit gets the tag of the root module from tagpr and then those
+# of the modules under contrib, all at the same version, and the Release
+# workflow publishes each tag. It is called from here because a tag pushed
 # with GITHUB_TOKEN starts no workflow.
 on:
   push:
@@ -25,29 +26,60 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
-      contents: write # the branch of the pull request and the tag
+      contents: write # the branch of the pull request and the tags
       pull-requests: write
       issues: read
     outputs:
-      tag: ${{ steps.tagpr.outputs.tag }}
+      tags: ${{ steps.tags.outputs.tags }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache: false
+      # Before anything is tagged: tagpr tags the version in this file, and
+      # every module has to be pinned to it.
+      - name: Every module can be released at the version
+        run: .github/scripts/release-tags.sh "$(cat .github/release-version)"
       - id: tagpr
         uses: Songmu/tagpr@73186501bab29a71f1a712b7b2268ee84ba29ed4 # v1.22.1
         env:
           GITHUB_TOKEN: ${{ github.token }}
+      # A tag that is there already, from an earlier attempt of this run, must
+      # point to the same commit.
+      - name: Tag the modules under contrib
+        id: tags
+        if: steps.tagpr.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tagpr.outputs.tag }}
+        run: |
+          tags=$(.github/scripts/release-tags.sh "$TAG")
+          while read -r tag; do
+            [ "$tag" != "$TAG" ] || continue
+            if commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$tag" --jq .sha 2> /dev/null); then
+              test "$commit" = "$GITHUB_SHA"
+            else
+              gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA" --silent
+            fi
+          done <<< "$tags"
+          echo "tags=$(jq -Rsc 'split("\n") | map(select(. != ""))' <<< "$tags")" >> "$GITHUB_OUTPUT"
 
   release:
-    name: release
+    name: release (${{ matrix.tag }})
     needs: tagpr
-    if: needs.tagpr.outputs.tag != ''
+    if: needs.tagpr.outputs.tags != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        tag: ${{ fromJSON(needs.tagpr.outputs.tags || '[]') }}
     permissions:
       contents: write
       id-token: write
       attestations: write
     uses: ./.github/workflows/release.yml
     with:
-      tag: ${{ needs.tagpr.outputs.tag }}
+      tag: ${{ matrix.tag }}

@@ -2,21 +2,16 @@
 
 `reseal` encrypts byte strings per purpose and keeps old values readable
 across key rotations. It converts one value at a time and is independent of
-where the value is stored: database columns, caches, queues or files. The core depends only on the Go standard library (Go 1.25 or later).
+where the value is stored: database columns, caches, queues or files. The
+root module depends only on the Go standard library. Every module requires
+Go 1.25 or later.
 
-> **Status: before the first release.** No version is tagged and the API
-> can still change.
+> **Status: version 0.** The API can still change between releases.
 
 ```sh
 go get github.com/moznion/go-reseal
-```
-
-The modules under `contrib/` require the root module at `v0.0.0`, a version
-that does not exist, so `go get` refuses them until your module replaces it:
-
-```sh
-go mod edit -replace github.com/moznion/go-reseal@v0.0.0=github.com/moznion/go-reseal@main
-go get github.com/moznion/go-reseal/contrib/awskms@main   # or contrib/postgres
+go get github.com/moznion/go-reseal/contrib/awskms     # keys wrapped by AWS KMS
+go get github.com/moznion/go-reseal/contrib/postgres   # key sets in PostgreSQL
 ```
 
 ## Overview

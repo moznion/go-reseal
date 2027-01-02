@@ -66,21 +66,30 @@ A release is published by the `Release` workflow from a tag on `main`:
 `v1.2.3` for the root module, `contrib/awskms/v1.2.3` for the module in
 `contrib/awskms`.
 
-The root module is released with [tagpr](https://github.com/Songmu/tagpr).
-The `tagpr` workflow keeps a pull request open that proposes the next
-version and updates `CHANGELOG.md`. A maintainer merges it to release; the
-merged commit is then tagged and published. The next version is a patch
-release, unless the pull request has the label `tagpr:minor` or
-`tagpr:major`. A pull request with the label `minor` or `major` that is
-merged before the release adds the corresponding one. A maintainer tags the
-modules under `contrib` by hand.
+The root module and the modules directly under `contrib` are released
+together, at one version and from one commit, with
+[tagpr](https://github.com/Songmu/tagpr). Modules below another module,
+such as `contrib/postgres/integration`, hold tests only and are not
+released. The `tagpr` workflow keeps a pull request open that proposes the
+next version. That pull request updates `CHANGELOG.md` and
+`.github/release-version`, and `.github/scripts/pin-modules.sh` makes the
+modules of the repository require each other at that version. A maintainer
+merges the pull request to release. The merged commit then gets a tag for
+each module to be released, and the `Release` workflow publishes each tag.
 
-A release holds
+The next version is a patch release, unless a pull request with the label
+`minor` or `major` was merged since the last release, or the release pull
+request has the label `tagpr:minor` or `tagpr:major`. A label on the
+release pull request takes effect when the `tagpr` workflow runs again,
+either on the next push to `main` or when a maintainer re-runs it. The
+version in `.github/release-version` is the one that is released.
+
+A release holds:
 
 - the source of the module (`.tar.gz`),
 - its SBOM in CycloneDX format (`.cdx.json`), which lists the modules it
   depends on and the standard library,
-- for the root module, the WebAssembly module (`.wasm`) of
+- for the root module, the WebAssembly module (`.wasm`) described in
   [docs/wasm.md](docs/wasm.md), and the licenses of the code in it
   (`.wasm.licenses.txt`),
 - the SHA-256 sums of these files (`.sha256`).
@@ -99,19 +108,23 @@ gh attestation verify go-reseal-v1.2.3.tar.gz --repo moznion/go-reseal \
 The `go` command does not use these files. It verifies a module it
 downloads against the Go checksum database.
 
-The modules of the repository are developed with `replace` directives, so
-that the core and a module that uses it are tested together. A module with
-such a directive cannot be required by another one, so the modules are
-released together at one version, from a commit on `main` that
-`.github/scripts/pin-modules.sh` prepared: it requires the modules of the
-repository at that version and has no `replace` directive for them. The
-root module is tagged first, since the other modules download it. The `Release`
-workflow refuses a tag on a commit that is not on `main` or whose module has
-a `replace` directive. It does not compare the versions the module requires
-with the tag.
+The `go.mod` files under `contrib` have `replace` directives for the
+modules of this repository, so that the modules are tested together. When
+another module requires one of these modules, the `go` command ignores its
+`replace` directives and downloads the version listed in `go.mod`. The
+`Release` workflow therefore refuses a tag when the module requires a
+module of this repository at another version or replaces a module outside
+this repository. It also refuses a tag whose major version does not match
+the module path, or a tag on a commit that is not on `main`. Before it
+tags anything, the `tagpr` workflow verifies that every module to be
+released passes `.github/scripts/release-check.sh` for the version in
+`.github/release-version`.
 
-The `Supply chain` workflow rehearses this for every change without
-publishing anything (`.github/scripts/release-rehearsal.sh`): it pins a copy
-of the modules, puts each into a module proxy on disk as the archive the
-public proxy would serve, and builds and vets each one, with its tests, from
-that archive alone.
+The `Supply chain` workflow rehearses a release on every change without
+publishing anything. It builds the release assets and verifies their
+SHA-256 sums, checks the modules to be released against
+`.github/release-version`, and runs `.github/scripts/release-rehearsal.sh`
+(through `release-rehearsal_test.sh`). The rehearsal pins a copy of every
+module, checks each with `release-check.sh`, and places each into a module
+proxy on disk as a zip archive. It then requires each module from a new
+module, builds and vets it, and compiles its tests without running them.
