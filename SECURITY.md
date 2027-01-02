@@ -88,13 +88,29 @@ A release holds
 Each file but the sums carries an attestation: a statement, signed through
 Sigstore with the identity of the workflow, of the commit and the workflow
 run that produced them (SLSA provenance). A second attestation binds the
-SBOM to the source archive. Verify a downloaded file with the GitHub CLI:
+SBOM to the source archive. Verify a downloaded file with the GitHub CLI, in
+the directory of the file and under the name it was published with:
 
 ```sh
-gh attestation verify go-reseal-v1.2.3.tar.gz --repo moznion/go-reseal
-gh attestation verify go-reseal-v1.2.3.tar.gz --repo moznion/go-reseal \
-  --predicate-type https://cyclonedx.org/bom
+file=go-reseal-v1.2.3.tar.gz
+digest=$(shasum -a 256 "$file" | cut -d ' ' -f 1)
+gh attestation verify "$file" --repo moznion/go-reseal --limit 1000 \
+  --signer-workflow moznion/go-reseal/.github/workflows/release.yml \
+  --format json --jq ".[].verificationResult.statement.subject[] | select(.digest.sha256 == \"$digest\").name" |
+  grep -Fx "$file"
 ```
+
+The file is the right one only when the last command prints its name and
+succeeds. For the SBOM of the source archive, add
+`--predicate-type https://cyclonedx.org/bom` to `gh attestation verify`.
+
+The comparison of the name is part of the check. `gh attestation verify` finds
+an attestation by the content of the file and alone accepts every file the
+workflow attested, also one of an older release or of another module under a
+changed name. The attestation holds the name that the workflow gave the file,
+with the module and the version. `--limit` covers a file whose content stays
+the same over many releases, such as the licenses: each release adds an
+attestation for it, and the default is to look at 30.
 
 The `go` command does not use these files. It verifies a module it
 downloads against the Go checksum database.
