@@ -358,6 +358,7 @@ func TestFailures(t *testing.T) {
 	}{
 		"unknown real key":   {func(x *fixture) { delete(x.store, "k1") }, "read the wrapped key: no such row"},
 		"empty wrapped key":  {func(x *fixture) { x.store["k1"] = nil }, "read the wrapped key: it is empty"},
+		"large wrapped key":  {func(x *fixture) { x.store["k1"] = make([]byte, 6145) }, "read the wrapped key: it has 6145 bytes, KMS accepts 6144"},
 		"KMS fails":          {func(x *fixture) { x.kms.fail = errors.New("AccessDeniedException: " + detail) }, "decrypt: AccessDeniedException"},
 		"short key":          {func(x *fixture) { x.kms.plaintext = make([]byte, 31) }, "decrypt: the result has 31 bytes"},
 		"long key":           {func(x *fixture) { x.kms.plaintext = make([]byte, 33) }, "decrypt: the result has 33 bytes"},
@@ -375,6 +376,22 @@ func TestFailures(t *testing.T) {
 	x := newFixture(t, func(c *awskms.Config) { c.OnError = nil })
 	key, err := x.p.Resolve(context.Background(), "k1")
 	unavailable(t, "no OnError", key, err)
+}
+
+// A wrapped key of the largest size that KMS accepts is sent to it. A larger
+// one is not, as every request would hold another copy of it.
+func TestLargeWrappedKeyIsNotSent(t *testing.T) {
+	x := newFixture(t, nil)
+	x.kms.plaintext = make([]byte, 32)
+	x.store["k1"], x.store["k2"] = make([]byte, 6144), make([]byte, 6145)
+	if _, err := x.p.Resolve(context.Background(), "k1"); err != nil || x.kms.calls() != 1 {
+		t.Fatalf("6144 bytes: %v, %d requests", err, x.kms.calls())
+	}
+	key, err := x.p.Resolve(context.Background(), "k2")
+	unavailable(t, "6145 bytes", key, err)
+	if x.kms.calls() != 1 {
+		t.Fatalf("6145 bytes: %d requests", x.kms.calls()-1)
+	}
 }
 
 type nilOutput struct{}
