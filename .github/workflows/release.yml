@@ -1,8 +1,8 @@
 name: Release
 
 # A tag publishes one module: v1.2.3 the root module, contrib/awskms/v1.2.3
-# the module in contrib/awskms. The release holds the source of the module,
-# its SBOM and their SHA-256 sums, and that of the root module also the
+# the module in contrib/awskms. The release holds the source of the
+# repository, the SBOM of the module and their SHA-256 sums, and that of the root module also the
 # WebAssembly module and its licenses. All but the sums are attested:
 # a statement signed through Sigstore with the identity of this workflow
 # says which commit and which run produced them (SLSA provenance).

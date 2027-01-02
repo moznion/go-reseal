@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds what a release of one module publishes, from the commit that is
-# checked out: the source of the module, its SBOM (CycloneDX) and their
-# SHA-256 sums. For the root module also the WebAssembly module of the
+# checked out: the source of the repository, the SBOM of the module
+# (CycloneDX) and their SHA-256 sums. For the root module also the WebAssembly module of the
 # directory wasm and the licenses of the code in it.
 #
 # Every source archive holds the whole repository, since the replace

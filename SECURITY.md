@@ -92,10 +92,9 @@ merging it. The `tagpr` workflow does not release prerelease versions.
 
 A release holds:
 
-- the source of the repository at the released commit (`.tar.gz`), which
-  contains the module,
-- its SBOM in CycloneDX format (`.cdx.json`), which lists the modules it
-  depends on and the standard library,
+- the source of the repository at the released commit (`.tar.gz`),
+- the SBOM of the module in CycloneDX format (`.cdx.json`), which lists
+  the modules it depends on and the standard library,
 - for the root module, the WebAssembly module (`.wasm`) described in
   [docs/wasm.md](docs/wasm.md), and the licenses of the code in it
   (`.wasm.licenses.txt`),
@@ -122,13 +121,14 @@ directives and downloads the version listed in `go.mod`. The `Release`
 workflow therefore refuses a tag when the module requires a module of this
 repository at another version, or has a `replace` directive that does not
 point to the directory of the replaced module in this repository. It also
-refuses a tag that does not match the module path in `go.mod`, a tag that
-is not for the root module or a module directly under `contrib`, and a tag
-on a commit that is not on `main`. A tag for a module under `contrib` is
-refused unless the root module is tagged at the same version on the same
-commit. Before it tags anything, the `tagpr` workflow verifies that every
-module to be released passes `.github/scripts/release-check.sh` for the
-version in `.github/release-version`.
+refuses a tag whose directory or major version does not match the module
+path in `go.mod`, a tag that is not for the root module or a module
+directly under `contrib`, and a tag on a commit that is not on `main`.
+A tag for a module under `contrib` is refused unless the root module is
+tagged at the same version on the same commit. Before it tags anything,
+the `tagpr` workflow verifies that every module to be released passes
+`.github/scripts/release-check.sh` for the version in
+`.github/release-version`.
 
 The `Supply chain` workflow rehearses a release on every change without
 publishing anything. It builds the release assets and verifies their
