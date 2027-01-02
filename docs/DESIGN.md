@@ -78,11 +78,11 @@ nothing. They end on the monotonic or the wall clock, whichever comes first.
 **10. A contradiction stops encryption.** When two states of a store cannot
 both be true, `managed` does not choose one: it refuses to encrypt until a
 newer state resolves the contradiction. A key that differs from the one its
-real key ID came with before is refused for encryption.
+real key ID sealed with before is refused for encryption.
 
 **11. State is replaced, not changed.** The ledger of a `reseal.Engine` never
 changes; what the Engine adds while it runs is a fingerprint of each key it
-encrypts with, to refuse another key under the same real key ID. A
+seals with, to refuse another key under the same real key ID. A
 `managed.Engine` replaces the whole verified state of a key set at once, so
 no check sees a mixture of two states. An operation can meet more than one
 state in turn: `Reencrypt` may open under one and seal under the next.
