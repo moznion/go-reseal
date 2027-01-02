@@ -127,7 +127,9 @@ func (s *WrappedKeyStore) Load(ctx context.Context, keyID string) ([]byte, error
 
 // Add stores the wrapped key of a real key ID that has none. It fails with
 // [ErrWrappedKeyExists] when one is stored, whatever its bytes, and leaves
-// that one as it is.
+// that one as it is. It fails with [ErrInvalidArgument] for a wrapped key
+// that is empty or has more than 65536 bytes, and for an ID the table cannot
+// hold.
 func (s *WrappedKeyStore) Add(ctx context.Context, keyID string, wrapped []byte) error {
 	if err := checkWrappedKeyID(keyID); err != nil {
 		return err
@@ -142,7 +144,9 @@ func (s *WrappedKeyStore) Add(ctx context.Context, keyID string, wrapped []byte)
 // the same real key, wrapped again. old is the wrapped key Load returns
 // now; Replace fails with [ErrWrappedKeyChanged] when it is not, and adds
 // nothing then. When two administrators replace at the same time, one of
-// them fails, with that error or with the driver's.
+// them fails, with that error or with the driver's. Replace fails with
+// [ErrInvalidArgument] when old or replacement is empty or has more than
+// 65536 bytes, when both are the same, and for an ID the table cannot hold.
 //
 // The store cannot tell whether both wrap the same real key. Pass only
 // what the key management service returned for old. old stays in the

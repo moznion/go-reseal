@@ -62,6 +62,7 @@ package postgres
 
 import "errors"
 
-// ErrInvalidArgument reports a nil database, or a name or an ID the tables
-// cannot hold.
+// ErrInvalidArgument reports a nil database, a missing or invalid schema, a
+// name, an ID or a wrapped key the tables cannot hold, or a replacement that
+// is the wrapped key it replaces.
 var ErrInvalidArgument = errors.New("reseal/postgres: invalid argument")
