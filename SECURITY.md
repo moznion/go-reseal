@@ -94,7 +94,7 @@ the directory of the file and under the name it was published with:
 ```sh
 file=go-reseal-v1.2.3.tar.gz
 digest=$(shasum -a 256 "$file" | cut -d ' ' -f 1)
-gh attestation verify "$file" --repo moznion/go-reseal \
+gh attestation verify "$file" --repo moznion/go-reseal --limit 1000 \
   --signer-workflow moznion/go-reseal/.github/workflows/release.yml \
   --format json --jq ".[].verificationResult.statement.subject[] | select(.digest.sha256 == \"$digest\").name" |
   grep -Fx "$file"
@@ -108,7 +108,9 @@ The comparison of the name is part of the check. `gh attestation verify` finds
 an attestation by the content of the file and alone accepts every file the
 workflow attested, also one of an older release or of another module under a
 changed name. The attestation holds the name that the workflow gave the file,
-with the module and the version.
+with the module and the version. `--limit` covers a file whose content stays
+the same over many releases, such as the licenses: each release adds an
+attestation for it, and the default is to look at 30.
 
 The `go` command does not use these files. It verifies a module it
 downloads against the Go checksum database.
