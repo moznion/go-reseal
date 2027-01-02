@@ -4,6 +4,9 @@
 # SHA-256 sums. For the root module also the WebAssembly module of the
 # directory wasm and the licenses of the code in it.
 #
+# The archive of a module under contrib also holds the source of the root
+# module, since the replace directive of its go.mod points there.
+#
 #   release-assets.sh <module directory> <version> <output directory>
 #
 # The same commit gives the same source archive and, with the same version
@@ -23,8 +26,14 @@ if [ ! -f "$dir/go.mod" ]; then
   echo "$dir has no go.mod" >&2
   exit 1
 fi
-if [ -n "$(git status --porcelain --untracked-files=no -- "$dir")" ]; then
-  echo "$dir has changes that are not committed" >&2
+sources=("$dir")
+if [ "$dir" != . ]; then
+  while read -r entry; do
+    [ "$entry" = contrib ] || sources+=("$entry")
+  done < <(git ls-tree --name-only HEAD)
+fi
+if [ -n "$(git status --porcelain --untracked-files=no -- "${sources[@]}")" ]; then
+  echo "the source of $dir has changes that are not committed" >&2
   exit 1
 fi
 
@@ -32,7 +41,7 @@ path=$(cd "$dir" && go mod edit -json | jq -r .Module.Path)
 name=${path#github.com/moznion/}
 base="${name//\//-}-$version"
 
-git archive --format=tar --prefix="$base/" HEAD -- "$dir" | gzip -n > "$out/$base.tar.gz"
+git archive --format=tar --prefix="$base/" HEAD -- "${sources[@]}" | gzip -n > "$out/$base.tar.gz"
 
 (cd "$dir" && go run github.com/CycloneDX/cyclonedx-gomod/cmd/cyclonedx-gomod@v1.12.0 \
   mod -json -licenses -type library -std -output "$out/$base.cdx.json" .)

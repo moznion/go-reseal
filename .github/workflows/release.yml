@@ -15,7 +15,7 @@ on:
   push:
     tags:
       - "v*"
-      - "contrib/**/v*"
+      - "contrib/*/v*"
   workflow_call:
     inputs:
       tag:
@@ -69,6 +69,12 @@ jobs:
       # it.
       - name: The tag points to the commit of the run
         run: test "$(git rev-parse HEAD)" = "$(git rev-parse "$GITHUB_SHA^{commit}")"
+
+      # A module that only holds tests is not released.
+      - name: The tag is one of the tags of a release
+        run: |
+          tags=$(.github/scripts/release-tags.sh "${TAG##*/}")
+          grep -Fx -e "$TAG" <<< "$tags"
 
       # Refuses a module that another one cannot require at this tag, or that
       # is not pinned to the version of the tag.

@@ -89,6 +89,14 @@ got=$(cd contrib/c && go mod edit -json | jq -r '([.Require[] | .Path + "@" + .V
 if [ "$got" != "$want" ]; then
   echo "FAIL pin: contrib/c is '$got', want '$want'"; failures=$((failures + 1))
 fi
+# A replace directive may only put a module of this repository in the place of
+# itself.
+for replacement in example.com/fork@v1.0.0 ../b/v2 ../missing ../../..; do
+  (cd contrib/a && go mod edit -replace="$root=$replacement")
+  refuses contrib/a/v1.4.0 "has a replace directive for $root"
+done
+(cd contrib/a && go mod edit -replace="$root=../..")
+accepts contrib/a/v1.4.0 "dir=contrib/a version=v1.4.0 prerelease="
 # A version that is refused changes no go.mod.
 pinned=$(cat go.mod contrib/*/go.mod contrib/b/v2/go.mod)
 for version in 1.4.0 v1.4 v1.4.0-01 v1.4.0-rc.01; do

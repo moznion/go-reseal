@@ -86,7 +86,8 @@ version in `.github/release-version` is the one that is released.
 
 A release holds:
 
-- the source of the module (`.tar.gz`),
+- the source of the module (`.tar.gz`), for a module under `contrib` together
+  with that of the root module,
 - its SBOM in CycloneDX format (`.cdx.json`), which lists the modules it
   depends on and the standard library,
 - for the root module, the WebAssembly module (`.wasm`) described in
@@ -113,9 +114,10 @@ modules of this repository, so that the modules are tested together. When
 another module requires one of these modules, the `go` command ignores its
 `replace` directives and downloads the version listed in `go.mod`. The
 `Release` workflow therefore refuses a tag when the module requires a
-module of this repository at another version or replaces a module outside
-this repository. It also refuses a tag whose major version does not match
-the module path, or a tag on a commit that is not on `main`. Before it
+module of this repository at another version, or has a `replace` directive
+that does not point to the same module in this repository. It also refuses a
+tag whose major version does not match the module path, a tag of a module
+that holds tests only, and a tag on a commit that is not on `main`. Before it
 tags anything, the `tagpr` workflow verifies that every module to be
 released passes `.github/scripts/release-check.sh` for the version in
 `.github/release-version`.

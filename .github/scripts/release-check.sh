@@ -11,8 +11,9 @@
 # the major version of the tag is not the one in the path of the module (none
 # for 0 and 1, /v2 and so on above): another module cannot require such a
 # module at this tag. It also fails when go.mod requires a module of this
-# repository at another version than that of the tag, or replaces any other
-# module: the go command ignores the replace directives of a module that
+# repository at another version than that of the tag, or has a replace
+# directive other than one that puts a module of this repository in the place
+# of itself: the go command ignores the replace directives of a module that
 # another one requires, so a user would get other code than was tested here.
 set -euo pipefail
 
@@ -52,10 +53,16 @@ mod=$(cd "$dir" && go mod edit -json)
 root=github.com/moznion/go-reseal
 # shellcheck disable=SC2016 # $root is a variable of jq
 own='def own: . == $root or startswith($root + "/");'
-replaced=$(jq -r --arg root "$root" "$own"'[(.Replace // [])[].Old.Path | select(own | not)] | join(" ")' <<< "$mod")
-if [ -n "$replaced" ]; then
-  fail "$dir/go.mod has a replace directive for $replaced"
-fi
+while IFS=$'\t' read -r old new; do
+  target=''
+  # Only a directory has no version; git refuses one outside the repository.
+  if [[ $new == ./* || $new == ../* ]] && [ -n "$(cd "$dir" && git ls-files -- "$new/go.mod" 2> /dev/null)" ]; then
+    target=$(cd "$dir/$new" && go mod edit -json | jq -r .Module.Path)
+  fi
+  if [ "$target" != "$old" ]; then
+    fail "$dir/go.mod has a replace directive for $old"
+  fi
+done < <(jq -r '(.Replace // [])[] | [.Old.Path, .New.Path + (if .New.Version then "@" + .New.Version else "" end)] | @tsv' <<< "$mod")
 unpinned=$(jq -r --arg root "$root" --arg version "$version" "$own"'[(.Require // [])[] | select((.Path | own) and .Version != $version) | .Path + "@" + .Version] | join(" ")' <<< "$mod")
 if [ -n "$unpinned" ]; then
   fail "$dir/go.mod requires $unpinned, not $version"
