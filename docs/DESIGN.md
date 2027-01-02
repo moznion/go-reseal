@@ -75,11 +75,14 @@ check and the seal hold the same lock, so no new state comes between them.
 cache period of a key begin when the request starts, so a slow answer extends
 nothing. They end on the monotonic or the wall clock, whichever comes first.
 
-**10. A contradiction stops encryption.** When two answers cannot both be
-true, the library does not choose one. It reports the contradiction and waits
-for a state that resolves it.
+**10. A contradiction stops encryption.** When two states of a store cannot
+both be true, `managed` does not choose one: it refuses to encrypt until a
+newer state resolves the contradiction. A key that differs from the one its
+real key ID came with before is refused for encryption.
 
-**11. State is replaced, not changed.** A `reseal.Engine` never changes. A
+**11. State is replaced, not changed.** The ledger of a `reseal.Engine` never
+changes; what the Engine adds while it runs is a fingerprint of each key it
+encrypts with, to refuse another key under the same real key ID. A
 `managed.Engine` replaces the whole verified state of a key set at once, so
 no check sees a mixture of two states. An operation can meet more than one
 state in turn: `Reencrypt` may open under one and seal under the next.
@@ -103,7 +106,10 @@ as `awskms.GenerateKey`, do return the cause, and the caller treats it as
 confidential.
 
 **14. No hidden work.** The core starts no goroutine. Background work in
-`managed` is switched on by configuration and ends with `Close`.
+`managed` is switched on by configuration and ends with `Close`. A request of
+`contrib/awskms` runs in a goroutine of its own and ends with its time limit,
+provided that the client and the function that reads the wrapped key obey
+their context.
 Encrypting and decrypting never call the metadata store.
 
 ### Evidence

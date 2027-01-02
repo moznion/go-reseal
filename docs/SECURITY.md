@@ -66,6 +66,9 @@ The protection ends where one of these does not hold:
   [wasm.md](wasm.md).
 - **The wall clock is not set back.** The deadline of a generation is a
   wall-clock time.
+- **The trigger functions in PostgreSQL have the `search_path` of the present
+  schema files**, `pg_catalog, pg_temp`. A newer Go module does not change the
+  functions of an existing database; see [postgresql.md](postgresql.md).
 - **The Go standard library is correct** and kept up to date.
 - **The application passes the right identifiers.** The library cannot tell
   that a value is written for the wrong record. The ID of a purpose does not
@@ -107,7 +110,7 @@ hides the cause, and a `KeyProvider` that caches limits the requests.
 |---|---|
 | reads the memory, a core dump or the swap space of the process | Obtains real keys and plaintexts. Not protected |
 | measures the time of encryption on the same machine | Learns nothing from AES where Go uses the AES instructions of the processor, which run in constant time. Where it does not, because the processor has none or the build or the runtime settings turn them off, and in the WebAssembly module, the time can depend on the key |
-| learned a real key | Reads every value of its generation, backups included, and can forge values. A new generation keeps new values secret, but forged values of the old one are accepted in their place until the old one is `KeyDisabled` in every key set that names the key |
+| learned a real key | Reads every value of each generation that names the key, in every key set, backups included, and can forge values. A new generation keeps new values secret, but forged values of the old one are accepted in their place until the old one is `KeyDisabled` in every key set that names the key |
 | changes a release on its way to the user | The `go` command checks the module against the checksum database. Release files carry attestations; see [Releases](../SECURITY.md#releases) |
 
 ## How long a withdrawn permission lasts

@@ -46,7 +46,7 @@ and keys, so:
 - A new release reads the values of earlier ones. The format changes only
   with a new format version, and the earlier decoder is kept for a period of
   migration.
-- The end of the time for encryption never ends decryption.
+- The encryption deadline of a key never ends decryption.
 - The library destroys no key. Where it stores wrapped keys, it only adds
   them.
 
@@ -65,8 +65,8 @@ takes an explicit step that can be found in the code:
 ### 3. Refuse instead of guessing
 
 When the library cannot establish that an operation is permitted, the
-operation fails. There is no fallback to another key, to plaintext or to an
-outdated permission. Availability is given up for this on purpose: a process
+operation fails. There is no fallback to another key, to plaintext or to a
+permission whose time is over. Availability is given up for this on purpose: a process
 that cannot confirm its permissions stops when its lease ends.
 
 ### 4. Independent of the store
