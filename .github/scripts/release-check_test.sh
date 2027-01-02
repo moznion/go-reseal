@@ -128,6 +128,13 @@ got=$(.github/scripts/release-tags.sh v1.5.0-rc.1 2>&1 | tr '\n' ' ') || true
 if [ "$got" != "$want" ]; then
   echo "FAIL tags: got '$got', want '$want'"; failures=$((failures + 1))
 fi
+(cd contrib/c && go mod edit -require="$root/contrib/a/integration@v1.5.0-rc.1" -replace="$root/contrib/a/integration=../a/integration")
+accepts contrib/c/v1.5.0-rc.1 "dir=contrib/c version=v1.5.0-rc.1 prerelease=true"
+got=$(.github/scripts/release-tags.sh v1.5.0-rc.1 2>&1) || true
+case "$got" in
+  *"requires $root/contrib/a/integration, which is not released"*) ;;
+  *) echo "FAIL tags: contrib/c requires a module that is not released, got '$got'"; failures=$((failures + 1)) ;;
+esac
 if .github/scripts/release-tags.sh v1.5.0 > /dev/null 2>&1; then
   echo "FAIL tags: accepted a version the modules are not pinned to"; failures=$((failures + 1))
 fi
