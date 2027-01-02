@@ -24,11 +24,15 @@ The statements of the stores and the triggers use the functions and
 operators of `pg_catalog` only, whatever the `search_path` is. A function, an
 operator or a view that another role created in another schema therefore does
 not run with the privileges of the store, nor in a trigger with those of the
-administrator. SQL that the administrator writes needs the schema before the
-name of each table for the same reason. For the triggers this depends
-on the database, not on the version of the Go module: each trigger function
-must have the setting `search_path = pg_catalog, pg_temp`, as the DDL of
-this version creates it.
+administrator. For the triggers this depends on the database, not on the
+version of the Go module: each trigger function must have the setting
+`search_path = pg_catalog, pg_temp`, as the DDL of this version creates it.
+
+Other SQL of the administrator is not protected that way. Run it with
+`SET search_path = pg_catalog, pg_temp` and put the schema before the name of
+each table, as the examples below do. Otherwise a table, a view, a function or
+an operator that another role created in a schema of the `search_path` can be
+used, and its code runs with the privileges of the administrator.
 
 ## Key sets
 
